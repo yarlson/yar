@@ -912,20 +912,9 @@ fn spawn(
         .map_err(|source| spawn_error(program, source))?;
     #[cfg(unix)]
     let process_group = if deadline.has_limit() || controlled {
-        let process_id = i32::try_from(child.id()).expect("process ID exceeds i32");
-        // SAFETY: the child is live and its process ID came from `spawn`.
-        let actual_group = unsafe { libc::getpgid(process_id) };
-        if actual_group != process_id {
-            let _ = child.start_kill();
-            let _ = child.wait();
-            return Err(ProcessError::Start {
-                program: program.to_owned(),
-                source: io::Error::other(format!(
-                    "child process group {actual_group} does not match process ID {process_id}"
-                )),
-            });
-        }
-        Some(process_id)
+        // `spawn` fails if it cannot make the group. Do not ask for the group here:
+        // macOS has no answer for a program that already ended.
+        Some(i32::try_from(child.id()).expect("process ID exceeds i32"))
     } else {
         None
     };
@@ -1007,6 +996,7 @@ fn wait(
             }
             if let Err(source) = child.signal_process_group(signal)
                 && source.raw_os_error() != Some(libc::ESRCH)
+                && child.try_wait(program)?.is_none()
             {
                 return Err(ProcessError::SignalForward {
                     program: program.to_owned(),
@@ -1518,14 +1508,10 @@ impl ChildGuard {
 
         if let Err(source) = self.signal_process_group(libc::SIGKILL) {
             match source.raw_os_error() {
-                Some(libc::ESRCH) => {
-                    // The leader may have won the exit race. It still needs to
-                    // be waited below.
-                    self.process_group = None;
-                }
-                Some(libc::EPERM) if leader_exited => {
-                    // See `finish`: the operation-owned group is already gone
-                    // or no longer within the ordinary-descendant contract.
+                // The leader may have won the exit race, for which macOS reports
+                // EPERM until the leader is reaped. `start_kill` below fails if
+                // the leader runs and this process may not end it.
+                Some(libc::ESRCH) | Some(libc::EPERM) => {
                     self.process_group = None;
                 }
                 _ => {
@@ -2060,6 +2046,42 @@ mod tests {
             .status()
             .unwrap();
         assert!(!status.success(), "descendant {pid} survived parent exit");
+    }
+
+    #[cfg(unix)]
+    fn in_many_threads(check: impl Fn(Deadline) + Sync) {
+        thread::scope(|scope| {
+            for _ in 0..64 {
+                scope.spawn(|| {
+                    for _ in 0..25 {
+                        check(Deadline::after(Duration::from_secs(20)).unwrap());
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_ends_at_once_still_counts_as_started() {
+        in_many_threads(|deadline| {
+            assert!(status(Command::new("true"), deadline).unwrap().success());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_can_end_while_it_is_stopped() {
+        in_many_threads(|deadline| {
+            let mut command = Command::new("head");
+            command.args(["-c", "4097", "/dev/zero"]);
+            let limits = CaptureLimits::new(4096, 0);
+            let error = output_with_control(command, deadline, limits, false, || false);
+            assert!(
+                matches!(error, Err(ProcessError::OutputLimitExceeded { .. })),
+                "{error:?}"
+            );
+        });
     }
 
     #[cfg(unix)]
