@@ -3,7 +3,7 @@
 This document contains future planning only. It is aspirational, not an
 implemented-language reference and not a record of accepted decisions.
 
-For current behavior, use [`docs/YAR.md`](../YAR.md). For accepted, rejected,
+For current behavior, use [the language reference](../YAR.md). For accepted, rejected,
 deferred, or withdrawn rationale, use [`decisions.md`](decisions.md) and the
 [`proposal registry`](README.md).
 
@@ -35,7 +35,6 @@ These are possible directions, not commitments:
   pressure;
 - shared ownership for graphs, if programs show that indexes are not enough;
 - formatting and renaming in the language server;
-- more derives, such as command-line arguments;
 - carefully scoped diagnostics and developer-experience improvements.
 
 ## Deferred by default

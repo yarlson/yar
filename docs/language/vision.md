@@ -1,142 +1,51 @@
-# YAR Vision
+# What Yar wants to be
 
-## Purpose
+Yar is a small compiled language for servers and command-line tools. You should be
+able to read a Yar program that you have never seen and know what it does.
 
-YAR is a small compiled language with a direct feel, a stricter type discipline,
-explicit error handling, and a bias toward simple semantics and fast compilation.
+It should also be pleasant to use. Tests, replaceable services, cancellation, and
+serialization are part of the language, because every real program needs them, and
+libraries make them heavier than they should be.
 
-It should also be enjoyable to use. Tests, replaceable services, cancellation,
-and serialization are part of the language because every real program needs them
-and libraries make them heavier than they should be.
+## Principles
 
-It should feel readable and direct, but it should permit a somewhat more refined
-surface where the added refinement pays for itself in clarity and safety.
+1. **Readable over clever.** You should not have to decode syntax.
+2. **Explicit over magical.** You can see every place where control flow, an
+   error, or a change of state can happen.
+3. **Small.** Each feature costs work in the parser, the checker, the code
+   generator, the error messages, and the tests, and it interacts with all the
+   others. A feature must earn its place.
+4. **Strict where it helps.** A stricter rule is good when it prevents mistakes or
+   makes code easier to understand.
+5. **Honest shortcuts.** A short form is fine when it means exactly the same as a
+   longer form that you already know, and the error messages stay clear.
+6. **Errors are values.** They follow the normal flow of the program and are never
+   thrown.
+7. **One language.** A feature that is good alone but does not fit with the rest is
+   rejected or waits.
+8. **A simple compiler.** A nice feature that makes the compiler much more complex
+   must justify that.
 
-## Non-Goals
+## What it does not want to be
 
-YAR is not trying to be:
+- a language with every feature
+- a place for experiments with types
+- a language with macros; the compiler owns a fixed set of derives
+- a language with exceptions or hidden conversions
+- a language with several equal ways to do a common thing
 
-- a kitchen-sink language
-- a research language for type theory experiments
-- a macro-heavy language; derives are a fixed set that the compiler owns
-- an implicit or exception-driven language
-- a language where cleverness is preferred over readability
-- a language that grows by accumulating features without a strong interaction story
+## Types
 
-## Core Design Principles
+Types should be easy to understand and easy to check in one place. Yar infers a
+type only where it is obvious, and asks you to write it where it matters. It
+resists type features that are hard to teach or hard to explain in an error
+message.
 
-### 1. Readable over clever
+## Before a feature is accepted
 
-The language should be easy to scan and easy to explain.
-Syntax should not require “decoding”.
+Each step of the language adds at most one large feature for data and one for
+control flow. No large feature is accepted without written rules, a look at how it
+interacts with the others, tests, and documentation.
 
-### 2. Explicit over magical
-
-Control flow should remain visible.
-Errors, returns, and mutation should not hide behind surprising rules.
-
-### 3. Small surface area
-
-Every feature adds parser cost, checker cost, codegen cost, diagnostics cost,
-test cost, and interaction cost.
-The language should earn new surface area slowly.
-
-### 4. Strict where it helps
-
-The language may choose stricter rules when those rules improve correctness,
-reduce ambiguity, or simplify reasoning.
-
-### 5. Sugar must be honest
-
-Sugar is allowed when:
-
-- it desugars cleanly into already-understood semantics
-- it does not create a second semantic model
-- diagnostics remain understandable
-- control flow remains apparent
-
-### 6. Errors are values
-
-Errors are part of normal program logic.
-The language does not use exception-style hidden unwinding as its primary model.
-
-### 7. One coherent language
-
-Features must fit together.
-A feature that is individually appealing but awkward in combination with the rest
-of the language should be rejected or deferred.
-
-### 8. Implementation simplicity matters
-
-Compiler simplicity is a language design constraint, not an afterthought.
-A “nice” feature that causes disproportionate compiler complexity must justify
-that cost clearly.
-
-## Syntax Philosophy
-
-YAR should generally prefer:
-
-- short, direct forms
-- keyword-light syntax where readability stays high
-- familiar control-flow shapes
-- a consistent, unsurprising grammar
-
-YAR should generally avoid:
-
-- symbolic soup
-- multiple equivalent ways to express the same common operation
-- syntax that is terse but unclear
-- features whose edge cases dominate their value
-
-## Type Philosophy
-
-YAR should have a strong, explicit type discipline where that improves the
-language.
-
-The type system should aim to be:
-
-- easy to understand
-- locally checkable
-- explicit in important places
-- strict enough to prevent sloppy usage patterns
-- conservative about inference outside obvious cases
-
-The language should resist type-system complexity that is hard to teach, hard to
-diagnose, or hard to implement cleanly.
-
-## Error Philosophy
-
-Errors are explicit and handled in normal control flow.
-
-The language should support:
-
-- direct return of errors
-- concise propagation sugar
-- concise local handling sugar
-
-The language should avoid:
-
-- exception-style hidden control flow
-- catch/throw style semantics as the default model
-- sugar that obscures where an error goes
-
-## Complexity Budget
-
-For each milestone, prefer:
-
-- at most one meaningful new data-modeling feature
-- at most one meaningful new control-flow feature set
-- no major feature without written semantics
-- no major feature without interaction analysis
-- no major feature without tests and updates to its owned public and internal
-  current-state documentation
-
-## Design Standard
-
-A feature is a good fit for YAR when it is:
-
-- easy to explain
-- easy to read
-- semantically boring in a good way
-- implementable without heroic machinery
-- consistent with the rest of the language
+A feature fits Yar when it is easy to explain, easy to read, boring in a good way,
+possible to build without heroics, and consistent with the rest.

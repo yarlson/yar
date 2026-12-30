@@ -69,7 +69,8 @@ Do not leave implementation truth split across stale docs.
 Update the smallest necessary set of:
 
 - `docs/context/` for current internal architecture and operations
-- `docs/YAR.md` for current public language and API behavior
+- `docs/YAR.md` for the current public language, `docs/stdlib.md` for the
+  standard library, and `docs/cli.md` for the `yar` tool
 - `LLM.txt` as the derived compact mirror of current behavior
 - `docs/language/decisions.md` for accepted, rejected, deferred, or withdrawn
   rationale

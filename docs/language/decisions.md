@@ -155,7 +155,8 @@ be implicitly zeroable.
 
 Status: accepted
 
-`docs/YAR.md` is the public reference for implemented behavior. `docs/context/`
+`docs/YAR.md`, `docs/stdlib.md`, and `docs/cli.md` are the public references for
+the implemented language, standard library, and tool. `docs/context/`
 is the contributor-facing description of the current architecture and its
 operational boundaries. This file records locked decisions. Proposals preserve
 design history and may contain explicitly labeled deferred or superseded work;

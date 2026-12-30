@@ -8,8 +8,10 @@ and documented. It owns process and document roles, not language semantics.
 Use the narrowest authoritative source for the question:
 
 1. Compiler/runtime code and executable tests are the behavioral authority.
-2. [`docs/YAR.md`](../YAR.md) is the canonical public reference for the
-   currently implemented language, CLI, and standard library.
+2. [`docs/YAR.md`](../YAR.md), [`docs/stdlib.md`](../stdlib.md), and
+   [`docs/cli.md`](../cli.md) are the canonical public references for the
+   currently implemented language, standard library, and tool. Their examples
+   must compile. Implementation details belong in `docs/context/`.
 3. [`docs/context/`](../context/context-map.md) is the canonical current internal
    architecture, operational, and contributor context.
 4. [`LLM.txt`](../../LLM.txt) is a compact derived mirror. It is never an
@@ -113,7 +115,7 @@ current language reference.
 
 When behavior changes:
 
-- update `docs/YAR.md` for public language/API behavior;
+- update `docs/YAR.md`, `docs/stdlib.md`, or `docs/cli.md` for public behavior;
 - update only the affected `docs/context/` files for internal architecture or
   operations;
 - update `LLM.txt` as the compact derived mirror;
@@ -142,7 +144,7 @@ Before marking implementation complete, verify:
 
 - code implements every accepted guarantee;
 - automated tests cover behavior, edge cases, and failure paths;
-- `docs/YAR.md` and affected `docs/context/` files describe reality;
+- the public references and affected `docs/context/` files describe reality;
 - `LLM.txt` matches those current sources;
 - the proposal registry and decision log are accurate.
 

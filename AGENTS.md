@@ -60,7 +60,8 @@ delivery to its owning repository.
 Documentation ownership is defined in `docs/language/process.md`:
 
 - code and executable tests are behavioral authority
-- `docs/YAR.md` owns current public behavior
+- `docs/YAR.md` owns the current public language, `docs/stdlib.md` the standard
+  library, and `docs/cli.md` the `yar` tool
 - `docs/context/` owns current internal architecture and operations
 - `LLM.txt` is a derived compact mirror
 - proposals own design and implementation evidence

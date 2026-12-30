@@ -88,8 +88,8 @@ taskgroups, and platform ABI differences.
 ## Truth Sync
 
 Language work is not done until the affected owned surfaces agree. Code and
-executable tests are behavioral authority; `docs/YAR.md` owns current public
-behavior, `docs/context/` owns current internal architecture, and `LLM.txt` is
+executable tests are behavioral authority; `docs/YAR.md`, `docs/stdlib.md`, and
+`docs/cli.md` own current public behavior, `docs/context/` owns current internal architecture, and `LLM.txt` is
 derived. Proposals own design and implementation evidence, with their metadata
 synchronized into `docs/language/README.md`; decisions own rationale and the
 roadmap owns future planning only. Update `testdata/` and external syntax

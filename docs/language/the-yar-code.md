@@ -1,226 +1,203 @@
 # The Yar Code
 
-These are the articles of the Yar programming language. They describe how Yar
-programs are written, how the language works, and why certain things are the way
-they are.
+This is how to write good Yar. Most of these rules are choices that the language
+already made; the rest is style. When two articles conflict, the lower number
+wins.
 
-When two articles conflict, the lower number wins.
+For every detail of the language, see the [reference](../YAR.md).
 
----
+## I. Decide what happens to every error
 
-**I. Handle every error at the call site.**
-Yar has no exceptions. Every function that can fail returns `!T` or `error`.
-The caller must `return` the result directly, propagate it with `?`, or handle
-it with `or |err| { ... }`. Raw errorable values cannot be stored, passed, or
-ignored — the compiler rejects them.
+Pass an error on with `?` when the caller should decide. Handle it with `or` when
+you know a good answer here.
 
 ```
-content := fs.read_file(path)?
-count := strings.count(content, needle) or |err| { return 0 }
+import "std/fs"
+
+fn load(path str) !str {
+    return fs.read_file(path)
+}
+
+fn load_or_empty(path str) str {
+    return fs.read_file(path) or |err| {
+        return ""
+    }
+}
 ```
 
-**II. Write the types out.**
-Yar does not infer generic type arguments, does not coerce between named types,
-and does not auto-convert between pointer and value receivers. Function
-parameters carry explicit types, generic call sites carry explicit type
-arguments, and method calls match the receiver exactly.
+Do not hide an error that somebody needs. An empty string for a missing optional
+file is fine. An empty string for a full disk is not.
+
+## II. Lend first, move when you must, clone last
+
+A parameter borrows by default, and that is right for most functions. Take a value
+with `move` when you store it. Use `clone` when two places really need their own
+copy, and not only to make the compiler quiet.
 
 ```
-box := Box[i32]{value: 42}
-first := first[str](names)
+struct Team {
+    members []str
+}
+
+fn count(team Team) i32 {
+    return len(team.members)
+}
+
+fn new_team(move members []str) Team {
+    return Team{members: members}
+}
 ```
 
-**III. Keep imports qualified.**
-Imported names stay qualified in every use. There are no wildcard imports, no
-aliases, and no injected names. When you read `strings.contains(s, sub)`, you
-know where `contains` lives.
+## III. Say what a function needs
+
+A function that uses files or the clock should list them with `needs`. The program
+gives it the real ones, and a test gives it others.
+
+```
+import "std/fs"
+
+fn has_config() bool needs { fs.Files } {
+    fs.Files.read_file("config.json") or |err| {
+        return false
+    }
+    return true
+}
+
+test "no config in an empty directory" {
+    provide { fs.Files = fs.memory() } {
+        assert !has_config()
+    }
+}
+```
+
+## IV. State the rule, then the example
+
+If something is true for every input, write a test with parameters, and let Yar
+look for the input that breaks it. Add a plain test for a case that a reader
+should see.
 
 ```
 import "std/strings"
-import "std/fs"
 
-ok := strings.has_prefix(name, "test_")
-data := fs.read_file(name)?
+test "text survives a split and a join" (text str) {
+    assert strings.join(strings.split(text, ","), ",") == text
+}
+
+test "a split keeps empty parts" {
+    assert len(strings.split("a,,b", ",")) == 3
+}
 ```
 
-**IV. Use `?` for propagation, `or` for recovery.**
-`?` propagates an error upward — use it when the caller should decide.
-`or |err| { ... }` handles an error locally — use it when you have a fallback.
-Do not mix them on the same expression. Pick one intent.
+## V. Use an enum for a choice
+
+When a value is one of a few things, make an enum and use `match`. Do not use
+strings, numbers, or several `bool` fields. Avoid `else` in a `match` of your own
+enum, because without it the compiler shows every place that a new case touches.
 
 ```
-// propagate: let the caller deal with it
-line := fs.read_file(path)?
+enum Payment {
+    Cash
+    Card { last_digits str }
+}
 
-// recover: provide a default
-line := fs.read_file(path) or |err| { return "" }
-```
-
-**V. Model variants with enums and `match`.**
-Enums represent closed sets. `match` must cover every case — the compiler
-enforces exhaustiveness. Use payload cases to carry data. Use `_` to ignore a
-payload you don't need. When branching on an enum, prefer `match` over chains
-of `if`; enum values do not support `==` or `!=`.
-
-```
-enum Shape {
-    Circle { radius i32 }
-    Rect {
-        w i32
-        h i32
+fn describe(payment Payment) str {
+    match payment {
+    case Payment.Cash {
+        return "cash"
+    }
+    case Payment.Card(card) {
+        return "card ending in ${card.last_digits}"
+    }
     }
 }
-
-match shape {
-case Shape.Circle(c) {
-    print(to_str(c.radius))
-}
-case Shape.Rect(r) {
-    print(to_str(r.w * r.h))
-}
-}
 ```
 
-**VI. Use pointers for mutation and recursion, not convenience.**
-Yar passes structs by value. If a method needs to mutate the receiver, use a
-pointer receiver. If a data structure is recursive, use `*T` to break the cycle.
-A pointer owns its target. Pass `&value` to lend a value, and return `&value` to
-give it away.
+## VI. Own trees, index graphs
+
+A pointer owns its target, which fits a list or a tree. When two things refer to
+the same third thing, keep all of them in a slice or a map, and store indexes or
+keys.
 
 ```
-fn (u *User) rename(name str) void {
-    (*u).name = name
-}
-
 struct Node {
+    name str
+    edges []i32
+}
+
+struct Graph {
+    nodes []Node
+}
+
+fn neighbor(graph Graph, node i32, edge i32) str {
+    return graph.nodes[graph.nodes[node].edges[edge]].name
+}
+```
+
+## VII. Do not let a missing key surprise you
+
+A map lookup can fail, and `?` returns `error.MissingKey` to a caller who may not
+know about your map. Handle it where you know what a missing key means.
+
+```
+fn count_word(counts map[str]i32, word str) void {
+    seen := counts[word] or |err| {
+        counts[word] = 1
+        return
+    }
+    counts[word] = seen + 1
+}
+```
+
+## VIII. Hide first, export later
+
+Everything is private until you write `pub`. Export the smallest set of names. If
+a struct must keep a promise about its fields, keep them private and export a
+function that makes it.
+
+```
+pub struct Percent {
     value i32
-    next *Node
+}
+
+pub error OutOfRange
+
+pub fn percent(value i32) !Percent {
+    if value < 0 || value > 100 {
+        return error.OutOfRange
+    }
+    return Percent{value: value}
 }
 ```
 
-**VII. Prefer slices over arrays for dynamic data.**
-Arrays are fixed-size and stack-friendly. A slice owns its elements and grows.
-`append` takes the slice and returns it, so reassign the result. Slicing gives a
-view of the same elements.
+## IX. Keep interfaces small
 
-```
-items := []str{}
-items = append(items, "one")
-items = append(items, "two")
-part := items[0:1]
-```
-
-**VIII. Maps return errors, not zero values.**
-Map lookup returns `!V`. A missing key is `error.MissingKey`, not a silent
-default. Use `has` to check presence before lookup, or handle the error
-directly.
-
-```
-if has(counts, key) {
-    n := counts[key]?
-    print(to_str(n))
-}
-
-n := counts[key] or |err| { return 0 }
-```
-
-**IX. Export with `pub`, hide by default.**
-Top-level declarations are package-private unless marked `pub`. Exported
-declarations cannot leak package-local types through their public surface —
-the compiler rejects this. Struct fields follow the same default: mark a field
-`pub` only when it belongs to the public representation. A private field makes
-external struct literals invalid; package constructors and methods own that
-representation.
-
-```
-pub struct User {
-    id i32
-    pub name str
-}
-
-pub fn new_user(id i32, name str) User {
-    return User{id: id, name: name}
-}
-```
-
-**X. Use interfaces for behavior, not structure.**
-Interfaces describe methods only. Concrete types satisfy them implicitly, but
-receiver matching stays exact: a method on `T` does not satisfy a requirement
-implemented only on `*T`, and vice versa.
+Write an interface where you use it, with only the methods that you call. One or
+two methods are normal. If only one type will ever satisfy it, and no test needs
+another, use the type itself.
 
 ```
 interface Writer {
-    write(msg str) !void
+    write(text str) !void
 }
 
-fn emit(w Writer) !void {
-    return w.write("ok")
-}
-```
-
-Keep interfaces small and behavior-focused. They are best at package
-boundaries, not as a replacement for clear concrete data types.
-
-**XI. Closures capture by value.**
-Function literals capture outer locals at creation time, by value. The captured
-values are read-only inside the closure. If you need a closure to observe later
-changes, pass a pointer explicitly. A named function is also a value, so pass
-`handler` instead of wrapping it in a literal that only forwards its arguments.
-
-```
-fn make_adder(base i32) fn(i32) i32 {
-    return fn(delta i32) i32 {
-        return base + delta
-    }
+fn greet(out Writer) !void {
+    return out.write("hello")
 }
 ```
 
-**XII. Use the stdlib before writing your own.**
-The embedded standard library covers strings, UTF-8, conversions, sorting,
-paths, filesystem, process execution, environment, stderr, TCP networking,
-HTTP serving and routing, URL and query decoding, JSON, and time. Stdlib packages
-use compiler-owned `std/...` paths and cannot be shadowed. Same-named bare user
-packages remain separate packages.
+## X. Give shared state to one task
 
-```
-import "std/strings"
-import "std/sort"
-import "std/conv"
+Tasks do not share slices, maps, or pointers. Let one task own the state, and let
+the others send it messages through a channel.
+[`examples/todo_api`](../../examples/todo_api/main.yar) is built like this. When you
+only need the results, a `taskgroup` is enough.
 
-parts := []str{"c", "a", "b"}
-sort.strings(parts)
-joined := strings.join(parts, ", ")
-```
+## XI. Give every wait a limit
 
-**XIII. `nil` needs a type.**
-`nil` is only valid where the compiler knows the pointer type. You cannot write
-`p := nil` because there is no type to infer. Declare the variable with a type,
-or use `nil` in a context that already expects a specific pointer.
+A network call can wait for a long time. Set a deadline, or put the call in a
+`race` with a task that sleeps and returns an error.
 
-```
-var next *Node = nil
-node := Node{value: 1, next: nil}
-```
+## XII. Use the standard library first
 
-**XIV. Say what a function needs.**
-A function that reads files or the clock lists those services with `needs`. The
-program binds the real ones once with `provide`, and each test binds its own.
-
-```
-fn page_size() i64 needs { fs.Files } { ... }
-
-provide { fs.Files = fs.memory() } {
-    assert page_size() == 25
-}
-```
-
-**XV. State the property, then the example.**
-When a rule holds for every input, write a test block with parameters. The
-compiler finds a small input that breaks it. Use a plain test block for a case
-that a reader should see.
-
-```
-test "encoding round-trips" (text str) {
-    assert decode(encode(text))? == text
-}
-```
+It has text, files, time, JSON, HTTP, SQL, and more. Look
+[there](../stdlib.md) before you write a helper or add a dependency.
