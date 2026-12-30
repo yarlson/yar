@@ -1740,7 +1740,8 @@ mod tests {
                 // SAFETY: these calls only read the state of this process.
                 assert_eq!(unsafe { libc::tcgetpgrp(0) }, unsafe { libc::getpgrp() });
                 // Ctrl-C, which the test types now, must stop this process too.
-                let _ = read("echo ready >/dev/tty; sleep 30");
+                // `read` runs in the shell: dash holds Ctrl-C back while it starts a program.
+                let _ = read("echo ready >/dev/tty; read -r line </dev/tty");
                 std::process::exit(3);
             }
             #[cfg(target_os = "linux")]
