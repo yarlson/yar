@@ -81,7 +81,7 @@ fn copy_to_runtime_string(builder: &[u8]) -> YarStr {
 
     let len = i64::try_from(builder.len())
         .unwrap_or_else(|_| super::runtime_fail(b"runtime failure: invalid string length\n"));
-    let buf = super::memory::alloc_bytes(builder.len());
+    let buf = super::memory::alloc(builder.len());
     // SAFETY: buf points to builder.len() writable bytes allocated above.
     unsafe {
         ptr::copy_nonoverlapping(builder.as_ptr(), buf, builder.len());

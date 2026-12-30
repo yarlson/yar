@@ -16,6 +16,7 @@ pub enum Kind {
     Question,
     Comma,
     Dot,
+    At,
     Amp,
     LParen,
     RParen,
@@ -36,6 +37,16 @@ pub enum Kind {
     StarAssign,
     SlashAssign,
     PercentAssign,
+    Caret,
+    ShiftLeft,
+    ShiftRight,
+    ShiftRightLogical,
+    AmpAssign,
+    PipeAssign,
+    CaretAssign,
+    ShiftLeftAssign,
+    ShiftRightAssign,
+    ShiftRightLogicalAssign,
     Less,
     LessEqual,
     Greater,
@@ -87,6 +98,7 @@ impl fmt::Display for Kind {
             Kind::Question => "?",
             Kind::Comma => ",",
             Kind::Dot => ".",
+            Kind::At => "@",
             Kind::Amp => "&",
             Kind::LParen => "(",
             Kind::RParen => ")",
@@ -107,6 +119,16 @@ impl fmt::Display for Kind {
             Kind::StarAssign => "*=",
             Kind::SlashAssign => "/=",
             Kind::PercentAssign => "%=",
+            Kind::Caret => "^",
+            Kind::ShiftLeft => "<<",
+            Kind::ShiftRight => ">>",
+            Kind::ShiftRightLogical => ">>>",
+            Kind::AmpAssign => "&=",
+            Kind::PipeAssign => "|=",
+            Kind::CaretAssign => "^=",
+            Kind::ShiftLeftAssign => "<<=",
+            Kind::ShiftRightAssign => ">>=",
+            Kind::ShiftRightLogicalAssign => ">>>=",
             Kind::Less => "<",
             Kind::LessEqual => "<=",
             Kind::Greater => ">",
@@ -151,11 +173,34 @@ pub fn compound_assign_op(kind: Kind) -> Option<Kind> {
         Kind::StarAssign => Some(Kind::Star),
         Kind::SlashAssign => Some(Kind::Slash),
         Kind::PercentAssign => Some(Kind::Percent),
+        Kind::AmpAssign => Some(Kind::Amp),
+        Kind::PipeAssign => Some(Kind::Pipe),
+        Kind::CaretAssign => Some(Kind::Caret),
+        Kind::ShiftLeftAssign => Some(Kind::ShiftLeft),
+        Kind::ShiftRightAssign => Some(Kind::ShiftRight),
+        Kind::ShiftRightLogicalAssign => Some(Kind::ShiftRightLogical),
         _ => None,
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) fn is_arithmetic_op(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Plus
+            | Kind::Minus
+            | Kind::Star
+            | Kind::Slash
+            | Kind::Percent
+            | Kind::Amp
+            | Kind::Pipe
+            | Kind::Caret
+            | Kind::ShiftLeft
+            | Kind::ShiftRight
+            | Kind::ShiftRightLogical
+    )
+}
+
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Position {
     pub file: String,
     pub line: usize,

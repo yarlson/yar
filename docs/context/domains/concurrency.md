@@ -23,14 +23,12 @@
   valid spawn targets.
 - A direct host-intrinsic spawn also needs a task wrapper. Only `fs.read_file`
   currently has one; other host calls can be made from an inline literal.
-- Spawn arguments and inline-literal captures must be share-safe. Scalars,
-  `str`, and `error` are share-safe. Fixed arrays, enums, and non-resource
-  structs are share-safe only when every contained value is share-safe.
-  `!T` and `chan[T]` are share-safe only when `T` is share-safe; `!void` is
-  also share-safe.
-- Pointers, slices, maps, interfaces, function values, file resource structs,
-  and aggregates containing any of them cannot cross a spawn boundary. Typed
-  `net.Conn` and `net.Listener` values are share-safe resource references.
+- Spawn arguments and captures are owned by the task. The ownership check rejects
+  a view or a borrowed value, so tasks never share a slice, map, or pointer.
+- Function values and file resource structs, and values that contain them, cannot
+  cross a spawn boundary. An interface crosses when every type that the program
+  uses as it has only plain values and channels. The checker decides this after
+  all bodies.
 - Spawn result types are unrestricted by share-safety because results become
   visible to the parent only after the taskgroup joins.
 - `spawn` is rejected outside a taskgroup body.
@@ -49,13 +47,24 @@
   the same body.
 - The final result slice preserves spawn order, not completion order.
 
+## Race and Cancellation
+
+- `race T { ... }` lowers to a taskgroup over `[]T` that waits with
+  `yar_race_wait` and indexes the single returned element.
+- Each taskgroup owns a scope with a canceled flag and a link to the scope of the
+  task that created it. A task is canceled when its scope or any ancestor is.
+- `yar_race_wait` waits for the first finished task, cancels the scope, joins
+  every task, and returns the winner's slot.
+- Cancellation sets the flag, then wakes sleepers and channel waiters under the
+  locks that they check it with. Socket waits and child-process waits poll it.
+- Results: `sleep` gives `time.Canceled`; channel and socket operations give
+  `error.Closed`; child processes are terminated.
+- Cancellation never stops a thread. A task that only computes delays the join.
+
 ## Value Boundary
 
-- Spawn arguments and captures use the ordinary calling convention, so the
-  task receives shallow value copies rather than deep copies.
-- The checker applies the share-safety rule transitively to prevent those
-  copies from carrying mutable aliases into another thread. Channels are the
-  explicit exception because their runtime operations synchronize shared use.
+- Spawn arguments and captures move into the task's context block. Strings and
+  channels are the only shared values; both count their owners atomically.
 - Bare `i64` values are treated as scalars. The checker cannot distinguish an
   ordinary integer from a raw runtime or OS handle represented as `i64`, so
   such handles are not rejected by this boundary.
@@ -88,8 +97,8 @@
 - `chan_close` closes the channel and is non-errorable.
 - Channels are FIFO and bounded; send blocks while the buffer is full and recv
   blocks while it is empty and still open.
-- A channel is a managed opaque token backed by registry-owned synchronized
-  state. Collection finalizes that state when the token becomes unreachable.
+- A channel is an allocation that counts its owners. The last owner frees its
+  synchronized state and the values that are still buffered.
 
 ## Runtime Notes
 
@@ -101,22 +110,16 @@
   Linux GNU bundles include `pthread`, while Darwin uses its own Rust
   static-library contract.
 - The portable native-thread runtime supports Linux, macOS, and Windows GNU.
-  CI executes the taskgroup, channel, share-safety, filesystem, and collection
+  CI executes the taskgroup, channel, share-safety, filesystem, and memory
   fixtures on Windows rather than only cross-compiling them.
-- Every spawned thread registers as a collector mutator. Collection runs while
-  tasks are active: it stops every mutator at a safepoint or blocking runtime
-  operation and scans all of their stacks. Task contexts and managed result
-  slots stay explicit roots until the taskgroup is joined.
+- A task owns its context block: the argument and capture values move into it,
+  and the task entry consumes them. The taskgroup frees the block.
 - Task counts use checked updates; exhaustion or inconsistent decrement is a
   deterministic runtime failure rather than a wraparound.
 - The mandatory taskgroup wait consumes and reclaims its compiler-internal
   handle after taking ownership of the tasks to join.
-- Channel buffers are managed objects referenced by the channel token and
-  traced with the element's pointer layout. Consumed slots are cleared;
-  finalization removes unreachable external channel state.
-- Blocking channel waits, task joins, and runtime resource waits count as
-  stopped for collection. A thread that wakes during a collection releases the
-  channel or resource lock before waiting for the collection to finish.
+- A successful send moves the value into the buffer. When the channel is closed,
+  the sender keeps the value, and generated code drops it.
 - Runtime stdout and stderr writes are atomic per call. Fatal paths omit their
   diagnostic whenever any task is unjoined, then immediately terminate the
   whole process without waiting for output, shutdown handlers, or other tasks.
@@ -127,3 +130,11 @@
   close is non-interrupting and has no implicit durability sync. String-builder
   handles have no close operation and remain registered for the process
   lifetime.
+
+## Simulated Time
+
+`crates/yar-runtime/src/simulation.rs` moves simulated time when all tasks are
+blocked. Every blocking task operation must go through `simulation::blocking`
+with a test that tells when it can go on. A blocking operation without it counts
+as running, and simulated time then waits for it. Do not hold a channel lock when
+you call `blocking`, because the tests take that lock.

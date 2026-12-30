@@ -17,7 +17,7 @@ workspace:
   or external tooling projections.
 - Windows GNU CI builds the native CLI/runtime bundle and executes the
   taskgroup, channel, share-safety, filesystem, networking, and
-  garbage-collection fixtures under a forced 1 KiB collection threshold. It
+  memory fixtures with `YAR_MEMORY_CHECK=1`. It
   also runs the focused networking runtime tests natively on Windows.
 - `./scripts/verify-rust-testdata.sh` builds the Rust CLI and Rust runtime
   once, then verifies that the Rust CLI can native-build every checked-in

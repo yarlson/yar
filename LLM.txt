@@ -2,7 +2,7 @@
 
 YAR is a small, compiled language with direct syntax, explicit types, errors as values, and LLVM-based native code generation via clang.
 
-Implementation note: the shipped compiler CLI is the Rust 2024 `yar` binary from `crates/yar-cli`; `crates/yar-compiler` owns Rust token, diagnostic, AST, lexer, parser, package-graph loading, package-lowering, monomorphization, semantic checking, and LLVM emission. Semantic analysis produces a checked program: `check` stops there, while code-producing commands explicitly invoke LLVM emission. The emitter produces clang-accepted LLVM for every checked-in `testdata/**/main.yar` entry program, including stdlib-backed host packages and the native main wrapper. `crates/yar-cli` provides `check`, `emit-ir`, `build`, host `run`, host `test`, `init`, dependency manifest, lock, fetch, and update commands, plus origin-scoped package loading. `crates/yar-process-control` owns typed missing-executable errors, absolute subprocess deadlines, captured-output draining, Unix process-group containment, Windows Job Object containment, and Unix signal forwarding for timed tools. Native build/run/test paths validate a target runtime bundle before linking: `YAR_RUNTIME_BUNDLE` selects an explicit bundle, releases install `runtimes/<target-triple>/`, and host source builds use the same checked-in manifests with a Cargo-built archive. Bundle metadata fixes the target, runtime ABI, compiler compatibility, archive, and ordered native libraries. `crates/yar-runtime` is the Rust runtime crate and exports the C ABI `yar_*` helpers used by generated code for allocation, strings, maps, string builders, taskgroups, channels, argv, environment, child processes, filesystem, and TCP networking.
+Implementation note: the shipped compiler CLI is the Rust 2024 `yar` binary from `crates/yar-cli`; `crates/yar-compiler` owns Rust token, diagnostic, AST, lexer, parser, package-graph loading, package-lowering, monomorphization, semantic checking, and LLVM emission. Semantic analysis produces a checked program: `check` stops there, while code-producing commands explicitly invoke LLVM emission. The emitter produces clang-accepted LLVM for every checked-in `testdata/**/main.yar` entry program, including stdlib-backed host packages and the native main wrapper. `crates/yar-cli` provides `new`, `check`, `emit-ir`, `build`, host `run`, host `test`, `init`, dependency manifest, lock, fetch, and update commands, plus origin-scoped package loading. `crates/yar-process-control` owns typed missing-executable errors, absolute subprocess deadlines, captured-output draining, Unix process-group containment, Windows Job Object containment, and Unix signal forwarding for timed tools. Native build/run/test paths validate a target runtime bundle before linking: `YAR_RUNTIME_BUNDLE` selects an explicit bundle, releases install `runtimes/<target-triple>/`, and host source builds use the same checked-in manifests with a Cargo-built archive. Bundle metadata fixes the target, runtime ABI, compiler compatibility, archive, and ordered native libraries. `crates/yar-runtime` is the Rust runtime crate and exports the C ABI `yar_*` helpers used by generated code for allocation, strings, maps, string builders, taskgroups, channels, argv, environment, child processes, filesystem, and TCP networking.
 
 ## Project Structure
 
@@ -74,7 +74,10 @@ fn main() i32 {
 
 Map key types: `bool`, `i32`, `i64`, `str` only.
 
-String escapes: `\n`, `\t`, `\\`, `\"`
+String escapes: `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, `\$`
+
+Interpolation: `"n=${count + 1}"` inserts `to_str(expr)`; write `\${` for a
+literal `${`.
 
 ## Declarations
 
@@ -84,7 +87,8 @@ var count i32 = 0          // typed declaration with initializer
 var user User              // typed declaration (zero value)
 ```
 
-Locals are block-scoped, reassignable, cannot be redeclared in same scope.
+Locals are block-scoped, reassignable, cannot be redeclared in same scope, and
+may shadow a local of an enclosing block.
 Initializer-free `var name T` requires an implicit zero accessible in the
 current package. Zeroable leaves are bool, i32, i64, str, pointers, slices,
 interfaces, and channels. Maps, functions, errors, and enums require explicit
@@ -195,6 +199,24 @@ fn add(a i32, b i32) i32 {
     return a + b
 }
 ```
+
+## Services
+
+```yar
+fn page_size() i64 needs { fs.Files } {          // needs lists interfaces
+    text := fs.Files.read_file("p") or |err| { return 25 }
+    return conv.to_i64(len(text))
+}
+
+provide { fs.Files = fs.memory(), time.Clock = time.system_clock() } {
+    n := page_size()                             // services come from scope
+}
+```
+
+- Calls need every service bound by `provide` or by the caller's own `needs`;
+  otherwise it is a compile-time error
+- A function value captures the services bound where it is created
+- Not on `main` or methods; such functions cannot be `spawn` targets
 
 ## Methods
 
@@ -359,15 +381,33 @@ results := taskgroup []i32 {
   function or an immediately called inline function literal
 - `taskgroup []void` and `taskgroup []!T` are valid
 
+```yar
+page := race !str {        // first result wins, even an error
+    spawn fetch("primary")
+    spawn limit(500)       // a task that sleeps, then returns an error
+}?
+```
+
+- `race T { ... }` yields one `T`, cancels the other tasks, and joins them;
+  `T` cannot be `void`
+- In a canceled task, sleep returns `time.Canceled`, blocked channel and socket
+  operations return `error.Closed`, and child processes stop; pure computation
+  is not interrupted
+
 ## Operators
 
 Arithmetic: `+`, `-`, `*`, `/`, `%`
+A line that starts with `(`, `[`, or `*` starts a new statement.
 `i32`/`i64` addition, subtraction, multiplication, and negation wrap to the
 operand width. Division and remainder trap on zero divisors and `MIN / -1`.
 Comparison: `<`, `<=`, `>`, `>=`, `==`, `!=`
+Bits: `&`, `|`, `^`, `<<`, `>>` (keeps the sign), `>>>` (fills with zeros), on two
+`i32` or two `i64`. `&` and shifts bind like `*`; `|` and `^` bind like `+`. A
+shift outside the width traps. Hexadecimal literals: `0xff`.
 Boolean: `&&` (short-circuit AND), `||` (short-circuit OR)
 Unary: `-` (negate), `!` (not), `&` (address-of), `*` (dereference)
-Compound assignment: `+=`, `-=`, `*=`, `/=`, `%=`. The target is evaluated
+Compound assignment: `+=`, `-=`, `*=`, `/=`, `%=`,
+`&=`, `|=`, `^=`, `<<=`, `>>=`, `>>>=`. The target is evaluated
 once. Map elements do not support compound assignment because lookup is
 errorable.
 String: `+` (concatenation), `==`/`!=` (equality), `s[i]` (byte), `s[i:j]`, `s[i:]`, `s[:j]` (slice)
@@ -396,7 +436,7 @@ result := divide(10, 0) or |err| {
     return 0    // must exit block (return/break/continue)
 }
 
-// Direct return of errorable
+// Direct return of errorable; `return err` with an error value also works
 fn wrapper() !i32 {
     return divide(10, 2)
 }
@@ -483,12 +523,10 @@ taskgroup []void {
   spawned; direct host-intrinsic spawns require task-wrapper support, which is
   currently available only for `fs.read_file`
 - spawned call return type must match the taskgroup element type exactly
-- spawn arguments and inline-literal captures must be recursively share-safe
-- share-safe inputs are scalars, `str`, `error`, arrays, enums, non-resource
-  structs, typed `net.Conn` and `net.Listener` references, `!T`, and `chan[T]`
-  when every contained type is share-safe; `!void` is also share-safe
-- pointers, slices, maps, interfaces, functions, file resource structs, and
-  values containing them cannot cross a spawn boundary
+- spawn arguments and inline-literal captures move into the task; `clone` a
+  value to keep it
+- interfaces, functions, file resource structs, and values containing them
+  cannot cross a spawn boundary
 - result types are unrestricted because results become visible only after join
 - `spawn` is rejected inside a function literal nested under the same taskgroup
 - `return` is rejected inside a taskgroup body
@@ -501,12 +539,12 @@ taskgroup []void {
 - channels support `==` and `!=` identity comparison
 - each successful `spawn` starts one native OS thread immediately on Linux,
   macOS, and Windows GNU
-- taskgroup joins reclaim their internal handles; unreachable managed channel
-  tokens finalize their synchronized external state and buffered roots
+- taskgroup joins reclaim their internal handles; the last owner of a channel
+  frees it and its buffered values
 - task accounting rejects overflow/underflow; runtime stdout/stderr writes are
   atomic per call; fatal paths omit diagnostics while any task is unjoined,
   then immediately terminate without waiting or running shutdown handlers
-- arguments and captures are shallow copies, not deep copies; bare `i64`
+- bare `i64`
   handles remain indistinguishable from ordinary scalar integers to the checker
 - runtime-backed handles are kind-checked, generation-tagged, positive
   process-local opaque `i64` tokens with synchronized state; this prevents
@@ -597,6 +635,8 @@ fs.remove_all(path) !void
 fs.temp_dir(prefix) !str
 fs.open_read(path) !fs.File
 fs.open_write(path) !fs.File
+fs.open_shared(path) !fs.SharedFile   // read_at, append, truncate, sync, try_lock, unlock, close
+fs.rename(from, to) !void
 ```
 
 `fs.File` has a private runtime-handle field and these methods:
@@ -605,6 +645,8 @@ fs.open_write(path) !fs.File
 read(max_bytes i32) !str
 write(data str) !i32
 close() !void
+start_tls(server_name str) !net.Conn   // verified TLS 1.3 client; use the result
+Listener.use_certificate(certificate str, key str) !void   // PEM; accepted conns use TLS
 shutdown_write() !void  // send EOF after writes; keep read half open
 ```
 
@@ -614,6 +656,9 @@ token. Closing removes the token so new lookups fail, then waits for an
 operation holding the file lock before releasing it; close does not interrupt
 blocking I/O or perform an implicit durability sync. Unknown, stale-generation,
 and wrong-kind tokens produce `error.Closed`.
+
+Service: `interface Files { read_file, write_file, remove_all }` with
+`fs.disk() fs.Files` and `fs.memory() fs.Files`.
 
 Errors: `fs.NotFound`, `fs.PermissionDenied`, `fs.AlreadyExists`,
 `fs.InvalidPath`, `fs.InvalidArgument`, `error.Closed`, `fs.IO`
@@ -703,6 +748,7 @@ removes the registry entry, wakes blocked accept/read/write calls with
 ```
 net.listen_stream(host str, port i32) !net.Listener // "" = IPv4 wildcard
 net.connect_stream(host str, port i32) !net.Conn    // synchronous DNS + connect
+net.connect_stream_within(host str, port i32, timeout_millis i32) !net.Conn
 net.resolve(host str, port i32) !net.Addr    // first IPv4 or IPv6 result
 ```
 
@@ -737,13 +783,14 @@ before a handle exists. Sibling close ends blocked accept/read/write with
 `error.Closed`.
 `shutdown_write` serializes after earlier writes and preserves the read half.
 
-Errors: `net.ConnectionRefused`, `net.Timeout`, `net.AddrInUse`,
+Errors: `net.ConnectionRefused`, `net.UntrustedCertificate`,
+`net.TLSFailure`, `net.InvalidCertificate`, `net.Timeout`, `net.AddrInUse`,
 `net.ConnectionReset`, `net.NotFound` (DNS), `net.PermissionDenied`,
 `net.InvalidArgument`, `net.IO`, `error.Closed`
 
 ### HTTP serving
 
-`std/http` provides bounded HTTP/1.1 server connections over `std/net`.
+`std/http` provides a bounded HTTP/1.1 server and client over `std/net`.
 
 ```
 Header { pub name str, pub value str }
@@ -756,8 +803,8 @@ listen(net.Addr, Limits) !Server
 response(status, body) !Response
 text(status, body) !Response
 json(status, body) !Response        // content-type: application/json
-route(method, pattern, fn(Request) !Response) !Route
-router([]Route) !Router
+route(method, pattern, move fn(Request) !Response) !Route
+router(move []Route) !Router
 
 Request.header(name) !str
 Request.header_values(name) ![]str
@@ -787,9 +834,23 @@ splitting, unsupported expectations/codings, and missing/duplicate `Host` are
 rejected. Absolute-form target authority replaces the received Host value.
 Automatic error responses are bodyless. The caller owns the accept loop,
 concurrency, cancellation, logging, and error policy. `http.Server` is
-share-safe: spawn several workers that each `accept` on it. No client, TLS,
+share-safe: spawn several workers that each `accept` on it. `server.use_certificate(chain_pem, key_pem)?` before the first
+`accept` serves https; call it again to renew. No HTTP/2,
 keep-alive, upgrades, compression, middleware, or streaming body API is
 included.
+
+Client: `https://` and `http://`, one connection per request, no redirects or
+retries. `SSL_CERT_FILE` replaces the built-in Mozilla roots; a bad certificate is
+`net.UntrustedCertificate`. 4xx and 5xx are responses, not
+errors; a malformed response is `http.InvalidResponse`.
+
+```
+get(url) !Response
+post(url, content_type, body) !Response
+client_request(method, url, body) !ClientRequest
+ClientRequest.with_header(name, value) !ClientRequest
+ClientRequest.send(Limits) !Response
+```
 
 Routing: patterns start with `/`; `{name}` matches one non-empty decoded
 segment; a final `{name...}` matches the decoded rest (possibly empty after a
@@ -838,6 +899,7 @@ encode(Value) !str     // compact; InvalidNumber, InvalidString, DuplicateName, 
 int(i64) Value
 number(text) !Value    // json.InvalidNumber
 get(Value, name) !Value            // json.NotFound, json.TypeMismatch
+get_optional(Value, name) !Value   // Null when missing
 is_null(Value) bool
 as_bool / as_str / as_i64 / as_i32 / as_array / as_object  // json.TypeMismatch
 ```
@@ -845,6 +907,22 @@ as_bool / as_str / as_i64 / as_i32 / as_array / as_object  // json.TypeMismatch
 Numbers keep validated text; `as_i64`/`as_i32` need integer text in range,
 else `json.OutOfRange`. Build values with enum constructors:
 `json.Value.String("x")`, `json.Value.Array([]json.Value{...})`.
+
+```yar
+@derive(json)              // needs import "std/json"
+struct Todo {
+    title str
+    tags []str
+    parent *Todo
+}
+
+todo := todo_from_json(json.parse(text)?)?
+out := json.encode(todo.to_json())?
+```
+
+Derived field types: `bool`, `i32`, `i64`, `str`, `[]T`, `map[str]T`, `*T`, and
+structs with `to_json` and `<name>_from_json`. Unknown members are ignored,
+missing members are `json.NotFound`, missing or null pointers are `nil`.
 
 ### time
 
@@ -854,7 +932,7 @@ Date { pub year, month, day, hour, minute, second, nanosecond, weekday i32 }
 
 now() !Timestamp                 // time.Overflow
 instant() Instant                // monotonic, process-local
-sleep(Duration) !void            // time.InvalidArgument if negative
+sleep(Duration) !void            // InvalidArgument if negative, Canceled in a canceled task
 nanoseconds(i64) Duration
 microseconds/milliseconds/seconds/minutes/hours(i64) !Duration  // time.Overflow
 duration_nanoseconds(Duration) i64
@@ -871,7 +949,12 @@ format_rfc3339(Timestamp) str                    // UTC "Z", trimmed fraction
 parse_rfc3339(str) !Timestamp                    // Z or ±HH:MM; InvalidFormat, Overflow
 ```
 
-UTC only: no local/named timezones, timers, or cancellable sleep.
+Service: `interface Clock { now, sleep }` with `time.system_clock()` and
+`time.simulated_clock(start)`. Simulated time moves only when all tasks are blocked,
+to the earliest sleep, so timeouts in tests are instant and repeatable. Tasks can
+use the clock: `spawn` copies services that have only plain values and channels.
+
+UTC only: no local/named timezones or timers.
 
 ### testing
 
@@ -897,7 +980,105 @@ testing.is_false(t, value) void
 testing.fail(t, msg) void
 ```
 
+### cli
+
+```yar
+// Comments become help text.
+@derive(cli)               // needs import "std/cli"
+struct Greet {
+    name str               // required argument
+    count *i32             // --count NUMBER, nil if absent
+    loud bool              // --loud
+    others []str           // the arguments that are left; must come last
+}
+
+args := cli.args()         // tests: cli.from([]str{"greet", "Ada"})
+options := greet_from_args(args) or |err| {
+    return args.report()   // help: stdout, 0; wrong arguments: stderr, 2
+}
+```
+
+Values are `str`, `i32`, or `i64`. Errors are `cli.Help` and `cli.Usage`.
+
+### http derive
+
+```yar
+@derive(http)                    // needs std/http and std/json
+@status(404, error.NotFound)     // the client gets the same error back
+interface Todos {
+    @get("/todos/{id}")
+    find(id i64) !Todo           // path; other scalars: query, *T optional
+    @post("/todos")
+    create(draft Draft) !Todo    // another type: JSON body
+}
+todos_serve(store, request)?     // !http.Response, inside Connection.serve
+api := todos_client(http.client("http://host:8080")?)
+```
+
+### sql
+
+```yar
+@derive(sql)               // needs import "std/sql"
+struct Todo { id i64; title str; priority *i32 }  // one field per line; *T is nil for NULL
+
+db := sql.open("todos.db")?                       // ":memory:" for tests
+db.script("create table ...; create index ...")?  // all statements or none, no parameters
+changed := db.execute("insert into todos (title) values (?)", []sql.Value{sql.text("x")})?
+rows := db.query("select * from todos", []sql.Value{})?   // []sql.Row
+todo := todo_from_row(rows[0])?
+row := db.query_one("select count(*) as n from todos", []sql.Value{})?  // or sql.NoRows
+row.as_i64("n")?                                  // as_str, as_i32, as_bool, is_null, get
+db.transaction(fn(tx sql.Database) !void { ... })?  // use tx inside; an error undoes the changes
+db.message()                                      // text of the last error
+db.close()?
+```
+
+Values: `sql.text`, `sql.integer`, `sql.boolean`, `sql.decimal("1.50")`,
+`Value.Null`, `Value.Blob(bytes)`. Column types: `integer`, `decimal`, `text`,
+`boolean`, `blob`. Types are strict. Tasks can share a `Database`. All rows are in
+memory.
+
+### crypto
+
+`random`, `equal`, `sha256`, `sha384`, `sha512`, `hmac_sha256`, `hkdf_extract`,
+`hkdf_expand`, `seal`, `open`, `x25519`, `sign_ecdsa`, `verify_ecdsa`, RSA
+verification, and X.509. Byte strings in and out. Not audited.
+
+### verify
+
+Model checking. Each function returns "" when the property holds in every
+reachable state, else a report with the shortest steps to a counterexample.
+
+```
+verify.Step[S]{action: str, state: S}
+verify.Model[S]{start: []S, next: fn(S) []verify.Step[S], key: fn(S) str, max_states: i32}
+verify.always[S](model, holds fn(S) bool) str
+verify.never_stuck[S](model, is_end fn(S) bool) str
+verify.can_reach[S](model, goal fn(S) bool) str
+verify.eventually[S](model, goal fn(S) bool) str
+```
+
 ## Testing
+
+```yar
+test "adds" {                          // any entry-package file; not in builds
+    assert add(2, 3) == 5              // reports source and both values
+    assert parse("4")? == 4            // an escaping error fails the test
+}
+
+test "sorted" (items []i32) {          // property test: 200 cases, shrunk
+    assert is_sorted(sort_copy(items))
+}
+
+test "bounded" (gen *testing.Gen) {
+    rows := gen.range_i32("rows", 0, 1000)
+    assert page_count(rows) >= 0
+}
+```
+
+Generated input types: `bool`, `i32`, `i64`, `str`, `[]i32`, `[]i64`, `[]str`,
+`*testing.Gen` (`range_i32/range_i64(name, low, high)`, `any_i32/i64/bool/str/
+i32s/i64s/strs(name)`). Bare `return` passes; `return value` is rejected.
 
 ### Test Files
 
@@ -983,7 +1164,9 @@ yar --help | yar --version # root information commands
 yar <command> --help       # command-specific usage
 yar build <path>           # compile to native executable
 yar run <path> [-- <argument>...] # build, execute, and optionally forward argv
-yar test <path>            # discover and run tests
+yar test <path>            # run tests, except passed tests that did not change
+yar test --fresh <path>    # run every test
+yar lsp                    # language server on stdin and stdout
 yar check <path>           # type-check only; no LLVM generation or artifacts
 yar emit-ir <path>         # output LLVM IR to stdout
 ```
@@ -1156,6 +1339,7 @@ local_lib = { path = "../my-local-lib" }
 
 **Commands:**
 ```bash
+yar new hello                                     # project with program and tests
 yar init                                          # create yar.toml
 yar add http https://github.com/u/repo.git --tag=v1.0.0
 yar add lib --path=../local-lib                   # local path dep
@@ -1171,9 +1355,22 @@ Cache: `$HOME/Library/Caches/yar/deps/` on macOS, otherwise
 
 ## Memory Management
 
-- Runtime-managed heap with non-moving reclamation: precise heap tracing,
-  conservative stack scanning, collection while tasks run
-- No manual free or user-visible GC builtins; collection timing is unspecified
+- No GC, no free. One owner per value; freed at scope end, on overwrite, and on
+  early exit
+- Copy: bool, i32, i64, error. Shared by count: str, chan. Move: slices, maps,
+  pointers, interfaces, function values, and any array/struct/enum with one
+- Parameters borrow; `fn f(move xs []T)`, `fn (move r T) m()`, and interface
+  `m(move xs []T)` take. Function literals always borrow
+- `clone(x)` deep copy; results are always owned
+- `v := owner.field`, `v := xs[i]`, `v := xs[a:b]` are views: invalid after the
+  owner changes, moves, or ends; cannot be returned or stored
+- `&x` borrows for arguments and locals; returned or stored, it moves x to heap
+- `s.items = append(s.items, x)` works through a pointer, and
+  `m[k] = append(m[k]?, x)` in a map
+- `&param` of a borrowed value cannot be used to change it
+- Spawn and chan_send move their values. Function values and file
+  resources cannot cross into a task
+- `YAR_MEMORY_CHECK=1` stops the program on a leak or double free
 - Allocation failure is unrecoverable (not a YAR error)
 
 ## Key Restrictions

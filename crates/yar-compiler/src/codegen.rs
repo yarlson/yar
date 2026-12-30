@@ -1,19 +1,132 @@
+mod glue;
+mod ownership;
+
+use glue::{GLUE_FIELDS, GLUE_HEADER, Glue};
+use ownership::{Access, Origin, Slot};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     error::Error,
     fmt::{self, Write},
 };
 
 use crate::{
-    address_taken::collect_address_taken_locals,
+    address_taken::{ChangedLocals, collect_changed_locals},
     ast::*,
     checker::{
         CaptureInfo, EnumCaseInfo, EnumInfo, FunctionLiteralInfo, Info, InterfaceMethodInfo,
         Signature, const_integer_expression, function_literal_key, infer_untyped_integer_type,
         is_untyped_integer_expression,
     },
-    token::{Kind, Position},
+    fingerprint::FAILURE_TEXT_PREFIX,
+    ownership::replaced_part,
+    token::{Kind, Position, is_arithmetic_op},
 };
+
+/// The checks of the runtime with the test in the program, where the optimizer
+/// can see it. The runtime function reports the failure and does not return.
+const INLINE_CHECKS: &str = "\
+define internal void @yar_inline.pointer_check(ptr %pointer) alwaysinline {
+  %bad = icmp eq ptr %pointer, null
+  br i1 %bad, label %fail, label %done
+fail:
+  call void @yar_pointer_check(ptr %pointer)
+  unreachable
+done:
+  ret void
+}
+
+define internal void @yar_inline.array_index_check(i64 %index, i64 %len) alwaysinline {
+  %ok = icmp ult i64 %index, %len
+  br i1 %ok, label %done, label %fail
+fail:
+  call void @yar_array_index_check(i64 %index, i64 %len)
+  unreachable
+done:
+  ret void
+}
+
+define internal void @yar_inline.slice_index_check(i64 %index, i64 %len) alwaysinline {
+  %ok = icmp ult i64 %index, %len
+  br i1 %ok, label %done, label %fail
+fail:
+  call void @yar_slice_index_check(i64 %index, i64 %len)
+  unreachable
+done:
+  ret void
+}
+
+define internal void @yar_inline.str_index_check(i64 %index, i64 %len) alwaysinline {
+  %ok = icmp ult i64 %index, %len
+  br i1 %ok, label %done, label %fail
+fail:
+  call void @yar_str_index_check(i64 %index, i64 %len)
+  unreachable
+done:
+  ret void
+}
+
+define internal void @yar_inline.slice_range_check(i64 %start, i64 %end, i64 %len) alwaysinline {
+  %ordered = icmp ule i64 %start, %end
+  %inside = icmp ule i64 %end, %len
+  %ok = and i1 %ordered, %inside
+  br i1 %ok, label %done, label %fail
+fail:
+  call void @yar_slice_range_check(i64 %start, i64 %end, i64 %len)
+  unreachable
+done:
+  ret void
+}
+
+define internal void @yar_inline.i32_divrem_check(i32 %dividend, i32 %divisor) alwaysinline {
+  %zero = icmp eq i32 %divisor, 0
+  %minus = icmp eq i32 %divisor, -1
+  %lowest = icmp eq i32 %dividend, -2147483648
+  %overflow = and i1 %minus, %lowest
+  %bad = or i1 %zero, %overflow
+  br i1 %bad, label %fail, label %done
+fail:
+  call void @yar_i32_divrem_check(i32 %dividend, i32 %divisor)
+  unreachable
+done:
+  ret void
+}
+
+define internal void @yar_inline.i64_divrem_check(i64 %dividend, i64 %divisor) alwaysinline {
+  %zero = icmp eq i64 %divisor, 0
+  %minus = icmp eq i64 %divisor, -1
+  %lowest = icmp eq i64 %dividend, -9223372036854775808
+  %overflow = and i1 %minus, %lowest
+  %bad = or i1 %zero, %overflow
+  br i1 %bad, label %fail, label %done
+fail:
+  call void @yar_i64_divrem_check(i64 %dividend, i64 %divisor)
+  unreachable
+done:
+  ret void
+}
+
+define internal void @yar_inline.i32_shift_check(i32 %count) alwaysinline {
+  %wide = sext i32 %count to i64
+  %bad = icmp ugt i32 %count, 31
+  br i1 %bad, label %fail, label %done
+fail:
+  call void @yar_shift_fail(i64 %wide, i32 32)
+  unreachable
+done:
+  ret void
+}
+
+define internal void @yar_inline.i64_shift_check(i64 %count) alwaysinline {
+  %bad = icmp ugt i64 %count, 63
+  br i1 %bad, label %fail, label %done
+fail:
+  call void @yar_shift_fail(i64 %count, i32 64)
+  unreachable
+done:
+  ret void
+}
+
+";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CodegenError {
@@ -52,10 +165,12 @@ pub(crate) fn emit_llvm_with_options(
         strings: BTreeMap::new(),
         literal_names: BTreeMap::new(),
         interface_globals: Vec::new(),
+        failure_texts: Vec::new(),
         interface_adapters: Vec::new(),
         interface_impls: BTreeMap::new(),
         task_wrappers: Vec::new(),
-        gc_descriptors: BTreeMap::new(),
+        glue_names: BTreeMap::new(),
+        glue_functions: Vec::new(),
         next_string_id: 0,
         next_task_wrapper_id: 0,
     };
@@ -68,10 +183,12 @@ struct Generator<'a> {
     strings: BTreeMap<String, String>,
     literal_names: BTreeMap<String, String>,
     interface_globals: Vec<String>,
+    failure_texts: Vec<String>,
     interface_adapters: Vec<String>,
     interface_impls: BTreeMap<String, String>,
     task_wrappers: Vec<String>,
-    gc_descriptors: BTreeMap<(i32, Vec<i32>), String>,
+    glue_names: BTreeMap<(Glue, String), String>,
+    glue_functions: Vec<String>,
     next_string_id: usize,
     next_task_wrapper_id: usize,
 }
@@ -171,7 +288,7 @@ impl Generator<'_> {
                 &mut out,
                 "{} = type {}",
                 result_type_name(&result_type),
-                result_struct_literal(&result_type)?
+                self.result_struct_literal(&result_type)?
             )
             .unwrap();
         }
@@ -181,15 +298,24 @@ impl Generator<'_> {
         out.push_str("declare void @yar_print(ptr, i64)\n");
         out.push_str("declare void @yar_panic(ptr, i64)\n");
         out.push_str("declare void @yar_eprint(ptr, i64)\n");
-        out.push_str("declare ptr @yar_alloc(i64, ptr)\n");
-        out.push_str("declare void @yar_gc_safepoint()\n");
-        out.push_str("@yar_gc_safepoint_requested = external global i32\n");
+        out.push_str("declare ptr @yar_alloc(i64)\n");
+        out.push_str("declare void @yar_free(ptr)\n");
+        out.push_str("declare void @yar_retain(ptr)\n");
+        out.push_str("declare void @yar_str_release(ptr)\n");
+        out.push_str("declare void @yar_str_slice(ptr, i64, ptr)\n");
+        out.push_str("declare void @yar_box_drop(ptr, i64, i64, ptr)\n");
+        out.push_str("declare ptr @yar_box_clone(ptr, i64, i64, ptr)\n");
+        out.push_str("declare void @yar_map_free(ptr)\n");
+        out.push_str("declare ptr @yar_map_clone(ptr)\n");
+        out.push_str("declare void @yar_chan_release(ptr)\n");
+        out.push_str("declare void @yar_main_exit()\n");
         out.push_str("declare void @yar_pointer_check(ptr)\n");
         out.push_str("declare void @yar_i32_divrem_check(i32, i32)\n");
         out.push_str("declare void @yar_i64_divrem_check(i64, i64)\n");
-        out.push_str("declare ptr @yar_map_new(i32, i32, i32)\n");
+        out.push_str("declare void @yar_shift_fail(i64, i32)\n");
+        out.push_str("declare ptr @yar_map_new(i32, i32, i32, ptr, ptr)\n");
         out.push_str("declare void @yar_map_set(ptr, ptr, ptr)\n");
-        out.push_str("declare i32 @yar_map_get(ptr, ptr, ptr)\n");
+        out.push_str("declare ptr @yar_map_find(ptr, ptr)\n");
         out.push_str("declare i32 @yar_map_has(ptr, ptr)\n");
         out.push_str("declare void @yar_map_delete(ptr, ptr)\n");
         out.push_str("declare i32 @yar_map_len(ptr)\n");
@@ -220,11 +346,19 @@ impl Generator<'_> {
         out.push_str("declare i32 @yar_fs_read_handle(i64, i32, ptr)\n");
         out.push_str("declare i32 @yar_fs_write_handle(i64, ptr, ptr)\n");
         out.push_str("declare i32 @yar_fs_close_handle(i64)\n");
+        out.push_str("declare i32 @yar_fs_open_shared(ptr, ptr)\n");
+        out.push_str("declare i32 @yar_fs_read_at(i64, i64, i32, ptr)\n");
+        out.push_str("declare i32 @yar_fs_append(i64, ptr)\n");
+        out.push_str("declare i32 @yar_fs_truncate(i64, i64)\n");
+        out.push_str("declare i32 @yar_fs_sync(i64)\n");
+        out.push_str("declare i32 @yar_fs_try_lock(i64, ptr)\n");
+        out.push_str("declare i32 @yar_fs_unlock(i64)\n");
+        out.push_str("declare i32 @yar_fs_rename(ptr, ptr)\n");
         out.push_str("declare i32 @yar_net_listen(ptr, i32, ptr)\n");
         out.push_str("declare i32 @yar_net_accept(i64, ptr)\n");
         out.push_str("declare i32 @yar_net_listener_addr(i64, ptr)\n");
         out.push_str("declare i32 @yar_net_close_listener(i64)\n");
-        out.push_str("declare i32 @yar_net_connect(ptr, i32, ptr)\n");
+        out.push_str("declare i32 @yar_net_connect(ptr, i32, i32, ptr)\n");
         out.push_str("declare i32 @yar_net_read(i64, i32, ptr)\n");
         out.push_str("declare i32 @yar_net_write(i64, ptr, ptr)\n");
         out.push_str("declare i32 @yar_net_close(i64)\n");
@@ -239,6 +373,8 @@ impl Generator<'_> {
         out.push_str("declare i32 @yar_time_now_unix_nanoseconds(ptr)\n");
         out.push_str("declare i64 @yar_time_instant_nanoseconds()\n");
         out.push_str("declare i32 @yar_time_sleep_nanoseconds(i64)\n");
+        out.push_str("declare i64 @yar_time_simulated_nanoseconds()\n");
+        out.push_str("declare i32 @yar_time_simulated_sleep(i64)\n");
         out.push_str("declare void @yar_process_args(ptr)\n");
         out.push_str("declare i32 @yar_process_run(ptr, i64, i64, i64, ptr, ptr)\n");
         out.push_str("declare i32 @yar_process_run_inherit(ptr, i64, ptr, ptr)\n");
@@ -246,13 +382,14 @@ impl Generator<'_> {
         out.push_str("declare ptr @yar_taskgroup_new(i64, ptr)\n");
         out.push_str("declare void @yar_taskgroup_spawn(ptr, ptr, ptr)\n");
         out.push_str("declare void @yar_taskgroup_wait(ptr, ptr)\n");
+        out.push_str("declare void @yar_race_wait(ptr, ptr)\n");
         out.push_str("declare ptr @yar_chan_new(i64, i32, ptr)\n");
         out.push_str("declare i32 @yar_chan_send(ptr, ptr)\n");
         out.push_str("declare i32 @yar_chan_recv(ptr, ptr)\n");
         out.push_str("declare void @yar_chan_close(ptr)\n");
         out.push_str("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
-        out.push_str("declare void @yar_gc_init_stack_top(ptr)\n");
         out.push_str("declare void @yar_set_args(i32, ptr)\n\n");
+        out.push_str(INLINE_CHECKS);
 
         for global in &self.interface_globals {
             out.push_str(global);
@@ -261,28 +398,15 @@ impl Generator<'_> {
             out.push('\n');
         }
 
-        for ((stride, offsets), name) in &self.gc_descriptors {
-            let words = offsets
-                .iter()
-                .map(|offset| format!("i64 {offset}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            writeln!(
-                &mut out,
-                "@{name} = private unnamed_addr constant {{ i64, i64, [{count} x i64] }} {{ i64 {stride}, i64 {count}, [{count} x i64] [{words}] }}",
-                count = offsets.len()
-            )
-            .unwrap();
-        }
-        if !self.gc_descriptors.is_empty() {
-            out.push('\n');
+        for global in &self.failure_texts {
+            out.push_str(global);
         }
 
         for (value, name) in &self.strings {
             let bytes = escape_llvm_string(value);
             writeln!(
                 &mut out,
-                "@{name} = private unnamed_addr constant [{} x i8] c\"{}\\00\"",
+                "@{name} = private unnamed_addr constant {{ i64, i64, [{} x i8] }} {{ i64 -1, i64 0, [{0} x i8] c\"{}\\00\" }}, align 16",
                 value.len() + 1,
                 bytes
             )
@@ -298,6 +422,10 @@ impl Generator<'_> {
         }
         for function in literal_functions {
             out.push_str(&function);
+            out.push('\n');
+        }
+        for glue in &self.glue_functions {
+            out.push_str(glue);
             out.push('\n');
         }
         for adapter in &self.interface_adapters {
@@ -368,10 +496,9 @@ impl Generator<'_> {
         }
         Ok(r#"define i32 @main(i32 %argc, ptr %argv) {
 entry:
-  %gc.stack.slot = alloca i8
-  call void @yar_gc_init_stack_top(ptr %gc.stack.slot)
   call void @yar_set_args(i32 %argc, ptr %argv)
   %main.value = call i32 @yar.main()
+  call void @yar_main_exit()
   ret i32 %main.value
 }
 "#
@@ -392,10 +519,9 @@ entry:
             &mut out,
             r#"define i32 @main(i32 %argc, ptr %argv) {{
 entry:
-  %gc.stack.slot = alloca i8
-  call void @yar_gc_init_stack_top(ptr %gc.stack.slot)
   call void @yar_set_args(i32 %argc, ptr %argv)
   %main.result = call {result_type} @yar.main()
+  call void @yar_main_exit()
   %main.is_err = extractvalue {result_type} %main.result, 0
   br i1 %main.is_err, label %main.err, label %main.ok
 
@@ -454,8 +580,7 @@ main.err:
         let global = self.string_name(value);
         writeln!(
             out,
-            "  %{local} = getelementptr inbounds [{} x i8], ptr @{global}, i64 0, i64 0",
-            value.len() + 1
+            "  %{local} = getelementptr inbounds i8, ptr @{global}, i64 16"
         )
         .unwrap();
         writeln!(
@@ -528,7 +653,12 @@ main.err:
                 CodegenError::unsupported(format!("unknown interface {interface_type:?}"))
             })?;
 
-        let mut fields = Vec::new();
+        let boxed_type = parse_pointer_type(concrete_type).unwrap_or(concrete_type.to_string());
+        let mut fields = vec![
+            format!("ptr {}", self.drop_glue(&boxed_type)?),
+            format!("ptr {}", self.clone_glue(&boxed_type)?),
+            format!("i64 {}", self.type_size(&boxed_type)?),
+        ];
         for method in &interface.methods {
             let signature = self
                 .method_signature(concrete_type, &method.name)
@@ -545,11 +675,7 @@ main.err:
         }
 
         let global_name = interface_table_global_name(interface_type, concrete_type);
-        let literal = if fields.is_empty() {
-            "{ }".to_string()
-        } else {
-            format!("{{ {} }}", fields.join(", "))
-        };
+        let literal = format!("{{ {} }}", fields.join(", "));
         self.interface_globals.push(format!(
             "@{global_name} = private unnamed_addr constant {} {literal}\n",
             interface_table_type_name(interface_type)
@@ -688,7 +814,7 @@ main.err:
     }
 
     fn emit_task_function_wrapper(
-        &self,
+        &mut self,
         name: &str,
         signature: &Signature,
         ctx_type: &str,
@@ -703,6 +829,7 @@ main.err:
         out.push_str("entry:\n");
 
         let mut args = Vec::new();
+        let mut drops = String::new();
         for (idx, param) in signature.params.iter().enumerate() {
             let llvm_type = self.llvm_type(param)?;
             writeln!(
@@ -716,10 +843,16 @@ main.err:
             )
             .unwrap();
             args.push(format!("{llvm_type} %arg.{idx}"));
+            let glue = self.drop_glue(param)?;
+            if glue != "null" && !signature.takes(idx) {
+                writeln!(&mut drops, "  call void {glue}(ptr %arg.ptr.{idx})").unwrap();
+            }
         }
 
         if signature.host_intrinsic && signature.full_name == "fs.read_file" {
             self.emit_task_fs_read_file_wrapper_result(&mut out)?;
+            out.push_str(&drops);
+            out.push_str("  ret void\n");
             out.push_str("}\n");
             return Ok(out);
         }
@@ -735,6 +868,7 @@ main.err:
             if signature.return_type == "noreturn" {
                 out.push_str("  unreachable\n");
             } else {
+                out.push_str(&drops);
                 out.push_str("  ret void\n");
             }
             out.push_str("}\n");
@@ -754,6 +888,7 @@ main.err:
         )
         .unwrap();
         writeln!(&mut out, "  store {return_type} %call, ptr %result").unwrap();
+        out.push_str(&drops);
         out.push_str("  ret void\n");
         out.push_str("}\n");
         Ok(out)
@@ -800,7 +935,6 @@ main.err:
             "  %host.result = phi %yar.result.str [%host.ok.result.2, %host.ok.block], [%host.err.result.2, %host.err.block]\n",
         );
         out.push_str("  store %yar.result.str %host.result, ptr %result\n");
-        out.push_str("  ret void\n");
         Ok(())
     }
 
@@ -839,7 +973,7 @@ main.err:
     }
 
     fn emit_task_closure_wrapper(
-        &self,
+        &mut self,
         name: &str,
         function_type: &FunctionType,
         ctx_type: &str,
@@ -870,6 +1004,15 @@ main.err:
         .unwrap();
 
         let mut args = vec!["ptr %callee.env".to_string()];
+        let callee_type = format_function_type(
+            &function_type.params,
+            &function_type.return_type,
+            function_type.errorable,
+        );
+        let mut drops = format!(
+            "  call void {}(ptr %callee.ptr)\n",
+            self.drop_glue(&callee_type)?
+        );
         for (idx, param) in function_type.params.iter().enumerate() {
             let field_idx = idx + 1;
             let llvm_type = self.llvm_type(param)?;
@@ -884,6 +1027,10 @@ main.err:
             )
             .unwrap();
             args.push(format!("{llvm_type} %arg.{idx}"));
+            let glue = self.drop_glue(param)?;
+            if glue != "null" {
+                writeln!(&mut drops, "  call void {glue}(ptr %arg.ptr.{idx})").unwrap();
+            }
         }
 
         let return_type = if function_type.errorable {
@@ -893,6 +1040,7 @@ main.err:
         };
         if !function_type.errorable && function_type.return_type == "void" {
             writeln!(&mut out, "  call void %callee.code({})", args.join(", ")).unwrap();
+            out.push_str(&drops);
             out.push_str("  ret void\n");
             out.push_str("}\n");
             return Ok(out);
@@ -905,6 +1053,7 @@ main.err:
         )
         .unwrap();
         writeln!(&mut out, "  store {return_type} %call, ptr %result").unwrap();
+        out.push_str(&drops);
         out.push_str("  ret void\n");
         out.push_str("}\n");
         Ok(out)
@@ -959,100 +1108,6 @@ main.err:
             return Ok("{ i32 }".to_string());
         }
         Ok(format!("{{ i32, [{payload_words} x i64] }}"))
-    }
-
-    fn gc_descriptor(&mut self, element_type: &str) -> Result<String, CodegenError> {
-        let mut offsets = Vec::new();
-        self.pointer_offsets(element_type, 0, &mut offsets)?;
-        let stride = self.type_size(element_type)?;
-        Ok(self.intern_gc_descriptor(stride, offsets))
-    }
-
-    fn gc_fields_descriptor(&mut self, field_types: &[String]) -> Result<String, CodegenError> {
-        let mut offsets = Vec::new();
-        let mut size = 0_i32;
-        let mut align = 1_i32;
-        for field_type in field_types {
-            let field_align = self.type_align(field_type)?;
-            size = align_to(size, field_align)?;
-            self.pointer_offsets(field_type, size, &mut offsets)?;
-            size = size
-                .checked_add(self.type_size(field_type)?)
-                .ok_or_else(|| CodegenError::unsupported("record size overflow"))?;
-            align = align.max(field_align);
-        }
-        let stride = align_to(size, align)?;
-        Ok(self.intern_gc_descriptor(stride, offsets))
-    }
-
-    fn intern_gc_descriptor(&mut self, stride: i32, offsets: Vec<i32>) -> String {
-        if offsets.is_empty() {
-            return "null".to_string();
-        }
-        let next = self.gc_descriptors.len();
-        let name = self
-            .gc_descriptors
-            .entry((stride, offsets))
-            .or_insert_with(|| format!("yar.gc.desc.{next}"));
-        format!("@{name}")
-    }
-
-    fn pointer_offsets(
-        &self,
-        type_: &str,
-        base: i32,
-        out: &mut Vec<i32>,
-    ) -> Result<(), CodegenError> {
-        if let Some(inner) = type_.strip_prefix('!') {
-            return self.pointer_offsets(inner, base + 8, out);
-        }
-        match type_ {
-            "void" | "noreturn" | "bool" | "i32" | "i64" | "error" => return Ok(()),
-            "str" => {
-                out.push(base);
-                return Ok(());
-            }
-            _ => {}
-        }
-        if parse_slice_type(type_).is_some()
-            || parse_pointer_type(type_).is_some()
-            || parse_map_type(type_).is_some()
-            || parse_chan_type(type_).is_some()
-        {
-            out.push(base);
-            return Ok(());
-        }
-        if parse_function_type(type_).is_some() || self.info.interfaces.contains_key(type_) {
-            out.extend([base, base + 8]);
-            return Ok(());
-        }
-        if let Some((len, element_type)) = parse_array_type(type_) {
-            let element_size = self.type_size(&element_type)?;
-            for index in 0..len {
-                let index =
-                    i32::try_from(index).map_err(|_| CodegenError::unsupported("array size"))?;
-                self.pointer_offsets(&element_type, base + index * element_size, out)?;
-            }
-            return Ok(());
-        }
-        if let Some(info) = self.info.structs.get(type_) {
-            let mut offset = 0_i32;
-            for field in &info.fields {
-                offset = align_to(offset, self.type_align(&field.type_)?)?;
-                self.pointer_offsets(&field.type_, base + offset, out)?;
-                offset += self.type_size(&field.type_)?;
-            }
-            return Ok(());
-        }
-        if let Some(info) = self.info.enums.get(type_) {
-            for word in 0..self.enum_payload_words(info)? {
-                out.push(base + 8 + word * 8);
-            }
-            return Ok(());
-        }
-        Err(CodegenError::unsupported(format!(
-            "pointer layout of type {type_:?}"
-        )))
     }
 
     fn type_size(&self, type_: &str) -> Result<i32, CodegenError> {
@@ -1159,6 +1214,13 @@ main.err:
         )))
     }
 
+    fn result_struct_literal(&self, type_: &str) -> Result<String, CodegenError> {
+        if type_ == "void" {
+            return Ok("{ i1, i32 }".to_string());
+        }
+        Ok(format!("{{ i1, i32, {} }}", self.llvm_type(type_)?))
+    }
+
     fn llvm_type(&self, type_: &str) -> Result<String, CodegenError> {
         if let Some(inner) = type_.strip_prefix('!') {
             return Ok(result_type_name(inner));
@@ -1206,7 +1268,13 @@ struct FunctionEmitter<'a, 'g> {
     body_block: &'a BlockStmt,
     signature: Signature,
     captures: Vec<CaptureInfo>,
-    heap_locals: BTreeSet<String>,
+    changed_locals: ChangedLocals,
+    scopes: Vec<Vec<Slot>>,
+    temps: Vec<Slot>,
+    zeroed_slots: Vec<String>,
+    replaced: Option<*const Expression>,
+    /// The memory of the map entry that `replaced` names.
+    replaced_entry: Option<String>,
     locals: BTreeMap<String, Local>,
     loop_stack: Vec<LoopLabels>,
     taskgroup: Option<TaskgroupContext>,
@@ -1227,6 +1295,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             params.push(FunctionParam {
                 name: receiver.name.clone(),
                 type_: signature.params[0].clone(),
+                moved: signature.takes(0),
             });
             1
         } else {
@@ -1240,6 +1309,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 .map(|(idx, param)| FunctionParam {
                     name: param.name.clone(),
                     type_: signature.params[idx + param_offset].clone(),
+                    moved: signature.takes(idx + param_offset),
                 }),
         );
         Self {
@@ -1249,7 +1319,12 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             body_block: &function.body,
             signature: signature.clone(),
             captures: Vec::new(),
-            heap_locals: collect_address_taken_locals(&function.body),
+            changed_locals: collect_changed_locals(&function.body),
+            scopes: Vec::new(),
+            temps: Vec::new(),
+            zeroed_slots: Vec::new(),
+            replaced: None,
+            replaced_entry: None,
             locals: BTreeMap::new(),
             loop_stack: Vec::new(),
             taskgroup: None,
@@ -1273,6 +1348,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             .map(|(idx, param)| FunctionParam {
                 name: param.name.clone(),
                 type_: info.signature.params[idx].clone(),
+                moved: false,
             })
             .collect();
         Self {
@@ -1282,7 +1358,12 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             body_block: &literal.body,
             signature: info.signature,
             captures: info.captures,
-            heap_locals: collect_address_taken_locals(&literal.body),
+            changed_locals: collect_changed_locals(&literal.body),
+            scopes: Vec::new(),
+            temps: Vec::new(),
+            zeroed_slots: Vec::new(),
+            replaced: None,
+            replaced_entry: None,
             locals: BTreeMap::new(),
             loop_stack: Vec::new(),
             taskgroup: None,
@@ -1303,35 +1384,41 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             for (idx, capture) in self.captures.clone().iter().enumerate() {
                 let ptr = self.temp("capture.ptr");
                 self.body.push_str(&format!(
-                    "  %{ptr} = getelementptr inbounds {env_type}, ptr %env, i32 0, i32 {idx}\n"
+                    "  %{ptr} = getelementptr inbounds {env_type}, ptr %env, i32 0, i32 {}\n",
+                    idx + GLUE_FIELDS
                 ));
                 self.locals.insert(
                     capture.name.clone(),
                     Local {
                         type_: capture.type_.clone(),
                         ptr: format!("%{ptr}"),
+                        access: Access {
+                            stable: false,
+                            ..self.local_access(&capture.name, false)
+                        },
                     },
                 );
             }
         }
+        self.scopes.push(Vec::new());
         for param in self.params.clone() {
-            let type_ = param.type_;
-            let llvm_type = self.llvm_type(&type_)?;
+            let llvm_type = self.llvm_type(&param.type_)?;
             let register = format!("%arg.{}", param.name);
             params.push(format!("{llvm_type} {register}"));
-            let slot = self.allocate_local_slot(&param.name, &type_)?;
-            self.body
-                .push_str(&format!("  store {llvm_type} {register}, ptr {slot}\n"));
-            self.locals.insert(param.name, Local { type_, ptr: slot });
+            let changed = self.changed_locals.address_taken.contains(&param.name)
+                || self.changed_locals.assigned.contains(&param.name);
+            let copied = changed && !self.generator.info.is_move_only(&param.type_);
+            let repr = if copied && !param.moved {
+                self.duplicate(&param.type_, &register)?
+            } else {
+                register
+            };
+            let value = Value::plain(param.type_, repr);
+            self.bind_local(&param.name, value, param.moved || copied)?;
         }
-        self.emit_safepoint_poll();
 
-        for statement in &self.body_block.stmts {
-            self.emit_statement(statement)?;
-            if self.terminated {
-                break;
-            }
-        }
+        self.emit_block(&self.body_block.stmts)?;
+        self.end_scope()?;
         if !self.terminated {
             self.emit_fallthrough_return()?;
         }
@@ -1351,20 +1438,25 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         )
         .unwrap();
         out.push_str("entry:\n");
-        out.push_str(&hoist_allocas(&self.body));
+        out.push_str(&hoist_allocas(&self.body, &self.zeroed_slots.concat()));
         out.push_str("}\n");
         Ok(out)
     }
 
     fn emit_statement(&mut self, statement: &Statement) -> Result<(), CodegenError> {
+        let temps = self.temps.len();
+        self.emit_statement_parts(statement)?;
+        self.end_temps(temps)
+    }
+
+    fn emit_statement_parts(&mut self, statement: &Statement) -> Result<(), CodegenError> {
         match statement {
             Statement::Let(stmt) => {
                 let value = match infer_untyped_integer_type(&stmt.value) {
                     Some(type_) => self.emit_expression_as(&stmt.value, type_)?,
                     None => self.emit_expression(&stmt.value)?,
                 };
-                self.bind_local(&stmt.name, value)?;
-                Ok(())
+                self.declare_local(&stmt.name, value, &stmt.value)
             }
             Statement::Var(stmt) => self.emit_var(stmt),
             Statement::Assign(stmt) => self.emit_assign(stmt),
@@ -1374,22 +1466,40 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 Ok(())
             }
             Statement::If(stmt) => self.emit_if(stmt),
-            Statement::For(stmt) => self.emit_for(stmt),
+            Statement::For(stmt) => {
+                let outer = self.locals.clone();
+                self.scopes.push(Vec::new());
+                self.emit_for(stmt)?;
+                self.end_scope()?;
+                self.locals = outer;
+                Ok(())
+            }
             Statement::Break(_) => self.emit_break(),
             Statement::Continue(_) => self.emit_continue(),
             Statement::Return(stmt) => self.emit_return(stmt),
             Statement::Match(stmt) => self.emit_match(stmt),
             Statement::Block(stmt) => {
-                for statement in &stmt.stmts {
-                    self.emit_statement(statement)?;
-                    if self.terminated {
-                        break;
-                    }
-                }
+                self.emit_block(&stmt.stmts)?;
                 Ok(())
             }
             Statement::Spawn(stmt) => self.emit_spawn(stmt),
         }
+    }
+
+    /// Emits a nested block. Locals that it declares end with it, so a name
+    /// that it shadows refers to the outer local again.
+    fn emit_block(&mut self, stmts: &[Statement]) -> Result<(), CodegenError> {
+        let outer = self.locals.clone();
+        self.scopes.push(Vec::new());
+        for statement in stmts {
+            self.emit_statement(statement)?;
+            if self.terminated {
+                break;
+            }
+        }
+        self.end_scope()?;
+        self.locals = outer;
+        Ok(())
     }
 
     fn emit_return(&mut self, statement: &ReturnStmt) -> Result<(), CodegenError> {
@@ -1398,11 +1508,14 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         }
         match (&self.signature.return_type[..], &statement.value) {
             ("void", None) => {
+                self.emit_exit_drops(0, 0)?;
                 self.body.push_str("  ret void\n");
             }
             (_, Some(value)) => {
                 let return_type = self.signature.return_type.clone();
                 let value = self.emit_expression_as(value, &return_type)?;
+                let value = self.consume(value)?;
+                self.emit_exit_drops(0, 0)?;
                 let expected = self.llvm_type(&return_type)?;
                 self.body
                     .push_str(&format!("  ret {expected} {}\n", value.repr));
@@ -1462,11 +1575,11 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let ctx_size = self
             .generator
             .task_wrapper_context_size(&signature.params)?;
-        let ctx_descriptor = self.generator.gc_fields_descriptor(&signature.params)?;
-        let ctx = self.emit_alloc_bytes(&ctx_size.to_string(), &ctx_descriptor);
+        let ctx = self.emit_alloc_bytes(&ctx_size.to_string());
         for (idx, expression) in call.args.iter().enumerate() {
             let expected = signature.params[idx].clone();
             let value = self.emit_expression_as(expression, &expected)?;
+            let value = self.consume(value)?;
             if value.type_ != expected {
                 return Err(CodegenError::unsupported(format!(
                     "spawn argument {} to {:?} has type {}",
@@ -1504,6 +1617,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         }
 
         let callee = self.emit_expression(&call.callee)?;
+        let callee = self.consume(callee)?;
         let expected_callee_type = format_function_type(
             &function_type.params,
             &function_type.return_type,
@@ -1520,13 +1634,13 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let mut field_types = vec![expected_callee_type.clone()];
         field_types.extend(function_type.params.clone());
         let ctx_size = self.generator.task_wrapper_context_size(&field_types)?;
-        let ctx_descriptor = self.generator.gc_fields_descriptor(&field_types)?;
-        let ctx = self.emit_alloc_bytes(&ctx_size.to_string(), &ctx_descriptor);
+        let ctx = self.emit_alloc_bytes(&ctx_size.to_string());
         self.emit_task_context_store(&ctx_type, &ctx, 0, &expected_callee_type, &callee)?;
 
         for (idx, expression) in call.args.iter().enumerate() {
             let expected = function_type.params[idx].clone();
             let value = self.emit_expression_as(expression, &expected)?;
+            let value = self.consume(value)?;
             if value.type_ != expected {
                 return Err(CodegenError::unsupported(format!(
                     "spawn function value argument {} has type {}",
@@ -1575,41 +1689,38 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         } else {
             self.type_size(&element_type)?
         };
-        let descriptor = if element_type == "void" {
+        let drop_result = if element_type == "void" {
             "null".to_string()
         } else {
-            self.generator.gc_descriptor(&element_type)?
+            self.generator.drop_glue(&element_type)?
         };
         let handle = self.temp("taskgroup");
         self.body.push_str(&format!(
-            "  %{handle} = call ptr @yar_taskgroup_new(i64 {elem_size}, ptr {descriptor})\n"
+            "  %{handle} = call ptr @yar_taskgroup_new(i64 {elem_size}, ptr {drop_result})\n"
         ));
 
         let previous = self.taskgroup.replace(TaskgroupContext {
             handle: format!("%{handle}"),
         });
-        for statement in &expression.body.stmts {
-            self.emit_statement(statement)?;
-            if self.terminated {
-                break;
-            }
-        }
+        self.emit_block(&expression.body.stmts)?;
         self.taskgroup = previous;
 
+        let join = if expression.race {
+            "yar_race_wait"
+        } else {
+            "yar_taskgroup_wait"
+        };
         let result_slot = self.temp("taskgroup.result.slot");
         self.body
             .push_str(&format!("  %{result_slot} = alloca %yar.slice\n"));
         self.body.push_str(&format!(
-            "  call void @yar_taskgroup_wait(ptr %{handle}, ptr %{result_slot})\n"
+            "  call void @{join}(ptr %{handle}, ptr %{result_slot})\n"
         ));
         let result = self.temp("taskgroup.result");
         self.body.push_str(&format!(
             "  %{result} = load %yar.slice, ptr %{result_slot}\n"
         ));
-        Ok(Value {
-            type_: result_type,
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain(result_type, format!("%{result}")))
     }
 
     fn emit_errorable_return(&mut self, statement: &ReturnStmt) -> Result<(), CodegenError> {
@@ -1617,6 +1728,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         match &statement.value {
             Some(Expression::Error(error)) => {
                 let result = self.emit_error_result(&return_type, &error.name)?;
+                self.emit_exit_drops(0, 0)?;
                 self.body.push_str(&format!(
                     "  ret {} {}\n",
                     result_type_name(&return_type),
@@ -1624,7 +1736,21 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 ));
             }
             Some(value) => {
-                let value = self.emit_expression_as(value, &return_type)?;
+                let mut value = if self.generator.info.interfaces.contains_key(&return_type) {
+                    let value = self.emit_expression(value)?;
+                    if value.type_ == "error" || value.type_ == errorable_type(&return_type) {
+                        value
+                    } else {
+                        self.coerce_to_interface(value, &return_type)?
+                    }
+                } else {
+                    self.emit_expression_as(value, &return_type)?
+                };
+                value = self.consume(value)?;
+                self.emit_exit_drops(0, 0)?;
+                if value.type_ == "error" {
+                    value = self.emit_error_code_result(&return_type, &value.repr)?;
+                }
                 if value.type_ == errorable_type(&return_type) {
                     self.body.push_str(&format!(
                         "  ret {} {}\n",
@@ -1648,6 +1774,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             }
             None if return_type == "void" => {
                 let result = self.emit_success_void_result()?;
+                self.emit_exit_drops(0, 0)?;
                 self.body.push_str(&format!(
                     "  ret {} {}\n",
                     result_type_name("void"),
@@ -1676,7 +1803,23 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 statement.name, value.type_
             )));
         }
-        self.bind_local(&statement.name, value)
+        if statement.provides && self.is_owned_elsewhere(&value) {
+            return self.bind_local(&statement.name, value, false);
+        }
+        match &statement.value {
+            Some(source) => self.declare_local(&statement.name, value, source),
+            None => self.bind_local(&statement.name, value, true),
+        }
+    }
+
+    /// Whether a place keeps the memory that the value refers to.
+    fn is_owned_elsewhere(&self, value: &Value) -> bool {
+        match &value.origin {
+            Origin::Place { .. } => self.generator.info.is_move_only(&value.type_),
+            Origin::Interface { source, .. } => self.is_owned_elsewhere(source),
+            Origin::Reference(address) => !address.access.temporary,
+            _ => false,
+        }
     }
 
     fn emit_assign(&mut self, statement: &AssignStmt) -> Result<(), CodegenError> {
@@ -1684,58 +1827,163 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             && let Some(map_type) = self.expression_type_hint(&index.inner)
             && let Some((key_type, value_type)) = parse_map_type(&map_type)
         {
+            self.replaced =
+                replaced_part(&statement.target, &statement.value).map(std::ptr::from_ref);
+            let value = self.emit_expression_as(&statement.value, &value_type)?;
+            self.replaced = None;
+            let value = self.hold(value)?;
             let map = self.emit_expression(&index.inner)?;
             let key = self.emit_expression_as(&index.index, &key_type)?;
-            let value = self.emit_expression_as(&statement.value, &value_type)?;
-            self.emit_map_set(&map.repr, &key_type, &key, &value_type, &value)?;
-            return Ok(());
+            return self.emit_map_set(&map.repr, &key_type, key, &value_type, value);
         }
 
-        let target = self.emit_address(&statement.target)?;
-        let expected_type = target.type_.clone();
+        let expected_type = self
+            .expression_type_hint(&statement.target)
+            .ok_or_else(|| CodegenError::unsupported("assignment target"))?;
+        self.replaced = replaced_part(&statement.target, &statement.value).map(std::ptr::from_ref);
         let value = self.emit_expression_as(&statement.value, &expected_type)?;
+        self.replaced = None;
+        let value = self.hold(value)?;
         if value.type_ != expected_type {
             return Err(CodegenError::unsupported(format!(
                 "assignment target has type {} but value has type {}",
                 expected_type, value.type_
             )));
         }
-        self.store_address(&target, &value)
+        let target = self.emit_address(&statement.target)?;
+        if target.access.view
+            && matches!(ungrouped(&statement.target), Expression::Ident(_))
+            && self.needs_drop(&expected_type)
+        {
+            if matches!(value.origin, Origin::Temp(_)) {
+                return Err(CodegenError::unsupported("a view cannot own a value"));
+            }
+            return self.store_address(&target, &value);
+        }
+        self.replace(&target, value)
+    }
+
+    fn call_type(&self, call: &CallExpr) -> Option<String> {
+        let result = |return_type: &str, errorable: bool| {
+            if errorable {
+                errorable_type(return_type)
+            } else {
+                return_type.to_string()
+            }
+        };
+        if let Some(function_type) = self
+            .expression_type_hint(&call.callee)
+            .as_deref()
+            .and_then(parse_function_type)
+        {
+            return Some(result(&function_type.return_type, function_type.errorable));
+        }
+        match &call.callee {
+            Expression::Ident(callee) => {
+                let signature = self.generator.info.functions.get(&callee.name)?;
+                Some(result(&signature.return_type, signature.errorable))
+            }
+            Expression::Selector(selector) => {
+                let receiver = self.expression_type_hint(&selector.inner)?;
+                if let Some(interface) = self.generator.info.interfaces.get(&receiver) {
+                    let method = interface
+                        .methods
+                        .iter()
+                        .find(|method| method.name == selector.name)?;
+                    return Some(result(&method.return_type, method.errorable));
+                }
+                let signature = self.generator.method_signature(&receiver, &selector.name)?;
+                Some(result(&signature.return_type, signature.errorable))
+            }
+            _ => None,
+        }
     }
 
     fn emit_compound_assign(&mut self, statement: &CompoundAssignStmt) -> Result<(), CodegenError> {
         let target = self.emit_address(&statement.target)?;
         let current = self.load_address(&target)?;
+        let current = self.hold(current)?;
         let value = self.emit_expression_as(&statement.value, &target.type_)?;
         let result = self.emit_arithmetic_value(statement.operator, current, value)?;
-        self.store_address(&target, &result)
+        let result = self.adopt(result)?;
+        self.replace(&target, result)
     }
 
-    fn bind_local(&mut self, name: &str, value: Value) -> Result<(), CodegenError> {
+    /// Declares a local from an initializer. A value that an element, a pointer,
+    /// or a borrowed value still owns gives a view instead of a move.
+    fn declare_local(
+        &mut self,
+        name: &str,
+        value: Value,
+        source: &Expression,
+    ) -> Result<(), CodegenError> {
+        let moves_local = matches!(ungrouped(source), Expression::Ident(_));
+        let view = self.generator.info.is_move_only(&value.type_)
+            && match value.origin {
+                Origin::Place { access, .. } => !(access.movable && moves_local),
+                Origin::Reference(ref address) => !address.access.temporary,
+                Origin::Interface { ref source, .. } => match &source.origin {
+                    Origin::Reference(address) => !address.access.temporary,
+                    Origin::Place { access, .. } => !access.movable,
+                    _ => false,
+                },
+                Origin::Borrowed { temporary } => {
+                    if temporary {
+                        return Err(CodegenError::unsupported("view of a temporary"));
+                    }
+                    true
+                }
+                _ => false,
+            };
+        if view {
+            return self.bind_local(name, value, false);
+        }
+        let value = self.consume(value)?;
+        self.bind_local(name, value, true)
+    }
+
+    fn local_access(&self, name: &str, owned: bool) -> Access {
+        Access {
+            movable: owned,
+            stable: !self.changed_locals.address_taken.contains(name),
+            temporary: false,
+            view: !owned,
+        }
+    }
+
+    fn bind_local(&mut self, name: &str, value: Value, owned: bool) -> Result<(), CodegenError> {
         let llvm_type = self.llvm_type(&value.type_)?;
-        let slot = self.allocate_local_slot(name, &value.type_)?;
-        self.body
-            .push_str(&format!("  store {llvm_type} {}, ptr {slot}\n", value.repr));
+        let slot = format!("%{}", self.temp(&format!("local.{name}")));
+        self.body.push_str(&format!(
+            "  {slot} = alloca {llvm_type}\n  store {llvm_type} {}, ptr {slot}\n",
+            value.repr
+        ));
+        if owned && self.needs_drop(&value.type_) {
+            let scope = self
+                .scopes
+                .last_mut()
+                .ok_or_else(|| CodegenError::unsupported("local outside a scope"))?;
+            scope.push(Slot {
+                ptr: slot.clone(),
+                type_: value.type_.clone(),
+            });
+        }
+        let access = self.local_access(name, owned);
+        let view = !owned && self.generator.info.is_move_only(&value.type_);
         self.locals.insert(
             name.to_string(),
             Local {
                 type_: value.type_,
                 ptr: slot,
+                access: Access {
+                    // The owner of a view can drop it while a call runs. A caller
+                    // keeps the shared values that it passes.
+                    stable: access.stable && !view,
+                    ..access
+                },
             },
         );
         Ok(())
-    }
-
-    fn allocate_local_slot(&mut self, name: &str, type_: &str) -> Result<String, CodegenError> {
-        if self.heap_locals.contains(name) {
-            return self.emit_alloc_type(type_);
-        }
-
-        let llvm_type = self.llvm_type(type_)?;
-        let slot = self.temp(&format!("local.{name}"));
-        self.body
-            .push_str(&format!("  %{slot} = alloca {llvm_type}\n"));
-        Ok(format!("%{slot}"))
     }
 
     fn store_address(&mut self, address: &Address, value: &Value) -> Result<(), CodegenError> {
@@ -1748,10 +1996,12 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
     }
 
     fn emit_if(&mut self, statement: &IfStmt) -> Result<(), CodegenError> {
+        let temps = self.temps.len();
         let cond = self.emit_expression(&statement.cond)?;
         if cond.type_ != "bool" {
             return Err(CodegenError::unsupported("if condition type"));
         }
+        self.end_temps(temps)?;
 
         let then_label = self.label("if.then");
         let after_label = self.label("if.end");
@@ -1806,12 +2056,13 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
 
         self.body.push_str(&format!("  br label %{cond_label}\n"));
         self.start_block(&cond_label);
-        self.emit_safepoint_poll();
         if let Some(cond) = &statement.cond {
+            let temps = self.temps.len();
             let cond = self.emit_expression(cond)?;
             if cond.type_ != "bool" {
                 return Err(CodegenError::unsupported("for condition type"));
             }
+            self.end_temps(temps)?;
             self.body.push_str(&format!(
                 "  br i1 {}, label %{body_label}, label %{end_label}\n",
                 cond.repr
@@ -1824,14 +2075,11 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.loop_stack.push(LoopLabels {
             break_label: end_label.clone(),
             continue_label,
+            scopes: self.scopes.len(),
+            temps: self.temps.len(),
         });
         self.terminated = false;
-        for stmt in &statement.body.stmts {
-            self.emit_statement(stmt)?;
-            if self.terminated {
-                break;
-            }
-        }
+        self.emit_block(&statement.body.stmts)?;
         let body_terminated = self.terminated;
         self.loop_stack.pop();
         if !body_terminated {
@@ -1854,29 +2102,11 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         Ok(())
     }
 
-    fn emit_safepoint_poll(&mut self) {
-        let requested = self.temp("gc.poll");
-        let pending = self.temp("gc.poll.pending");
-        let park_label = self.label("gc.park");
-        let resume_label = self.label("gc.resume");
-        self.body.push_str(&format!(
-            "  %{requested} = load atomic i32, ptr @yar_gc_safepoint_requested monotonic, align 4\n"
-        ));
-        self.body
-            .push_str(&format!("  %{pending} = icmp ne i32 %{requested}, 0\n"));
-        self.body.push_str(&format!(
-            "  br i1 %{pending}, label %{park_label}, label %{resume_label}\n"
-        ));
-        self.start_block(&park_label);
-        self.body.push_str("  call void @yar_gc_safepoint()\n");
-        self.body.push_str(&format!("  br label %{resume_label}\n"));
-        self.start_block(&resume_label);
-    }
-
     fn emit_break(&mut self) -> Result<(), CodegenError> {
-        let Some(labels) = self.loop_stack.last() else {
+        let Some(labels) = self.loop_stack.last().cloned() else {
             return Err(CodegenError::unsupported("break outside loop"));
         };
+        self.emit_exit_drops(labels.scopes, labels.temps)?;
         self.body
             .push_str(&format!("  br label %{}\n", labels.break_label));
         self.terminated = true;
@@ -1884,9 +2114,10 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
     }
 
     fn emit_continue(&mut self) -> Result<(), CodegenError> {
-        let Some(labels) = self.loop_stack.last() else {
+        let Some(labels) = self.loop_stack.last().cloned() else {
             return Err(CodegenError::unsupported("continue outside loop"));
         };
+        self.emit_exit_drops(labels.scopes, labels.temps)?;
         self.body
             .push_str(&format!("  br label %{}\n", labels.continue_label));
         self.terminated = true;
@@ -1894,8 +2125,16 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
     }
 
     fn emit_match(&mut self, statement: &MatchStmt) -> Result<(), CodegenError> {
-        let value = self.emit_expression(&statement.value)?;
-        let enum_type = value.type_.clone();
+        let place = match self.emit_place(&statement.value)? {
+            Place::Address(address) if self.generator.info.is_move_only(&address.type_) => address,
+            Place::Address(address) => {
+                let value = self.load_address(&address)?;
+                let value = self.hold(value)?;
+                self.emit_value_address(&value)?
+            }
+            Place::Value(value) => self.emit_value_address(&value)?,
+        };
+        let enum_type = place.type_.clone();
         let enum_info = self
             .generator
             .info
@@ -1905,16 +2144,10 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             .ok_or_else(|| CodegenError::unsupported(format!("match on {enum_type:?}")))?;
 
         let enum_llvm = self.llvm_type(&enum_type)?;
-        let slot = self.temp("match.value");
-        self.body
-            .push_str(&format!("  %{slot} = alloca {enum_llvm}\n"));
-        self.body.push_str(&format!(
-            "  store {enum_llvm} {}, ptr %{slot}\n",
-            value.repr
-        ));
+        let slot = &place.ptr;
         let tag_ptr = self.temp("match.tag.ptr");
         self.body.push_str(&format!(
-            "  %{tag_ptr} = getelementptr inbounds {enum_llvm}, ptr %{slot}, i32 0, i32 0\n"
+            "  %{tag_ptr} = getelementptr inbounds {enum_llvm}, ptr {slot}, i32 0, i32 0\n"
         ));
         let tag = self.temp("match.tag");
         self.body
@@ -1962,38 +2195,15 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                         arm.case_name
                     ))
                 })?;
-            let previous = if !enum_case.payload_type.is_empty()
-                && !arm.bind_name.is_empty()
-                && !arm.bind_ignore
-            {
-                let payload_ptr = self.enum_payload_ptr(&slot, &enum_type)?;
-                let payload = self.load_address(&Address {
-                    type_: enum_case.payload_type.clone(),
-                    ptr: payload_ptr,
-                })?;
-                let previous = self.locals.get(&arm.bind_name).cloned();
-                self.bind_local(&arm.bind_name, payload)?;
-                Some((arm.bind_name.clone(), previous))
-            } else {
-                None
-            };
-
-            for stmt in &arm.body.stmts {
-                self.emit_statement(stmt)?;
-                if self.terminated {
-                    break;
-                }
+            let outer = self.locals.clone();
+            self.scopes.push(Vec::new());
+            if !enum_case.payload_type.is_empty() && !arm.bind_name.is_empty() && !arm.bind_ignore {
+                let payload_ptr = self.enum_payload_ptr(slot, &enum_type)?;
+                self.bind_payload(&arm.bind_name, &enum_case.payload_type, payload_ptr, &place)?;
             }
-            if let Some((name, previous)) = previous {
-                match previous {
-                    Some(local) => {
-                        self.locals.insert(name, local);
-                    }
-                    None => {
-                        self.locals.remove(&name);
-                    }
-                }
-            }
+            self.emit_block(&arm.body.stmts)?;
+            self.end_scope()?;
+            self.locals = outer;
             if !self.terminated {
                 self.body.push_str(&format!("  br label %{end_label}\n"));
                 needs_end = true;
@@ -2003,12 +2213,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.start_block(&default_label);
         self.terminated = false;
         if let Some(else_body) = &statement.else_body {
-            for stmt in &else_body.stmts {
-                self.emit_statement(stmt)?;
-                if self.terminated {
-                    break;
-                }
-            }
+            self.emit_block(&else_body.stmts)?;
             if !self.terminated {
                 self.body.push_str(&format!("  br label %{end_label}\n"));
                 needs_end = true;
@@ -2023,6 +2228,40 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             self.terminated = false;
         }
         Ok(())
+    }
+
+    /// Binds a payload in place when it has one owner, so that an arm can move
+    /// it out of a matched local. Other payloads are copied.
+    fn bind_payload(
+        &mut self,
+        name: &str,
+        type_: &str,
+        ptr: String,
+        place: &Address,
+    ) -> Result<(), CodegenError> {
+        if self.generator.info.is_move_only(type_) {
+            self.locals.insert(
+                name.to_string(),
+                Local {
+                    type_: type_.to_string(),
+                    ptr,
+                    access: Access {
+                        stable: place.access.stable
+                            && !self.changed_locals.address_taken.contains(name),
+                        temporary: false,
+                        ..place.access
+                    },
+                },
+            );
+            return Ok(());
+        }
+        let payload = self.load_address(&Address {
+            type_: type_.to_string(),
+            ptr,
+            access: place.access,
+        })?;
+        let payload = Value::plain(type_.to_string(), self.duplicate(type_, &payload.repr)?);
+        self.bind_local(name, payload, true)
     }
 
     fn emit_branch_statement(
@@ -2048,12 +2287,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
     ) -> Result<bool, CodegenError> {
         let previous = self.terminated;
         self.terminated = false;
-        for statement in statements {
-            self.emit_statement(statement)?;
-            if self.terminated {
-                break;
-            }
-        }
+        self.emit_block(statements)?;
         let branch_terminated = self.terminated;
         if !branch_terminated {
             self.body.push_str(&format!("  br label %{after_label}\n"));
@@ -2082,66 +2316,69 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
     }
 
     fn emit_expression(&mut self, expression: &Expression) -> Result<Value, CodegenError> {
+        let mut value = self.emit_expression_value(expression)?;
+        if self.replaced == Some(std::ptr::from_ref(expression))
+            && let Origin::Place { access, .. } = &mut value.origin
+            && !access.view
+        {
+            access.movable = true;
+        }
+        Ok(value)
+    }
+
+    fn emit_expression_value(&mut self, expression: &Expression) -> Result<Value, CodegenError> {
         match expression {
             Expression::Ident(expr) => {
                 let local = self.locals.get(&expr.name).cloned().ok_or_else(|| {
                     CodegenError::unsupported(format!("unknown local {:?}", expr.name))
                 })?;
-                self.load_local(&expr.name, &local)
+                self.load_local(&local)
             }
-            Expression::Int(expr) => Ok(Value {
-                type_: "i32".to_string(),
-                repr: expr.value.to_string(),
-            }),
-            Expression::Char(expr) => Ok(Value {
-                type_: "i32".to_string(),
-                repr: u32::from(expr.value).to_string(),
-            }),
-            Expression::Bool(expr) => Ok(Value {
-                type_: "bool".to_string(),
-                repr: if expr.value { "true" } else { "false" }.to_string(),
-            }),
-            Expression::Nil(_) => Ok(Value {
-                type_: "nil".to_string(),
-                repr: "null".to_string(),
-            }),
+            Expression::Int(expr) => Ok(Value::plain("i32".to_string(), expr.value.to_string())),
+            Expression::Char(expr) => Ok(Value::plain(
+                "i32".to_string(),
+                u32::from(expr.value).to_string(),
+            )),
+            Expression::Bool(expr) => Ok(Value::plain(
+                "bool".to_string(),
+                if expr.value { "true" } else { "false" }.to_string(),
+            )),
+            Expression::Nil(_) => Ok(Value::plain("nil".to_string(), "null".to_string())),
+            Expression::String(expr) if expr.is_failure_text => self.emit_failure_text(&expr.value),
             Expression::String(expr) => self.emit_string_literal(&expr.value),
             Expression::Error(expr) => {
                 let code = self.generator.error_code(&expr.name)?;
-                Ok(Value {
-                    type_: "error".to_string(),
-                    repr: code.to_string(),
-                })
+                Ok(Value::plain("error".to_string(), code.to_string()))
             }
             Expression::Group(expr) => self.emit_expression(&expr.inner),
             Expression::Unary(expr) => self.emit_unary(expr),
             Expression::Binary(expr) => self.emit_binary(expr),
-            Expression::Selector(expr) => self.emit_selector(expr),
-            Expression::Index(expr) => self.emit_index(expr),
+            Expression::Selector(_) | Expression::Index(_) => self.emit_place_value(expression),
             Expression::Slice(expr) => self.emit_slice(expr),
             Expression::StructLiteral(expr) => self.emit_struct_literal(expr),
             Expression::ArrayLiteral(expr) => self.emit_array_literal(expr),
             Expression::SliceLiteral(expr) => self.emit_slice_literal(expr),
             Expression::MapLiteral(expr) => self.emit_map_literal(expr),
             Expression::FunctionLiteral(expr) => self.emit_function_literal(expr),
-            Expression::Taskgroup(expr) => self.emit_taskgroup(expr),
-            Expression::Call(expr) => self.emit_call(expr),
+            Expression::Taskgroup(expr) => {
+                let value = self.emit_taskgroup(expr)?;
+                self.adopt(value)
+            }
+            Expression::Call(expr) => {
+                let value = self.emit_call(expr)?;
+                self.adopt(value)
+            }
             Expression::Propagate(expr) => self.emit_propagate(expr),
             Expression::Handle(expr) => self.emit_handle(expr),
             other => Err(CodegenError::unsupported(expression_name(other))),
         }
     }
 
-    fn load_local(&mut self, name: &str, local: &Local) -> Result<Value, CodegenError> {
-        let llvm_type = self.llvm_type(&local.type_)?;
-        let result = self.temp(&format!("load.{name}"));
-        self.body.push_str(&format!(
-            "  %{result} = load {llvm_type}, ptr {}\n",
-            local.ptr
-        ));
-        Ok(Value {
+    fn load_local(&mut self, local: &Local) -> Result<Value, CodegenError> {
+        self.load_address(&Address {
             type_: local.type_.clone(),
-            repr: format!("%{result}"),
+            ptr: local.ptr.clone(),
+            access: local.access,
         })
     }
 
@@ -2152,41 +2389,69 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             "  %{result} = load {llvm_type}, ptr {}\n",
             address.ptr
         ));
+        let origin = if !self.needs_drop(&address.type_) {
+            Origin::None
+        } else if address.access.temporary && address.access.movable {
+            Origin::Temp(address.ptr.clone())
+        } else {
+            Origin::Place {
+                ptr: address.ptr.clone(),
+                access: address.access,
+            }
+        };
         Ok(Value {
             type_: address.type_.clone(),
             repr: format!("%{result}"),
+            origin,
         })
     }
 
     fn emit_pointer_check(&mut self, pointer: &str) {
-        self.body
-            .push_str(&format!("  call void @yar_pointer_check(ptr {pointer})\n"));
+        self.body.push_str(&format!(
+            "  call void @yar_inline.pointer_check(ptr {pointer})\n"
+        ));
     }
 
     fn emit_address(&mut self, expression: &Expression) -> Result<Address, CodegenError> {
+        match self.emit_place(expression)? {
+            Place::Address(address) => Ok(address),
+            Place::Value(_) => Err(CodegenError::unsupported(format!(
+                "address of {}",
+                expression_name(expression)
+            ))),
+        }
+    }
+
+    /// Evaluates an expression once, to its address if it has one.
+    fn emit_place(&mut self, expression: &Expression) -> Result<Place, CodegenError> {
         match expression {
             Expression::Ident(expr) => {
                 let local = self.locals.get(&expr.name).cloned().ok_or_else(|| {
                     CodegenError::unsupported(format!("unknown local {:?}", expr.name))
                 })?;
-                Ok(Address {
+                Ok(Place::Address(Address {
                     type_: local.type_,
                     ptr: local.ptr,
-                })
+                    access: local.access,
+                }))
             }
-            Expression::Group(expr) => self.emit_address(&expr.inner),
+            Expression::Group(expr) => self.emit_place(&expr.inner),
             Expression::Unary(expr) if expr.operator == Kind::Star => {
                 let value = self.emit_expression(&expr.inner)?;
                 let Some(element_type) = parse_pointer_type(&value.type_) else {
                     return Err(CodegenError::unsupported("dereference address operand"));
                 };
                 self.emit_pointer_check(&value.repr);
-                Ok(Address {
+                Ok(Place::Address(Address {
                     type_: element_type,
-                    ptr: value.repr,
-                })
+                    ptr: value.repr.clone(),
+                    access: value.pointee_access(),
+                }))
             }
             Expression::Selector(expr) => {
+                if let Some(value) = self.emit_enum_case_selector(expr)? {
+                    return Ok(Place::Value(value));
+                }
                 let mut base = self.emit_aggregate_address(&expr.inner)?;
                 if let Some(element_type) = parse_pointer_type(&base.type_) {
                     let pointer = self.load_address(&base)?;
@@ -2194,6 +2459,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                     base = Address {
                         type_: element_type,
                         ptr: pointer.repr,
+                        access: base.access.indirect(),
                     };
                 }
                 let (idx, field_type) = self.generator.struct_field(&base.type_, &expr.name)?;
@@ -2203,20 +2469,34 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                     self.llvm_type(&base.type_)?,
                     base.ptr
                 ));
-                Ok(Address {
+                Ok(Place::Address(Address {
                     type_: field_type,
                     ptr: format!("%{field_ptr}"),
-                })
+                    access: base.access,
+                }))
             }
             Expression::Index(expr) => {
                 let base = self.emit_aggregate_address(&expr.inner)?;
+                if let Some((key_type, value_type)) = parse_map_type(&base.type_) {
+                    let map = self.load_address(&base)?;
+                    let (value, entry) =
+                        self.emit_map_lookup(map, &expr.index, &key_type, &value_type)?;
+                    if self.replaced == Some(std::ptr::from_ref(expression)) {
+                        self.replaced_entry = Some(entry);
+                    }
+                    return Ok(Place::Value(value));
+                }
+                if base.type_ == "str" {
+                    let text = self.load_address(&base)?;
+                    return self.emit_string_index(&text, &expr.index).map(Place::Value);
+                }
                 let index = self.emit_expression(&expr.index)?;
                 if let Some((len, element_type)) = parse_array_type(&base.type_) {
                     let len =
                         i64::try_from(len).map_err(|_| CodegenError::unsupported("array size"))?;
                     let index64 = self.int_to_i64(&index)?;
                     self.body.push_str(&format!(
-                        "  call void @yar_array_index_check(i64 {index64}, i64 {len})\n"
+                        "  call void @yar_inline.array_index_check(i64 {index64}, i64 {len})\n"
                     ));
                     let element_ptr = self.temp("elem.ptr");
                     self.body.push_str(&format!(
@@ -2224,10 +2504,14 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                         self.llvm_type(&base.type_)?,
                         base.ptr
                     ));
-                    return Ok(Address {
+                    return Ok(Place::Address(Address {
                         type_: element_type,
                         ptr: format!("%{element_ptr}"),
-                    });
+                        access: Access {
+                            movable: false,
+                            ..base.access
+                        },
+                    }));
                 }
                 let Some(element_type) = parse_slice_type(&base.type_) else {
                     return Err(CodegenError::unsupported("non-aggregate address index"));
@@ -2238,7 +2522,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 let index64 = self.int_to_i64(&index)?;
                 let len64 = self.int_to_i64(&len)?;
                 self.body.push_str(&format!(
-                    "  call void @yar_slice_index_check(i64 {index64}, i64 {len64})\n"
+                    "  call void @yar_inline.slice_index_check(i64 {index64}, i64 {len64})\n"
                 ));
                 let element_ptr = self.temp("elem.ptr");
                 self.body.push_str(&format!(
@@ -2246,98 +2530,98 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                     self.llvm_type(&element_type)?,
                     data.repr
                 ));
-                Ok(Address {
+                let mut access = base.access.indirect();
+                // The result of a race has no owner but the expression.
+                access.movable = matches!(&expr.inner, Expression::Taskgroup(group) if group.race);
+                Ok(Place::Address(Address {
                     type_: element_type,
                     ptr: format!("%{element_ptr}"),
-                })
+                    access,
+                }))
             }
-            other => Err(CodegenError::unsupported(format!(
-                "address of {}",
-                expression_name(other)
-            ))),
+            other => self.emit_expression(other).map(Place::Value),
         }
     }
 
     fn emit_aggregate_address(&mut self, expression: &Expression) -> Result<Address, CodegenError> {
-        if let Ok(address) = self.emit_address(expression) {
-            return Ok(address);
-        }
+        let value = match self.emit_place(expression)? {
+            Place::Address(address) => return Ok(address),
+            Place::Value(value) => value,
+        };
+        self.emit_value_address(&value)
+    }
 
-        let value = self.emit_expression(expression)?;
-        let llvm_type = self.llvm_type(&value.type_)?;
-        let slot = self.temp("agg.slot");
-        self.body
-            .push_str(&format!("  %{slot} = alloca {llvm_type}\n"));
-        self.body.push_str(&format!(
-            "  store {llvm_type} {}, ptr %{slot}\n",
-            value.repr
-        ));
+    fn emit_value_address(&mut self, value: &Value) -> Result<Address, CodegenError> {
+        if let Origin::Temp(ptr) = &value.origin {
+            return Ok(Address {
+                type_: value.type_.clone(),
+                ptr: ptr.clone(),
+                access: Access {
+                    movable: true,
+                    stable: true,
+                    temporary: true,
+                    view: false,
+                },
+            });
+        }
+        let ptr = self.emit_stack_slot("agg.slot", &value.type_, &value.repr)?;
         Ok(Address {
-            type_: value.type_,
-            ptr: format!("%{slot}"),
+            type_: value.type_.clone(),
+            ptr,
+            access: Access {
+                movable: value.origin == Origin::None,
+                stable: true,
+                temporary: match value.origin {
+                    Origin::Place { .. } | Origin::Borrowed { .. } => value.is_temporary(),
+                    _ => true,
+                },
+                view: value.origin != Origin::None,
+            },
         })
     }
 
-    fn emit_address_of_expr(
-        &mut self,
-        expression: &Expression,
-    ) -> Result<(String, String), CodegenError> {
-        if let Ok(address) = self.emit_address(expression) {
-            return Ok((address.ptr, address.type_));
-        }
-
-        let value = self.emit_expression(expression)?;
-        let ptr = self.emit_alloc_type(&value.type_)?;
-        self.body.push_str(&format!(
-            "  store {} {}, ptr {ptr}\n",
-            self.llvm_type(&value.type_)?,
-            value.repr
+    fn emit_failure_text(&mut self, value: &str) -> Result<Value, CodegenError> {
+        let bytes = self.generator.string_name(value);
+        let globals = &mut self.generator.failure_texts;
+        let name = format!("{FAILURE_TEXT_PREFIX}{}", globals.len());
+        globals.push(format!(
+            "@{name} = private unnamed_addr constant %yar.str {{ ptr getelementptr inbounds (i8, ptr @{bytes}, i64 16), i64 {} }}\n",
+            value.len()
         ));
-        Ok((ptr, value.type_))
+        let text = self.temp("failure.text");
+        self.body
+            .push_str(&format!("  %{text} = load %yar.str, ptr @{name}\n"));
+        Ok(Value::plain("str".to_string(), format!("%{text}")))
     }
 
     fn emit_string_literal(&mut self, value: &str) -> Result<Value, CodegenError> {
         let global = self.generator.string_name(value);
         let first = self.temp("str.ptr");
         self.body.push_str(&format!(
-            "  %{first} = insertvalue %yar.str undef, ptr @{global}, 0\n"
+            "  %{first} = insertvalue %yar.str undef, ptr getelementptr inbounds (i8, ptr @{global}, i64 16), 0\n"
         ));
         let second = self.temp("str.len");
         self.body.push_str(&format!(
             "  %{second} = insertvalue %yar.str %{first}, i64 {}, 1\n",
             value.len()
         ));
-        Ok(Value {
-            type_: "str".to_string(),
-            repr: format!("%{second}"),
-        })
+        Ok(Value::plain("str".to_string(), format!("%{second}")))
     }
 
     fn emit_unary(&mut self, expression: &UnaryExpr) -> Result<Value, CodegenError> {
         match expression.operator {
             Kind::Amp => {
-                let (ptr, type_) = self.emit_address_of_expr(&expression.inner)?;
+                let address = self.emit_aggregate_address(&expression.inner)?;
                 Ok(Value {
-                    type_: format!("*{type_}"),
-                    repr: ptr,
+                    type_: format!("*{}", address.type_),
+                    repr: address.ptr.clone(),
+                    origin: Origin::Reference(address),
                 })
             }
             Kind::Star => {
-                let value = self.emit_expression(&expression.inner)?;
-                let Some(element_type) = parse_pointer_type(&value.type_) else {
-                    return Err(CodegenError::unsupported("dereference operand type"));
-                };
-                self.emit_pointer_check(&value.repr);
-                let result = self.temp("deref");
-                self.body.push_str(&format!(
-                    "  %{result} = load {}, ptr {}\n",
-                    self.llvm_type(&element_type)?,
-                    value.repr
-                ));
-                Ok(Value {
-                    type_: element_type,
-                    repr: format!("%{result}"),
-                })
+                let address =
+                    self.emit_address(&Expression::Unary(Box::new(expression.clone())))?;
+                self.load_address(&address)
             }
             Kind::Bang => {
                 let value = self.emit_expression(&expression.inner)?;
@@ -2347,10 +2631,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 let result = self.temp("not");
                 self.body
                     .push_str(&format!("  %{result} = xor i1 {}, true\n", value.repr));
-                Ok(Value {
-                    type_: "bool".to_string(),
-                    repr: format!("%{result}"),
-                })
+                Ok(Value::plain("bool".to_string(), format!("%{result}")))
             }
             Kind::Minus => {
                 let value = self.emit_expression(&expression.inner)?;
@@ -2363,10 +2644,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                     self.llvm_type(&value.type_)?,
                     value.repr
                 ));
-                Ok(Value {
-                    type_: value.type_,
-                    repr: format!("%{result}"),
-                })
+                Ok(Value::plain(value.type_, format!("%{result}")))
             }
             _ => Err(CodegenError::unsupported("unary operator")),
         }
@@ -2376,7 +2654,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let type_ = literal.type_ref.to_string();
         if let Some((enum_type, enum_case)) = self.generator.enum_case_type(&type_)? {
             let payload = self.emit_struct_value(&type_, &literal.fields)?;
-            return self.emit_enum_value(&enum_type, &enum_case, Some(&payload));
+            return self.emit_enum_value(&enum_type, &enum_case, Some(payload));
         }
         self.emit_struct_value(&type_, &literal.fields)
     }
@@ -2387,54 +2665,68 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         fields: &[StructLiteralField],
     ) -> Result<Value, CodegenError> {
         let aggregate_type = self.llvm_type(type_)?;
-        let mut value = "zeroinitializer".to_string();
+        let mut parts = Vec::new();
         for field in fields {
             let (idx, field_type) = self.generator.struct_field(type_, &field.name)?;
-            let field_value = self.emit_expression_as(&field.value, &field_type)?;
-            if field_value.type_ != field_type {
-                return Err(CodegenError::unsupported(format!(
-                    "struct field {:?} has type {}",
-                    field.name, field_value.type_
-                )));
-            }
-            let next = self.temp("struct");
-            self.body.push_str(&format!(
-                "  %{next} = insertvalue {aggregate_type} {value}, {} {}, {idx}\n",
-                self.llvm_type(&field_type)?,
-                field_value.repr
-            ));
-            value = format!("%{next}");
+            parts.push((idx, self.emit_part(&field.value, &field_type)?));
         }
-        Ok(Value {
-            type_: type_.to_string(),
-            repr: value,
-        })
+        self.emit_aggregate(type_, &aggregate_type, parts)
+    }
+
+    /// Evaluates a value that a larger value will own.
+    fn emit_part(&mut self, expression: &Expression, type_: &str) -> Result<Value, CodegenError> {
+        let value = self.emit_expression_as(expression, type_)?;
+        if value.type_ != type_ {
+            return Err(CodegenError::unsupported(format!(
+                "part of type {type_} has type {}",
+                value.type_
+            )));
+        }
+        self.hold(value)
+    }
+
+    fn emit_aggregate(
+        &mut self,
+        type_: &str,
+        llvm_type: &str,
+        parts: Vec<(usize, Value)>,
+    ) -> Result<Value, CodegenError> {
+        let mut aggregate = "zeroinitializer".to_string();
+        for (idx, part) in parts {
+            let part = self.consume(part)?;
+            let next = self.temp("part");
+            self.body.push_str(&format!(
+                "  %{next} = insertvalue {llvm_type} {aggregate}, {} {}, {idx}\n",
+                self.llvm_type(&part.type_)?,
+                part.repr
+            ));
+            aggregate = format!("%{next}");
+        }
+        self.adopt(Value::plain(type_.to_string(), aggregate))
     }
 
     fn emit_struct_field_value(
         &mut self,
         type_: &str,
-        field_value: &Value,
+        field_value: Value,
         field_index: usize,
     ) -> Result<Value, CodegenError> {
         let aggregate_type = self.llvm_type(type_)?;
+        let field_value = self.consume(field_value)?;
         let result = self.temp("struct");
         self.body.push_str(&format!(
             "  %{result} = insertvalue {aggregate_type} zeroinitializer, {} {}, {field_index}\n",
             self.llvm_type(&field_value.type_)?,
             field_value.repr
         ));
-        Ok(Value {
-            type_: type_.to_string(),
-            repr: format!("%{result}"),
-        })
+        self.adopt(Value::plain(type_.to_string(), format!("%{result}")))
     }
 
     fn emit_enum_value(
         &mut self,
         enum_type: &str,
         enum_case: &EnumCaseInfo,
-        payload: Option<&Value>,
+        payload: Option<Value>,
     ) -> Result<Value, CodegenError> {
         let enum_llvm = self.llvm_type(enum_type)?;
         let slot = self.temp("enum.value");
@@ -2451,13 +2743,14 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             .push_str(&format!("  store i32 {}, ptr %{tag_ptr}\n", enum_case.tag));
 
         if let Some(payload) = payload {
+            let payload = self.consume(payload)?;
             if payload.type_ != enum_case.payload_type {
                 return Err(CodegenError::unsupported(format!(
                     "enum payload has type {}",
                     payload.type_
                 )));
             }
-            let payload_ptr = self.enum_payload_ptr(&slot, enum_type)?;
+            let payload_ptr = self.enum_payload_ptr(&format!("%{slot}"), enum_type)?;
             self.body.push_str(&format!(
                 "  store {} {}, ptr {payload_ptr}\n",
                 self.llvm_type(&payload.type_)?,
@@ -2473,10 +2766,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let result = self.temp("enum.load");
         self.body
             .push_str(&format!("  %{result} = load {enum_llvm}, ptr %{slot}\n"));
-        Ok(Value {
-            type_: enum_type.to_string(),
-            repr: format!("%{result}"),
-        })
+        self.adopt(Value::plain(enum_type.to_string(), format!("%{result}")))
     }
 
     fn emit_enum_tag_value(&mut self, enum_type: &str, tag: &str) -> Result<Value, CodegenError> {
@@ -2485,10 +2775,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.body.push_str(&format!(
             "  %{result} = insertvalue {enum_llvm} zeroinitializer, i32 {tag}, 0\n"
         ));
-        Ok(Value {
-            type_: enum_type.to_string(),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain(enum_type.to_string(), format!("%{result}")))
     }
 
     fn emit_array_literal(&mut self, literal: &ArrayLiteralExpr) -> Result<Value, CodegenError> {
@@ -2497,24 +2784,13 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let Some((_, element_type)) = parse_array_type(&type_) else {
             return Err(CodegenError::unsupported("array literal type"));
         };
-        let mut value = "zeroinitializer".to_string();
-        for (idx, element) in literal.elements.iter().enumerate() {
-            let element_value = self.emit_expression_as(element, &element_type)?;
-            if element_value.type_ != element_type {
-                return Err(CodegenError::unsupported(format!(
-                    "array element has type {}",
-                    element_value.type_
-                )));
-            }
-            let next = self.temp("array");
-            self.body.push_str(&format!(
-                "  %{next} = insertvalue {aggregate_type} {value}, {} {}, {idx}\n",
-                self.llvm_type(&element_type)?,
-                element_value.repr
-            ));
-            value = format!("%{next}");
-        }
-        Ok(Value { type_, repr: value })
+        let parts = literal
+            .elements
+            .iter()
+            .enumerate()
+            .map(|(idx, element)| Ok((idx, self.emit_part(element, &element_type)?)))
+            .collect::<Result<Vec<_>, CodegenError>>()?;
+        self.emit_aggregate(&type_, &aggregate_type, parts)
     }
 
     fn emit_slice_literal(&mut self, literal: &SliceLiteralExpr) -> Result<Value, CodegenError> {
@@ -2523,40 +2799,28 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             return Err(CodegenError::unsupported("slice literal type"));
         };
         if literal.elements.is_empty() {
-            return Ok(Value {
-                type_,
-                repr: "zeroinitializer".to_string(),
-            });
+            return Ok(Value::plain(type_, "zeroinitializer".to_string()));
         }
 
-        let len = literal.elements.len();
+        let parts = literal
+            .elements
+            .iter()
+            .map(|element| self.emit_part(element, &element_type))
+            .collect::<Result<Vec<_>, _>>()?;
+        let len = parts.len();
         let alloc_size = self.emit_array_alloc_size(&element_type, len)?;
-        let descriptor = self.generator.gc_descriptor(&element_type)?;
-        let data = self.emit_alloc_bytes(&alloc_size, &descriptor);
-        for (idx, element) in literal.elements.iter().enumerate() {
-            let value = self.emit_expression_as(element, &element_type)?;
-            if value.type_ != element_type {
-                return Err(CodegenError::unsupported(format!(
-                    "slice element has type {}",
-                    value.type_
-                )));
-            }
+        let data = self.emit_alloc_bytes(&alloc_size);
+        let element_llvm = self.llvm_type(&element_type)?;
+        for (idx, part) in parts.into_iter().enumerate() {
+            let part = self.consume(part)?;
             let ptr = self.temp("slice.elem.ptr");
             self.body.push_str(&format!(
-                "  %{ptr} = getelementptr {}, ptr {data}, i64 {idx}\n",
-                self.llvm_type(&element_type)?
-            ));
-            self.body.push_str(&format!(
-                "  store {} {}, ptr %{ptr}\n",
-                self.llvm_type(&element_type)?,
-                value.repr
+                "  %{ptr} = getelementptr {element_llvm}, ptr {data}, i64 {idx}\n  store {element_llvm} {}, ptr %{ptr}\n",
+                part.repr
             ));
         }
-
-        Ok(Value {
-            type_,
-            repr: self.emit_slice_value(&data, &len.to_string(), &len.to_string()),
-        })
+        let slice = self.emit_slice_value(&data, &len.to_string(), &len.to_string());
+        self.adopt(Value::plain(type_, slice))
     }
 
     fn emit_map_literal(&mut self, literal: &MapLiteralExpr) -> Result<Value, CodegenError> {
@@ -2569,20 +2833,19 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let key_kind = map_key_kind(&key_type)?;
         let key_size = self.type_size(&key_type)?;
         let value_size = self.type_size(&value_type)?;
+        let drop_value = self.generator.drop_glue(&value_type)?;
+        let clone_value = self.generator.clone_glue(&value_type)?;
         self.body.push_str(&format!(
-            "  %{map} = call ptr @yar_map_new(i32 {key_kind}, i32 {key_size}, i32 {value_size})\n"
+            "  %{map} = call ptr @yar_map_new(i32 {key_kind}, i32 {key_size}, i32 {value_size}, ptr {drop_value}, ptr {clone_value})\n"
         ));
 
+        let map = self.adopt(Value::plain(type_, format!("%{map}")))?;
         for pair in &literal.pairs {
-            let key = self.emit_expression_as(&pair.key, &key_type)?;
-            let value = self.emit_expression_as(&pair.value, &value_type)?;
-            self.emit_map_set(&format!("%{map}"), &key_type, &key, &value_type, &value)?;
+            let key = self.emit_part(&pair.key, &key_type)?;
+            let value = self.emit_part(&pair.value, &value_type)?;
+            self.emit_map_set(&map.repr, &key_type, key, &value_type, value)?;
         }
-
-        Ok(Value {
-            type_,
-            repr: format!("%{map}"),
-        })
+        Ok(map)
     }
 
     fn emit_function_literal(
@@ -2604,43 +2867,27 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             .ok_or_else(|| CodegenError::unsupported("missing function literal info"))?
             .clone();
 
-        let env = if info.captures.is_empty() {
-            "null".to_string()
-        } else {
-            let size = self.closure_env_size(&info.captures)?;
-            let capture_types = info
-                .captures
-                .iter()
-                .map(|capture| capture.type_.clone())
-                .collect::<Vec<_>>();
-            let descriptor = self.generator.gc_fields_descriptor(&capture_types)?;
-            let env = self.emit_alloc_bytes(&size.to_string(), &descriptor);
-            let env_type = self.closure_env_type_literal(&info.captures)?;
-            for (idx, capture) in info.captures.iter().enumerate() {
-                let local = self.locals.get(&capture.name).cloned().ok_or_else(|| {
-                    CodegenError::unsupported(format!("missing captured local {:?}", capture.name))
-                })?;
-                let value = self.load_local(&capture.name, &local)?;
-                let field = self.temp("closure.env.ptr");
-                self.body.push_str(&format!(
-                    "  %{field} = getelementptr inbounds {env_type}, ptr {env}, i32 0, i32 {idx}\n"
-                ));
-                self.body.push_str(&format!(
-                    "  store {} {}, ptr %{field}\n",
-                    self.llvm_type(&capture.type_)?,
-                    value.repr
-                ));
-            }
-            env
-        };
-
+        let type_ = format_function_type(
+            &info.signature.params,
+            &info.signature.return_type,
+            info.signature.errorable,
+        );
+        let code = format!("@{}", function_symbol(&name));
+        if info.captures.is_empty() {
+            return Ok(Value::plain(type_, self.emit_closure_value(&code, "null")));
+        }
+        let env = format!("%{}", self.temp("closure.env"));
+        let env_type = self.closure_env_type_literal(&info.captures)?;
+        self.body
+            .push_str(&format!("  {env} = alloca {env_type}\n"));
+        self.emit_closure_env(&env, &info.captures, false)?;
         Ok(Value {
-            type_: format_function_type(
-                &info.signature.params,
-                &info.signature.return_type,
-                info.signature.errorable,
-            ),
-            repr: self.emit_closure_value(&format!("@{}", function_symbol(&name)), &env),
+            type_,
+            repr: self.emit_closure_value(&code, &env),
+            origin: Origin::Closure {
+                code,
+                captures: info.captures,
+            },
         })
     }
 
@@ -2650,7 +2897,17 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         }
 
         let left_start = self.body.len();
-        let mut left = self.emit_expression(&expression.left)?;
+        let constant_types = (
+            infer_untyped_integer_type(&expression.left),
+            infer_untyped_integer_type(&expression.right),
+        );
+        let mut left = match constant_types {
+            (Some(left), Some(right)) if left == "i64" || right == "i64" => {
+                self.emit_expression_as(&expression.left, "i64")?
+            }
+            _ => self.emit_expression(&expression.left)?,
+        };
+        left = self.borrow(left)?;
         let right_start = self.body.len();
         let mut right = if is_untyped_integer_expression(&expression.right)
             && matches!(left.type_.as_str(), "i32" | "i64")
@@ -2718,6 +2975,16 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         if matches!(operator, Kind::Slash | Kind::Percent) {
             self.emit_divrem_check(&left, &right)?;
         }
+        if matches!(
+            operator,
+            Kind::ShiftLeft | Kind::ShiftRight | Kind::ShiftRightLogical
+        ) {
+            let type_ = self.llvm_type(&left.type_)?;
+            self.body.push_str(&format!(
+                "  call void @yar_inline.{type_}_shift_check({type_} {})\n",
+                right.repr
+            ));
+        }
         let op = arithmetic_op(operator)?;
         let result = self.temp("bin");
         self.body.push_str(&format!(
@@ -2726,16 +2993,13 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             left.repr,
             right.repr
         ));
-        Ok(Value {
-            type_: left.type_,
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain(left.type_, format!("%{result}")))
     }
 
     fn emit_divrem_check(&mut self, left: &Value, right: &Value) -> Result<(), CodegenError> {
         let helper = match left.type_.as_str() {
-            "i32" => "yar_i32_divrem_check",
-            "i64" => "yar_i64_divrem_check",
+            "i32" => "yar_inline.i32_divrem_check",
+            "i64" => "yar_inline.i64_divrem_check",
             _ => return Err(CodegenError::unsupported("division operand type")),
         };
         let llvm_type = self.llvm_type(&left.type_)?;
@@ -2780,10 +3044,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.body.push_str(&format!(
             "  %{result} = load %yar.str, ptr %{result_slot}\n"
         ));
-        Ok(Value {
-            type_: "str".to_string(),
-            repr: format!("%{result}"),
-        })
+        self.adopt(Value::plain("str".to_string(), format!("%{result}")))
     }
 
     fn emit_comparison(
@@ -2806,10 +3067,19 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 "  %{result} = icmp {predicate} ptr {}, {}\n",
                 left.repr, right.repr
             ));
-            return Ok(Value {
-                type_: "bool".to_string(),
-                repr: format!("%{result}"),
+            return Ok(Value::plain("bool".to_string(), format!("%{result}")));
+        }
+        if self.generator.info.enums.contains_key(&left.type_) {
+            let enum_type = self.llvm_type(&left.type_)?;
+            let [left, right] = [left, right].map(|value| {
+                let tag = self.temp("enum.tag");
+                self.body.push_str(&format!(
+                    "  %{tag} = extractvalue {enum_type} {}, 0\n",
+                    value.repr
+                ));
+                Value::plain("i32".to_string(), format!("%{tag}"))
             });
+            return self.emit_comparison(operator, left, right);
         }
         let predicate = match (operator, left.type_.as_str()) {
             (Kind::EqualEqual, "i32" | "i64" | "bool" | "error") => "eq",
@@ -2827,10 +3097,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             left.repr,
             right.repr
         ));
-        Ok(Value {
-            type_: "bool".to_string(),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain("bool".to_string(), format!("%{result}")))
     }
 
     fn emit_string_comparison(
@@ -2874,18 +3141,14 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         ));
         self.body
             .push_str(&format!("  %{result} = icmp {predicate} i32 %{raw}, 0\n"));
-        Ok(Value {
-            type_: "bool".to_string(),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain("bool".to_string(), format!("%{result}")))
     }
 
-    fn emit_selector(&mut self, expression: &SelectorExpr) -> Result<Value, CodegenError> {
-        if let Some(value) = self.emit_enum_case_selector(expression)? {
-            return Ok(value);
+    fn emit_place_value(&mut self, expression: &Expression) -> Result<Value, CodegenError> {
+        match self.emit_place(expression)? {
+            Place::Address(address) => self.load_address(&address),
+            Place::Value(value) => Ok(value),
         }
-        let address = self.emit_address(&Expression::Selector(Box::new(expression.clone())))?;
-        self.load_address(&address)
     }
 
     fn emit_enum_case_selector(
@@ -2911,39 +3174,26 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             .map(Some)
     }
 
-    fn emit_index(&mut self, expression: &IndexExpr) -> Result<Value, CodegenError> {
-        if let Some(map_type) = self.expression_type_hint(&expression.inner)
-            && let Some((key_type, value_type)) = parse_map_type(&map_type)
-        {
-            return self.emit_map_lookup(expression, &key_type, &value_type);
-        }
-
-        if let Ok(address) = self.emit_address(&Expression::Index(Box::new(expression.clone()))) {
-            return self.load_address(&address);
-        }
-
-        let inner = self.emit_expression(&expression.inner)?;
-        if inner.type_ != "str" {
-            return Err(CodegenError::unsupported(format!(
-                "index for {}",
-                inner.type_
-            )));
-        }
-        let index = self.emit_expression(&expression.index)?;
+    fn emit_string_index(
+        &mut self,
+        text: &Value,
+        index: &Expression,
+    ) -> Result<Value, CodegenError> {
+        let index = self.emit_expression(index)?;
         let index64 = self.int_to_i64(&index)?;
 
         let str_ptr = self.temp("str.ptr");
         let str_len = self.temp("str.len");
         self.body.push_str(&format!(
             "  %{str_ptr} = extractvalue %yar.str {}, 0\n",
-            inner.repr
+            text.repr
         ));
         self.body.push_str(&format!(
             "  %{str_len} = extractvalue %yar.str {}, 1\n",
-            inner.repr
+            text.repr
         ));
         self.body.push_str(&format!(
-            "  call void @yar_str_index_check(i64 {index64}, i64 %{str_len})\n"
+            "  call void @yar_inline.str_index_check(i64 {index64}, i64 %{str_len})\n"
         ));
 
         let byte_ptr = self.temp("str.byte.ptr");
@@ -2956,14 +3206,12 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let result = self.temp("str.byte.i32");
         self.body
             .push_str(&format!("  %{result} = zext i8 %{byte} to i32\n"));
-        Ok(Value {
-            type_: "i32".to_string(),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain("i32".to_string(), format!("%{result}")))
     }
 
     fn emit_slice(&mut self, expression: &SliceExpr) -> Result<Value, CodegenError> {
         let inner = self.emit_expression(&expression.inner)?;
+        let inner = self.borrow(inner)?;
         if let Some(element_type) = parse_slice_type(&inner.type_) {
             return self.emit_slice_slice(expression, inner, &element_type);
         }
@@ -3005,28 +3253,17 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             None => format!("%{str_len}"),
         };
         self.body.push_str(&format!(
-            "  call void @yar_slice_range_check(i64 {start}, i64 {end}, i64 %{str_len})\n"
+            "  call void @yar_inline.slice_range_check(i64 {start}, i64 {end}, i64 %{str_len})\n"
         ));
 
         let new_ptr = self.temp("str.slice.ptr");
-        self.body.push_str(&format!(
-            "  %{new_ptr} = getelementptr i8, ptr %{str_ptr}, i64 {start}\n"
-        ));
         let new_len = self.temp("str.slice.len");
-        self.body
-            .push_str(&format!("  %{new_len} = sub i64 {end}, {start}\n"));
-        let first = self.temp("str.slice");
+        let slot = self.temp("str.slice.slot");
+        let result = self.temp("str.slice");
         self.body.push_str(&format!(
-            "  %{first} = insertvalue %yar.str undef, ptr %{new_ptr}, 0\n"
+            "  %{new_ptr} = getelementptr i8, ptr %{str_ptr}, i64 {start}\n  %{new_len} = sub i64 {end}, {start}\n  %{slot} = alloca %yar.str\n  call void @yar_str_slice(ptr %{new_ptr}, i64 %{new_len}, ptr %{slot})\n  %{result} = load %yar.str, ptr %{slot}\n"
         ));
-        let second = self.temp("str.slice");
-        self.body.push_str(&format!(
-            "  %{second} = insertvalue %yar.str %{first}, i64 %{new_len}, 1\n"
-        ));
-        Ok(Value {
-            type_: "str".to_string(),
-            repr: format!("%{second}"),
-        })
+        self.adopt(Value::plain("str".to_string(), format!("%{result}")))
     }
 
     fn emit_slice_slice(
@@ -3055,7 +3292,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             None => len64.clone(),
         };
         self.body.push_str(&format!(
-            "  call void @yar_slice_range_check(i64 {start}, i64 {end}, i64 {len64})\n"
+            "  call void @yar_inline.slice_range_check(i64 {start}, i64 {end}, i64 {len64})\n"
         ));
         let new_ptr = self.temp("slice.ptr");
         self.body.push_str(&format!(
@@ -3076,6 +3313,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.body
             .push_str(&format!("  %{new_cap} = trunc i64 %{new_cap64} to i32\n"));
 
+        let temporary = inner.is_temporary();
         Ok(Value {
             type_: inner.type_,
             repr: self.emit_slice_value(
@@ -3083,6 +3321,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 &format!("%{new_len}"),
                 &format!("%{new_cap}"),
             ),
+            origin: Origin::Borrowed { temporary },
         })
     }
 
@@ -3130,10 +3369,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let result = self.temp("logic");
         self.body
             .push_str(&format!("  %{result} = load i1, ptr %{slot}\n"));
-        Ok(Value {
-            type_: "bool".to_string(),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain("bool".to_string(), format!("%{result}")))
     }
 
     fn emit_call(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3175,13 +3411,15 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             "sb_discard" => self.emit_sb_discard(call),
             "len" => self.emit_len(call),
             "append" => self.emit_append(call),
+            "clone" => self.emit_clone(call),
             "has" => self.emit_map_has(call),
             "delete" => self.emit_map_delete(call),
             "keys" => self.emit_map_keys(call),
             "chan_send" => self.emit_chan_send(call),
             "chan_recv" => self.emit_chan_recv(call),
             "chan_close" => self.emit_chan_close(call),
-            "to_str" => self.emit_to_str(call),
+            "to_str" | crate::checker::INTERPOLATE_BUILTIN => self.emit_to_str(call),
+            crate::checker::SHOW_BUILTIN => self.emit_show(call),
             name => self.emit_user_call(name, call),
         }
     }
@@ -3205,7 +3443,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             )));
         }
         let field_type = enum_case.fields[0].type_.clone();
-        let field_value = self.emit_expression_as(&call.args[0], &field_type)?;
+        let field_value = self.emit_part(&call.args[0], &field_type)?;
         if field_value.type_ != field_type {
             return Err(CodegenError::unsupported(format!(
                 "enum constructor field has type {}",
@@ -3213,8 +3451,8 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             )));
         }
         let payload_type = enum_case.payload_type.clone();
-        let payload = self.emit_struct_field_value(&payload_type, &field_value, 0)?;
-        self.emit_enum_value(&enum_ident.name, &enum_case, Some(&payload))
+        let payload = self.emit_struct_field_value(&payload_type, field_value, 0)?;
+        self.emit_enum_value(&enum_ident.name, &enum_case, Some(payload))
             .map(Some)
     }
 
@@ -3224,6 +3462,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         call: &CallExpr,
     ) -> Result<Value, CodegenError> {
         let receiver = self.emit_expression(&selector.inner)?;
+        let receiver = self.borrow(receiver)?;
         if let Some(interface) = self.generator.info.interfaces.get(&receiver.type_).cloned() {
             let (method_index, method) = interface
                 .methods
@@ -3245,7 +3484,11 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             }
             let mut args = Vec::new();
             for (idx, expression) in call.args.iter().enumerate() {
-                args.push(self.emit_expression_as(expression, &method.params[idx])?);
+                args.push(self.emit_argument(
+                    expression,
+                    &method.params[idx],
+                    method.moved[idx],
+                )?);
             }
             return self.emit_interface_call(receiver, &method, method_index, args);
         }
@@ -3268,8 +3511,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let mut args = vec![receiver];
         for (idx, expression) in call.args.iter().enumerate() {
             let expected = signature.params[idx + 1].as_str();
-            let value = self.emit_expression_as(expression, expected)?;
-            args.push(value);
+            args.push(self.emit_argument(expression, expected, signature.takes(idx + 1))?);
         }
         self.emit_direct_call(&signature, args)
     }
@@ -3309,8 +3551,9 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         ));
         let method_ptr_ptr = self.temp("iface.method.ptr");
         self.body.push_str(&format!(
-            "  %{method_ptr_ptr} = getelementptr inbounds {}, ptr %{table}, i32 0, i32 {method_index}\n",
-            interface_table_type_name(&receiver.type_)
+            "  %{method_ptr_ptr} = getelementptr inbounds {}, ptr %{table}, i32 0, i32 {}\n",
+            interface_table_type_name(&receiver.type_),
+            method_index + GLUE_FIELDS
         ));
         let method_ptr = self.temp("iface.method");
         self.body.push_str(&format!(
@@ -3327,6 +3570,11 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                     value.type_
                 )));
             }
+            let value = if method.moved[idx] {
+                self.consume(value)?
+            } else {
+                value
+            };
             call_args.push(format!("{} {}", self.llvm_type(expected)?, value.repr));
         }
 
@@ -3343,15 +3591,9 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             if method.return_type == "noreturn" {
                 self.body.push_str("  unreachable\n");
                 self.terminated = true;
-                return Ok(Value {
-                    type_: "noreturn".to_string(),
-                    repr: String::new(),
-                });
+                return Ok(Value::plain("noreturn".to_string(), String::new()));
             }
-            return Ok(Value {
-                type_: "void".to_string(),
-                repr: String::new(),
-            });
+            return Ok(Value::plain("void".to_string(), String::new()));
         }
 
         let result = self.temp("iface.call");
@@ -3359,14 +3601,14 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             "  %{result} = call {return_type} %{method_ptr}({})\n",
             call_args.join(", ")
         ));
-        Ok(Value {
-            type_: if method.errorable {
+        Ok(Value::plain(
+            if method.errorable {
                 errorable_type(&method.return_type)
             } else {
                 method.return_type.clone()
             },
-            repr: format!("%{result}"),
-        })
+            format!("%{result}"),
+        ))
     }
 
     fn emit_nil_interface_panic(&mut self) -> Result<(), CodegenError> {
@@ -3397,6 +3639,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             return Err(CodegenError::unsupported("function value call arity"));
         }
         let callee = self.emit_expression(&call.callee)?;
+        let callee = self.borrow(callee)?;
         let code = self.temp("closure.code");
         let env = self.temp("closure.env");
         self.body.push_str(&format!(
@@ -3411,7 +3654,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let mut args = vec![format!("ptr %{env}")];
         for (idx, expression) in call.args.iter().enumerate() {
             let expected = &function_type.params[idx];
-            let value = self.emit_expression_as(expression, expected)?;
+            let value = self.emit_argument(expression, expected, false)?;
             if value.type_ != *expected {
                 return Err(CodegenError::unsupported(format!(
                     "function value argument {} has type {}",
@@ -3430,10 +3673,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         if !function_type.errorable && function_type.return_type == "void" {
             self.body
                 .push_str(&format!("  call void %{code}({})\n", args.join(", ")));
-            return Ok(Value {
-                type_: "void".to_string(),
-                repr: String::new(),
-            });
+            return Ok(Value::plain("void".to_string(), String::new()));
         }
 
         let result = self.temp("call");
@@ -3441,14 +3681,14 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             "  %{result} = call {return_type} %{code}({})\n",
             args.join(", ")
         ));
-        Ok(Value {
-            type_: if function_type.errorable {
+        Ok(Value::plain(
+            if function_type.errorable {
                 errorable_type(&function_type.return_type)
             } else {
                 function_type.return_type.clone()
             },
-            repr: format!("%{result}"),
-        })
+            format!("%{result}"),
+        ))
     }
 
     fn emit_print(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3471,10 +3711,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         ));
         self.body
             .push_str(&format!("  call void @yar_print(ptr %{ptr}, i64 %{len})\n"));
-        Ok(Value {
-            type_: "void".to_string(),
-            repr: String::new(),
-        })
+        Ok(Value::plain("void".to_string(), String::new()))
     }
 
     fn emit_panic(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3499,10 +3736,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             .push_str(&format!("  call void @yar_panic(ptr %{ptr}, i64 %{len})\n"));
         self.body.push_str("  unreachable\n");
         self.terminated = true;
-        Ok(Value {
-            type_: "noreturn".to_string(),
-            repr: String::new(),
-        })
+        Ok(Value::plain("noreturn".to_string(), String::new()))
     }
 
     fn emit_chr(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3521,10 +3755,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.body.push_str(&format!(
             "  %{result} = load %yar.str, ptr %{result_slot}\n"
         ));
-        Ok(Value {
-            type_: "str".to_string(),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain("str".to_string(), format!("%{result}")))
     }
 
     fn emit_i32_to_i64(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3535,10 +3766,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let result = self.temp("widen");
         self.body
             .push_str(&format!("  %{result} = sext i32 {} to i64\n", arg.repr));
-        Ok(Value {
-            type_: "i64".to_string(),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain("i64".to_string(), format!("%{result}")))
     }
 
     fn emit_i64_to_i32(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3549,10 +3777,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let result = self.temp("narrow");
         self.body
             .push_str(&format!("  %{result} = trunc i64 {} to i32\n", arg.repr));
-        Ok(Value {
-            type_: "i32".to_string(),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain("i32".to_string(), format!("%{result}")))
     }
 
     fn emit_sb_new(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3562,10 +3787,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let handle = self.temp("sb.handle");
         self.body
             .push_str(&format!("  %{handle} = call i64 @yar_sb_new()\n"));
-        Ok(Value {
-            type_: "i64".to_string(),
-            repr: format!("%{handle}"),
-        })
+        Ok(Value::plain("i64".to_string(), format!("%{handle}")))
     }
 
     fn emit_sb_write(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3573,6 +3795,13 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             return Err(CodegenError::unsupported("sb_write arity"));
         };
         let handle = self.emit_expression_as(handle, "i64")?;
+        if let Expression::Call(chr) = data
+            && matches!(&chr.callee, Expression::Ident(callee) if callee.name == "chr")
+            && self.expression_type_hint(&chr.callee).is_none()
+            && let [byte] = chr.args.as_slice()
+        {
+            return self.emit_sb_write_byte(&handle, byte);
+        }
         let data = self.emit_expression_as(data, "str")?;
         let data_ptr = self.temp("sb.str.ptr");
         let data_len = self.temp("sb.str.len");
@@ -3588,10 +3817,35 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             "  call void @yar_sb_write(i64 {}, ptr %{data_ptr}, i64 %{data_len})\n",
             handle.repr
         ));
-        Ok(Value {
-            type_: "void".to_string(),
-            repr: String::new(),
-        })
+        Ok(Value::plain("void".to_string(), String::new()))
+    }
+
+    /// Writes one byte without a string for it.
+    fn emit_sb_write_byte(
+        &mut self,
+        handle: &Value,
+        byte: &Expression,
+    ) -> Result<Value, CodegenError> {
+        let byte = self.emit_expression_as(byte, "i32")?.repr;
+        let in_range = self.temp("sb.byte.ok");
+        let slot = self.temp("sb.byte.slot");
+        let small = self.temp("sb.byte");
+        let write = self.label("sb.byte.write");
+        let fail = self.label("sb.byte.fail");
+        self.body.push_str(&format!(
+            "  %{in_range} = icmp ult i32 {byte}, 256\n  br i1 %{in_range}, label %{write}, label %{fail}\n"
+        ));
+        self.start_block(&fail);
+        let unused = self.temp("sb.byte.unused");
+        self.body.push_str(&format!(
+            "  %{unused} = alloca %yar.str\n  call void @yar_str_from_byte(i32 {byte}, ptr %{unused})\n  unreachable\n"
+        ));
+        self.start_block(&write);
+        self.body.push_str(&format!(
+            "  %{slot} = alloca i8\n  %{small} = trunc i32 {byte} to i8\n  store i8 %{small}, ptr %{slot}\n  call void @yar_sb_write(i64 {}, ptr %{slot}, i64 1)\n",
+            handle.repr
+        ));
+        Ok(Value::plain("void".to_string(), String::new()))
     }
 
     fn emit_sb_string(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3610,10 +3864,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.body.push_str(&format!(
             "  %{result} = load %yar.str, ptr %{result_slot}\n"
         ));
-        Ok(Value {
-            type_: "str".to_string(),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain("str".to_string(), format!("%{result}")))
     }
 
     fn emit_sb_finish(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3632,10 +3883,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.body.push_str(&format!(
             "  %{result} = load %yar.str, ptr %{result_slot}\n"
         ));
-        Ok(Value {
-            type_: "str".to_string(),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain("str".to_string(), format!("%{result}")))
     }
 
     fn emit_sb_discard(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3647,10 +3895,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             "  call void @yar_sb_discard(i64 {})\n",
             handle.repr
         ));
-        Ok(Value {
-            type_: "void".to_string(),
-            repr: String::new(),
-        })
+        Ok(Value::plain("void".to_string(), String::new()))
     }
 
     fn emit_len(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3658,10 +3903,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             return Err(CodegenError::unsupported("len arity"));
         };
         if let Some((len, _)) = self.static_array_len(arg)? {
-            return Ok(Value {
-                type_: "i32".to_string(),
-                repr: len.to_string(),
-            });
+            return Ok(Value::plain("i32".to_string(), len.to_string()));
         }
 
         let arg = self.emit_expression(arg)?;
@@ -3671,10 +3913,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 "  %{result} = call i32 @yar_map_len(ptr {})\n",
                 arg.repr
             ));
-            return Ok(Value {
-                type_: "i32".to_string(),
-                repr: format!("%{result}"),
-            });
+            return Ok(Value::plain("i32".to_string(), format!("%{result}")));
         }
         if parse_slice_type(&arg.type_).is_some() {
             return self.extract_slice_field(&arg.repr, 1, "slice.len");
@@ -3688,10 +3927,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             let len32 = self.temp("str.len");
             self.body
                 .push_str(&format!("  %{len32} = trunc i64 %{len64} to i32\n"));
-            return Ok(Value {
-                type_: "i32".to_string(),
-                repr: format!("%{len32}"),
-            });
+            return Ok(Value::plain("i32".to_string(), format!("%{len32}")));
         }
         Err(CodegenError::unsupported("len unsupported argument"))
     }
@@ -3714,10 +3950,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let result = self.temp("map.has.bool");
         self.body
             .push_str(&format!("  %{result} = icmp ne i32 %{raw}, 0\n"));
-        Ok(Value {
-            type_: "bool".to_string(),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain("bool".to_string(), format!("%{result}")))
     }
 
     fn emit_map_delete(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3734,10 +3967,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             "  call void @yar_map_delete(ptr {}, ptr {key_slot})\n",
             map.repr
         ));
-        Ok(Value {
-            type_: "void".to_string(),
-            repr: String::new(),
-        })
+        Ok(Value::plain("void".to_string(), String::new()))
     }
 
     fn emit_map_keys(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3759,10 +3989,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.body.push_str(&format!(
             "  %{result} = load %yar.slice, ptr %{result_slot}\n"
         ));
-        Ok(Value {
-            type_: format!("[]{key_type}"),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain(format!("[]{key_type}"), format!("%{result}")))
     }
 
     fn emit_chan_new(
@@ -3785,16 +4012,16 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             )));
         }
         let elem_size = self.type_size(&element_type)?;
-        let descriptor = self.generator.gc_descriptor(&element_type)?;
+        let drop_value = self.generator.drop_glue(&element_type)?;
         let handle = self.temp("chan.new");
         self.body.push_str(&format!(
-            "  %{handle} = call ptr @yar_chan_new(i64 {elem_size}, i32 {}, ptr {descriptor})\n",
+            "  %{handle} = call ptr @yar_chan_new(i64 {elem_size}, i32 {}, ptr {drop_value})\n",
             capacity.repr
         ));
-        Ok(Value {
-            type_: format!("chan[{element_type}]"),
-            repr: format!("%{handle}"),
-        })
+        Ok(Value::plain(
+            format!("chan[{element_type}]"),
+            format!("%{handle}"),
+        ))
     }
 
     fn emit_chan_send(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3802,23 +4029,52 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             return Err(CodegenError::unsupported("chan_send arity"));
         };
         let channel = self.emit_expression(channel_expr)?;
+        let channel = self.borrow(channel)?;
         let Some(element_type) = parse_chan_type(&channel.type_) else {
             return Err(CodegenError::unsupported("chan_send non-channel argument"));
         };
-        let value = self.emit_expression_as(value_expr, &element_type)?;
+        let value = self.emit_part(value_expr, &element_type)?;
         if value.type_ != element_type {
             return Err(CodegenError::unsupported(format!(
                 "chan_send value has type {}",
                 value.type_
             )));
         }
+        let value = self.consume(value)?;
         let slot = self.emit_stack_slot("chan.send.slot", &element_type, &value.repr)?;
         let status = self.temp("chan.send.status");
         self.body.push_str(&format!(
             "  %{status} = call i32 @yar_chan_send(ptr {}, ptr {slot})\n",
             channel.repr
         ));
+        self.emit_unsent_drop(&format!("%{status}"), slot, &element_type)?;
         self.emit_closed_status_result("void", &format!("%{status}"), None)
+    }
+
+    /// A closed channel does not take the value, so the sender drops it.
+    fn emit_unsent_drop(
+        &mut self,
+        status: &str,
+        ptr: String,
+        type_: &str,
+    ) -> Result<(), CodegenError> {
+        if !self.needs_drop(type_) {
+            return Ok(());
+        }
+        let sent = self.temp("chan.sent");
+        let unsent_label = self.label("chan.unsent");
+        let done_label = self.label("chan.done");
+        self.body.push_str(&format!(
+            "  %{sent} = icmp eq i32 {status}, 0\n  br i1 %{sent}, label %{done_label}, label %{unsent_label}\n"
+        ));
+        self.start_block(&unsent_label);
+        self.emit_drop(&Slot {
+            ptr,
+            type_: type_.to_string(),
+        })?;
+        self.body.push_str(&format!("  br label %{done_label}\n"));
+        self.start_block(&done_label);
+        Ok(())
     }
 
     fn emit_chan_recv(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3846,6 +4102,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let value = self.load_address(&Address {
             type_: element_type.clone(),
             ptr: format!("%{out}"),
+            access: Access::default(),
         })?;
         self.emit_closed_status_result(&element_type, &format!("%{status}"), Some(&value.repr))
     }
@@ -3862,35 +4119,26 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             "  call void @yar_chan_close(ptr {})\n",
             channel.repr
         ));
-        Ok(Value {
-            type_: "void".to_string(),
-            repr: String::new(),
-        })
+        Ok(Value::plain("void".to_string(), String::new()))
     }
 
     fn emit_map_lookup(
         &mut self,
-        expression: &IndexExpr,
+        map: Value,
+        index: &Expression,
         key_type: &str,
         value_type: &str,
-    ) -> Result<Value, CodegenError> {
-        let map = self.emit_expression(&expression.inner)?;
-        let key = self.emit_expression_as(&expression.index, key_type)?;
+    ) -> Result<(Value, String), CodegenError> {
+        let key = self.emit_expression_as(index, key_type)?;
         let key_slot = self.emit_stack_slot("map.key.slot", key_type, &key.repr)?;
-        let value_slot = self.temp("map.val.slot");
+        let entry = self.temp("map.entry");
         self.body.push_str(&format!(
-            "  %{value_slot} = alloca {}\n",
-            self.llvm_type(value_type)?
-        ));
-
-        let found = self.temp("map.found");
-        self.body.push_str(&format!(
-            "  %{found} = call i32 @yar_map_get(ptr {}, ptr {key_slot}, ptr %{value_slot})\n",
+            "  %{entry} = call ptr @yar_map_find(ptr {}, ptr {key_slot})\n",
             map.repr
         ));
         let is_found = self.temp("map.is_found");
         self.body
-            .push_str(&format!("  %{is_found} = icmp ne i32 %{found}, 0\n"));
+            .push_str(&format!("  %{is_found} = icmp ne ptr %{entry}, null\n"));
 
         let ok_label = self.label("map.ok");
         let miss_label = self.label("map.miss");
@@ -3902,7 +4150,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.start_block(&ok_label);
         let ok_value = self.temp("map.val");
         self.body.push_str(&format!(
-            "  %{ok_value} = load {}, ptr %{value_slot}\n",
+            "  %{ok_value} = load {}, ptr %{entry}\n",
             self.llvm_type(value_type)?
         ));
         let ok_result = self.emit_success_result(value_type, &format!("%{ok_value}"))?;
@@ -3922,10 +4170,17 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             "  %{result} = phi {result_type} [{}, %{ok_block}], [{}, %{miss_block}]\n",
             ok_result.repr, miss_result.repr
         ));
-        Ok(Value {
+        let temporary = map.is_temporary();
+        let value = Value {
             type_: errorable_type(value_type),
             repr: format!("%{result}"),
-        })
+            origin: if self.needs_drop(value_type) {
+                Origin::Borrowed { temporary }
+            } else {
+                Origin::None
+            },
+        };
+        Ok((value, format!("%{entry}")))
     }
 
     fn emit_append(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -3936,7 +4191,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let Some(element_type) = parse_slice_type(&slice.type_) else {
             return Err(CodegenError::unsupported("append non-slice argument"));
         };
-        let element = self.emit_expression_as(element_expr, &element_type)?;
+        let element = self.emit_part(element_expr, &element_type)?;
         if element.type_ != element_type {
             return Err(CodegenError::unsupported(format!(
                 "append element has type {}",
@@ -3944,6 +4199,8 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             )));
         }
 
+        let slice = self.consume(slice)?;
+        let element = self.consume(element)?;
         let old_data = self.extract_slice_field(&slice.repr, 0, "append.data")?;
         let old_len = self.extract_slice_field(&slice.repr, 1, "append.len")?;
         let old_cap = self.extract_slice_field(&slice.repr, 2, "append.cap")?;
@@ -3980,13 +4237,9 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.body.push_str(&format!(
             "  %{new_cap} = select i1 %{cap_was_zero}, i32 1, i32 %{doubled_cap}\n"
         ));
-        let new_cap64 = self.int_to_i64(&Value {
-            type_: "i32".to_string(),
-            repr: format!("%{new_cap}"),
-        })?;
+        let new_cap64 = self.int_to_i64(&Value::plain("i32".to_string(), format!("%{new_cap}")))?;
         let alloc_size = self.emit_scaled_size(&element_type, &new_cap64)?;
-        let descriptor = self.generator.gc_descriptor(&element_type)?;
-        let new_data = self.emit_alloc_bytes(&alloc_size, &descriptor);
+        let new_data = self.emit_alloc_bytes(&alloc_size);
         let has_existing = self.temp("append.has_existing");
         let copy_label = self.label("append.copy");
         let ready_label = self.label("append.ready");
@@ -4004,6 +4257,8 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.body.push_str(&format!("  br label %{ready_label}\n"));
 
         self.start_block(&ready_label);
+        self.body
+            .push_str(&format!("  call void @yar_free(ptr {})\n", old_data.repr));
         self.body.push_str(&format!("  br label %{write_label}\n"));
 
         self.start_block(&write_label);
@@ -4028,14 +4283,14 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             element.repr
         ));
 
-        Ok(Value {
-            type_: slice.type_,
-            repr: self.emit_slice_value(
+        Ok(Value::plain(
+            slice.type_,
+            self.emit_slice_value(
                 &format!("%{data_phi}"),
                 &format!("%{new_len}"),
                 &format!("%{cap_phi}"),
             ),
-        })
+        ))
     }
 
     fn static_array_len(
@@ -4058,11 +4313,26 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         }
     }
 
+    fn emit_show(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
+        let [arg] = call.args.as_slice() else {
+            return Err(CodegenError::unsupported("show arity"));
+        };
+        let arg = self.emit_expression(arg)?;
+        if matches!(arg.type_.as_str(), "i32" | "i64" | "bool" | "str" | "error") {
+            return self.emit_value_to_str(arg);
+        }
+        self.emit_string_literal(&format!("<{}>", arg.type_))
+    }
+
     fn emit_to_str(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
         let [arg] = call.args.as_slice() else {
             return Err(CodegenError::unsupported("to_str arity"));
         };
         let arg = self.emit_expression(arg)?;
+        self.emit_value_to_str(arg)
+    }
+
+    fn emit_value_to_str(&mut self, arg: Value) -> Result<Value, CodegenError> {
         match arg.type_.as_str() {
             "i32" => {
                 let result_slot = self.temp("to_str.slot");
@@ -4076,10 +4346,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 self.body.push_str(&format!(
                     "  %{result} = load %yar.str, ptr %{result_slot}\n"
                 ));
-                Ok(Value {
-                    type_: "str".to_string(),
-                    repr: format!("%{result}"),
-                })
+                Ok(Value::plain("str".to_string(), format!("%{result}")))
             }
             "i64" => {
                 let result_slot = self.temp("to_str.slot");
@@ -4093,10 +4360,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 self.body.push_str(&format!(
                     "  %{result} = load %yar.str, ptr %{result_slot}\n"
                 ));
-                Ok(Value {
-                    type_: "str".to_string(),
-                    repr: format!("%{result}"),
-                })
+                Ok(Value::plain("str".to_string(), format!("%{result}")))
             }
             "bool" => {
                 let true_value = self.emit_string_literal("true")?;
@@ -4106,10 +4370,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                     "  %{result} = select i1 {}, %yar.str {}, %yar.str {}\n",
                     arg.repr, true_value.repr, false_value.repr
                 ));
-                Ok(Value {
-                    type_: "str".to_string(),
-                    repr: format!("%{result}"),
-                })
+                Ok(Value::plain("str".to_string(), format!("%{result}")))
             }
             "str" => Ok(arg),
             "error" => self.emit_error_to_str(&arg.repr),
@@ -4187,10 +4448,30 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let result = self.temp("to_str.err.result");
         self.body
             .push_str(&format!("  %{result} = load %yar.str, ptr %{result_ptr}\n"));
-        Ok(Value {
-            type_: "str".to_string(),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain("str".to_string(), format!("%{result}")))
+    }
+
+    fn emit_argument(
+        &mut self,
+        expression: &Expression,
+        type_: &str,
+        moved: bool,
+    ) -> Result<Value, CodegenError> {
+        let value = self.emit_expression_as(expression, type_)?;
+        if moved {
+            self.hold(value)
+        } else {
+            self.borrow(value)
+        }
+    }
+
+    fn emit_clone(&mut self, call: &CallExpr) -> Result<Value, CodegenError> {
+        let [source] = call.args.as_slice() else {
+            return Err(CodegenError::unsupported("clone arity"));
+        };
+        let value = self.emit_expression(source)?;
+        let repr = self.duplicate(&value.type_, &value.repr)?;
+        Ok(Value::plain(value.type_, repr))
     }
 
     fn emit_user_call(&mut self, name: &str, call: &CallExpr) -> Result<Value, CodegenError> {
@@ -4209,8 +4490,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         let mut args = Vec::new();
         for (idx, expression) in call.args.iter().enumerate() {
             let expected = signature.params[idx].as_str();
-            let value = self.emit_expression_as(expression, expected)?;
-            args.push(value);
+            args.push(self.emit_argument(expression, expected, signature.takes(idx))?);
         }
 
         if signature.host_intrinsic {
@@ -4358,6 +4638,66 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 "yar_fs_open_write",
                 args,
             ),
+            "fs.open_shared_handle" => self.emit_fs_i64_out_call(
+                signature,
+                "fs.open_shared_handle",
+                "yar_fs_open_shared",
+                args,
+            ),
+            "fs.read_at_handle" => self.emit_host_out_call(
+                signature,
+                "fs.read_at_handle",
+                "%yar.str",
+                "yar_fs_read_at",
+                format!(
+                    "i64 {}, i64 {}, i32 {}",
+                    args[0].repr, args[1].repr, args[2].repr
+                ),
+            ),
+            "fs.append_handle" => {
+                let data = self.emit_str_abi_input("fs.append_handle.data", &args[1]);
+                self.emit_host_status_call(
+                    signature,
+                    "fs.append_handle",
+                    "yar_fs_append",
+                    format!("i64 {}, ptr {data}", args[0].repr),
+                )
+            }
+            "fs.truncate_handle" => self.emit_host_status_call(
+                signature,
+                "fs.truncate_handle",
+                "yar_fs_truncate",
+                format!("i64 {}, i64 {}", args[0].repr, args[1].repr),
+            ),
+            "fs.sync_handle" => self.emit_host_status_call(
+                signature,
+                "fs.sync_handle",
+                "yar_fs_sync",
+                format!("i64 {}", args[0].repr),
+            ),
+            "fs.try_lock_handle" => self.emit_host_out_call(
+                signature,
+                "fs.try_lock_handle",
+                "i32",
+                "yar_fs_try_lock",
+                format!("i64 {}", args[0].repr),
+            ),
+            "fs.unlock_handle" => self.emit_host_status_call(
+                signature,
+                "fs.unlock_handle",
+                "yar_fs_unlock",
+                format!("i64 {}", args[0].repr),
+            ),
+            "fs.rename" => {
+                let from = self.emit_str_abi_input("fs.rename.from", &args[0]);
+                let to = self.emit_str_abi_input("fs.rename.to", &args[1]);
+                self.emit_host_status_call(
+                    signature,
+                    "fs.rename",
+                    "yar_fs_rename",
+                    format!("ptr {from}, ptr {to}"),
+                )
+            }
             "fs.read_handle" => {
                 let out = self.temp("fs.read_handle.out");
                 self.body.push_str(&format!("  %{out} = alloca %yar.str\n"));
@@ -4422,10 +4762,10 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 let value = self.temp("process.args.value");
                 self.body
                     .push_str(&format!("  %{value} = load %yar.slice, ptr %{out}\n"));
-                Ok(Value {
-                    type_: signature.return_type.clone(),
-                    repr: format!("%{value}"),
-                })
+                Ok(Value::plain(
+                    signature.return_type.clone(),
+                    format!("%{value}"),
+                ))
             }
             "process.run" => {
                 let argv = self.temp("process.run.argv");
@@ -4539,10 +4879,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 self.body.push_str(&format!(
                     "  call void @yar_eprint(ptr %{ptr}, i64 %{len})\n"
                 ));
-                Ok(Value {
-                    type_: "void".to_string(),
-                    repr: String::new(),
-                })
+                Ok(Value::plain("void".to_string(), String::new()))
             }
             "net.listen" => {
                 let host = self.emit_str_abi_input("net.listen.host", &args[0]);
@@ -4584,7 +4921,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                     "net.connect",
                     "i64",
                     "yar_net_connect",
-                    format!("ptr {host}, i32 {}", args[1].repr),
+                    format!("ptr {host}, i32 {}, i32 {}", args[1].repr, args[2].repr),
                 )
             }
             "net.read" => self.emit_host_out_call(
@@ -4694,11 +5031,21 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 self.body.push_str(&format!(
                     "  %{value} = call i64 @yar_time_instant_nanoseconds()\n"
                 ));
-                Ok(Value {
-                    type_: "i64".to_string(),
-                    repr: format!("%{value}"),
-                })
+                Ok(Value::plain("i64".to_string(), format!("%{value}")))
             }
+            "time.simulated_nanoseconds" => {
+                let value = self.temp("time.simulated");
+                self.body.push_str(&format!(
+                    "  %{value} = call i64 @yar_time_simulated_nanoseconds()\n"
+                ));
+                Ok(Value::plain("i64".to_string(), format!("%{value}")))
+            }
+            "time.simulated_sleep" => self.emit_host_status_call(
+                signature,
+                "time.simulated_sleep",
+                "yar_time_simulated_sleep",
+                format!("i64 {}", args[0].repr),
+            ),
             "time.sleep_nanoseconds" => self.emit_host_status_call(
                 signature,
                 "time.sleep",
@@ -4816,6 +5163,11 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                     value.type_
                 )));
             }
+            let value = if signature.takes(idx) {
+                self.consume(value)?
+            } else {
+                value
+            };
             args.push(format!("{} {}", self.llvm_type(expected)?, value.repr));
         }
 
@@ -4830,10 +5182,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 function_symbol(&signature.full_name),
                 args.join(", ")
             ));
-            return Ok(Value {
-                type_: "void".to_string(),
-                repr: String::new(),
-            });
+            return Ok(Value::plain("void".to_string(), String::new()));
         }
 
         let result = self.temp("call");
@@ -4842,14 +5191,31 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             function_symbol(&signature.full_name),
             args.join(", ")
         ));
-        Ok(Value {
-            type_: if signature.errorable {
+        Ok(Value::plain(
+            if signature.errorable {
                 errorable_type(&signature.return_type)
             } else {
                 signature.return_type.clone()
             },
-            repr: format!("%{result}"),
-        })
+            format!("%{result}"),
+        ))
+    }
+
+    /// Lets a consumer move the map entry that the current assignment replaces.
+    fn replaced_value(&mut self, value: Value) -> Value {
+        match self.replaced_entry.take() {
+            Some(ptr) => Value {
+                origin: Origin::Place {
+                    ptr,
+                    access: Access {
+                        movable: true,
+                        ..Access::default()
+                    },
+                },
+                ..value
+            },
+            None => value,
+        }
     }
 
     fn emit_propagate(&mut self, expr: &PropagateExpr) -> Result<Value, CodegenError> {
@@ -4879,27 +5245,14 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             self.start_block(&ok_label);
             self.terminated = false;
             if inner_type == "void" {
-                return Ok(Value {
-                    type_: "void".to_string(),
-                    repr: String::new(),
-                });
+                return Ok(Value::plain("void".to_string(), String::new()));
             }
-            let success = self.temp("propagate.value");
-            self.body.push_str(&format!(
-                "  %{success} = extractvalue {result_type} {}, 2\n",
-                value.repr
-            ));
-            return Ok(Value {
-                type_: inner_type,
-                repr: format!("%{success}"),
-            });
+            let value = self.emit_success_value(&value, inner_type)?;
+            return Ok(self.replaced_value(value));
         }
         if value.type_ == "error" {
             self.emit_propagated_error(&value.repr)?;
-            return Ok(Value {
-                type_: "void".to_string(),
-                repr: String::new(),
-            });
+            return Ok(Value::plain("void".to_string(), String::new()));
         }
         Err(CodegenError::unsupported("propagate non-errorable value"))
     }
@@ -4942,15 +5295,8 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
 
                 self.start_block(&ok_label);
                 self.terminated = false;
-                let success = self.temp("handle.value");
-                self.body.push_str(&format!(
-                    "  %{success} = extractvalue {result_type} {}, 2\n",
-                    value.repr
-                ));
-                return Ok(Value {
-                    type_: inner_type,
-                    repr: format!("%{success}"),
-                });
+                let value = self.emit_success_value(&value, inner_type)?;
+                return Ok(self.replaced_value(value));
             }
 
             let continue_label = self.label("handle.cont");
@@ -4973,10 +5319,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
 
             self.start_block(&continue_label);
             self.terminated = false;
-            return Ok(Value {
-                type_: "void".to_string(),
-                repr: String::new(),
-            });
+            return Ok(Value::plain("void".to_string(), String::new()));
         }
 
         if value.type_ == "error" {
@@ -4999,13 +5342,46 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
 
             self.start_block(&continue_label);
             self.terminated = false;
-            return Ok(Value {
-                type_: "void".to_string(),
-                repr: String::new(),
-            });
+            return Ok(Value::plain("void".to_string(), String::new()));
         }
 
         Err(CodegenError::unsupported("handle non-errorable value"))
+    }
+
+    /// Reads the value of a result that is known to hold no error.
+    fn emit_success_value(&mut self, result: &Value, type_: String) -> Result<Value, CodegenError> {
+        let result_type = result_type_name(&type_);
+        let place = match &result.origin {
+            Origin::Temp(_) => Some(self.emit_value_address(result)?),
+            Origin::Place { ptr, access } => Some(Address {
+                type_: result.type_.clone(),
+                ptr: ptr.clone(),
+                access: *access,
+            }),
+            _ => None,
+        };
+        if let Some(place) = place {
+            let ptr = self.temp("success.ptr");
+            self.body.push_str(&format!(
+                "  %{ptr} = getelementptr inbounds {result_type}, ptr {}, i32 0, i32 2\n",
+                place.ptr
+            ));
+            return self.load_address(&Address {
+                type_,
+                ptr: format!("%{ptr}"),
+                access: place.access,
+            });
+        }
+        let success = self.temp("success");
+        self.body.push_str(&format!(
+            "  %{success} = extractvalue {result_type} {}, 2\n",
+            result.repr
+        ));
+        Ok(Value {
+            type_,
+            repr: format!("%{success}"),
+            origin: result.origin.clone(),
+        })
     }
 
     fn emit_success_void_result(&mut self) -> Result<Value, CodegenError> {
@@ -5018,10 +5394,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.body.push_str(&format!(
             "  %{second} = insertvalue {result_type} %{first}, i32 0, 1\n"
         ));
-        Ok(Value {
-            type_: errorable_type("void"),
-            repr: format!("%{second}"),
-        })
+        Ok(Value::plain(errorable_type("void"), format!("%{second}")))
     }
 
     fn emit_success_result(&mut self, type_: &str, value: &str) -> Result<Value, CodegenError> {
@@ -5039,10 +5412,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.body.push_str(&format!(
             "  %{third} = insertvalue {result_type} %{second}, {llvm_type} {value}, 2\n"
         ));
-        Ok(Value {
-            type_: errorable_type(type_),
-            repr: format!("%{third}"),
-        })
+        Ok(Value::plain(errorable_type(type_), format!("%{third}")))
     }
 
     fn emit_error_result(&mut self, type_: &str, name: &str) -> Result<Value, CodegenError> {
@@ -5061,10 +5431,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             "  %{second} = insertvalue {result_type} %{first}, i32 {code}, 1\n"
         ));
         if type_ == "void" {
-            return Ok(Value {
-                type_: errorable_type(type_),
-                repr: format!("%{second}"),
-            });
+            return Ok(Value::plain(errorable_type(type_), format!("%{second}")));
         }
 
         let third = self.temp("result");
@@ -5074,10 +5441,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             self.llvm_type(type_)?,
             zero.repr
         ));
-        Ok(Value {
-            type_: errorable_type(type_),
-            repr: format!("%{third}"),
-        })
+        Ok(Value::plain(errorable_type(type_), format!("%{third}")))
     }
 
     fn emit_closed_status_result(
@@ -5123,10 +5487,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             "  %{result} = phi {result_type} [{}, %{ok_label}], [{}, %{err_label}]\n",
             ok_result.repr, err_result.repr
         ));
-        Ok(Value {
-            type_: errorable_type(type_),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain(errorable_type(type_), format!("%{result}")))
     }
 
     fn emit_host_status_result(
@@ -5173,10 +5534,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             "  %{result} = phi {result_type} [{}, %{ok_label}], [{}, %{err_label}]\n",
             ok_result.repr, err_result.repr
         ));
-        Ok(Value {
-            type_: errorable_type(type_),
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain(errorable_type(type_), format!("%{result}")))
     }
 
     fn emit_host_error_code(
@@ -5232,7 +5590,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 (1, "ConnectionRefused"),
             ][..]
         } else if is_time_host_intrinsic(full_name) {
-            &[(2, "InvalidArgument"), (1, "Overflow")][..]
+            &[(2, "InvalidArgument"), (3, "Canceled"), (1, "Overflow")][..]
         } else {
             return Err(CodegenError::unsupported(format!(
                 "host error mapping for {full_name:?}"
@@ -5256,6 +5614,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
     }
 
     fn emit_propagated_error(&mut self, code: &str) -> Result<(), CodegenError> {
+        self.emit_exit_drops(0, 0)?;
         if !self.signature.errorable {
             if self.signature.return_type == "error" {
                 self.body.push_str(&format!("  ret i32 {code}\n"));
@@ -5284,10 +5643,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         expected_type: &str,
     ) -> Result<Value, CodegenError> {
         if matches!(expression, Expression::Nil(_)) && parse_pointer_type(expected_type).is_some() {
-            return Ok(Value {
-                type_: expected_type.to_string(),
-                repr: "null".to_string(),
-            });
+            return Ok(Value::plain(expected_type.to_string(), "null".to_string()));
         }
         if matches!(expected_type, "i32" | "i64") && is_untyped_integer_expression(expression) {
             return self.emit_untyped_integer_expression_as(expression, expected_type);
@@ -5314,10 +5670,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                     return Err(CodegenError::unsupported("integer expression target type"));
                 }
             };
-            return Ok(Value {
-                type_: expected_type.to_string(),
-                repr,
-            });
+            return Ok(Value::plain(expected_type.to_string(), repr));
         }
 
         match expression {
@@ -5328,19 +5681,11 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 let value = self.emit_untyped_integer_expression_as(&expr.inner, expected_type)?;
                 self.emit_arithmetic_value(
                     Kind::Minus,
-                    Value {
-                        type_: expected_type.to_string(),
-                        repr: "0".to_string(),
-                    },
+                    Value::plain(expected_type.to_string(), "0".to_string()),
                     value,
                 )
             }
-            Expression::Binary(expr)
-                if matches!(
-                    expr.operator,
-                    Kind::Plus | Kind::Minus | Kind::Star | Kind::Slash | Kind::Percent
-                ) =>
-            {
+            Expression::Binary(expr) if is_arithmetic_op(expr.operator) => {
                 let left = self.emit_untyped_integer_expression_as(&expr.left, expected_type)?;
                 let right = self.emit_untyped_integer_expression_as(&expr.right, expected_type)?;
                 self.emit_arithmetic_value(expr.operator, left, right)
@@ -5357,23 +5702,22 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         if value.type_ == interface_type {
             return Ok(value);
         }
+        let value = self.hold(value)?;
         let table = self
             .generator
             .ensure_interface_impl(interface_type, &value.type_)?;
         let data = if parse_pointer_type(&value.type_).is_some() {
-            value.repr
+            value.repr.clone()
         } else {
-            let slot = self.emit_alloc_type(&value.type_)?;
-            self.body.push_str(&format!(
-                "  store {} {}, ptr {slot}\n",
-                self.llvm_type(&value.type_)?,
-                value.repr
-            ));
-            slot
+            self.emit_value_address(&value)?.ptr
         };
         Ok(Value {
             type_: interface_type.to_string(),
             repr: self.emit_interface_value(&data, &table),
+            origin: Origin::Interface {
+                source: Box::new(value),
+                table,
+            },
         })
     }
 
@@ -5396,23 +5740,13 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         code: &str,
     ) -> Result<(), CodegenError> {
         let previous = self.locals.get(err_name).cloned();
-        let slot = self.allocate_local_slot(err_name, "error")?;
-        self.body
-            .push_str(&format!("  store i32 {code}, ptr {slot}\n"));
-        self.locals.insert(
-            err_name.to_string(),
-            Local {
-                type_: "error".to_string(),
-                ptr: slot,
-            },
-        );
+        self.bind_local(
+            err_name,
+            Value::plain("error".to_string(), code.to_string()),
+            true,
+        )?;
 
-        for statement in &block.stmts {
-            self.emit_statement(statement)?;
-            if self.terminated {
-                break;
-            }
-        }
+        self.emit_block(&block.stmts)?;
 
         match previous {
             Some(local) => {
@@ -5425,10 +5759,31 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         Ok(())
     }
 
+    fn success_type_hint(&self, result: &Expression) -> Option<String> {
+        self.expression_type_hint(result)?
+            .strip_prefix('!')
+            .map(str::to_string)
+    }
+
+    /// The type of an expression, without emitting code.
     fn expression_type_hint(&self, expression: &Expression) -> Option<String> {
         match expression {
+            Expression::Index(expr) => {
+                let inner = self.expression_type_hint(&expr.inner)?;
+                parse_array_type(&inner)
+                    .map(|(_, element)| element)
+                    .or_else(|| parse_slice_type(&inner))
+                    .or_else(|| parse_map_type(&inner).map(|(_, value)| errorable_type(&value)))
+            }
+            Expression::Slice(expr) => self.expression_type_hint(&expr.inner),
+            Expression::Propagate(expr) => self.success_type_hint(&expr.inner),
+            Expression::Handle(expr) => self.success_type_hint(&expr.inner),
+            Expression::Call(expr) => self.call_type(expr),
             Expression::Ident(expr) => self.locals.get(&expr.name).map(|local| local.type_.clone()),
             Expression::Group(expr) => self.expression_type_hint(&expr.inner),
+            Expression::Unary(expr) if expr.operator == Kind::Star => {
+                parse_pointer_type(&self.expression_type_hint(&expr.inner)?)
+            }
             Expression::StructLiteral(expr) => Some(expr.type_ref.to_string()),
             Expression::ArrayLiteral(expr) => Some(expr.type_ref.to_string()),
             Expression::SliceLiteral(expr) => Some(expr.type_ref.to_string()),
@@ -5487,19 +5842,16 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             self.llvm_type(&value.type_)?,
             value.repr
         ));
-        Ok(Value {
-            type_: field_type,
-            repr: format!("%{result}"),
-        })
+        Ok(Value::plain(field_type, format!("%{result}")))
     }
 
     fn emit_map_set(
         &mut self,
         map: &str,
         key_type: &str,
-        key: &Value,
+        key: Value,
         value_type: &str,
-        value: &Value,
+        value: Value,
     ) -> Result<(), CodegenError> {
         if key.type_ != key_type {
             return Err(CodegenError::unsupported(format!(
@@ -5514,6 +5866,8 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             )));
         }
 
+        let key = self.consume(key)?;
+        let value = self.consume(value)?;
         let key_slot = self.emit_stack_slot("map.key.slot", key_type, &key.repr)?;
         let value_slot = self.emit_stack_slot("map.val.slot", value_type, &value.repr)?;
         self.body.push_str(&format!(
@@ -5534,19 +5888,13 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 self.body.push_str(&format!(
                     "  %{result} = extractvalue %yar.slice {slice}, 0\n"
                 ));
-                Ok(Value {
-                    type_: "*data".to_string(),
-                    repr: format!("%{result}"),
-                })
+                Ok(Value::plain("*data".to_string(), format!("%{result}")))
             }
             1 | 2 => {
                 self.body.push_str(&format!(
                     "  %{result} = extractvalue %yar.slice {slice}, {idx}\n"
                 ));
-                Ok(Value {
-                    type_: "i32".to_string(),
-                    repr: format!("%{result}"),
-                })
+                Ok(Value::plain("i32".to_string(), format!("%{result}")))
             }
             _ => Err(CodegenError::unsupported("slice field index")),
         }
@@ -5575,24 +5923,22 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
     ) -> Result<String, CodegenError> {
         let payload_ptr = self.temp("enum.payload.ptr");
         self.body.push_str(&format!(
-            "  %{payload_ptr} = getelementptr inbounds {}, ptr %{enum_slot}, i32 0, i32 1\n",
+            "  %{payload_ptr} = getelementptr inbounds {}, ptr {enum_slot}, i32 0, i32 1\n",
             self.llvm_type(enum_type)?
         ));
         Ok(format!("%{payload_ptr}"))
     }
 
-    fn emit_alloc_bytes(&mut self, size: &str, descriptor: &str) -> String {
+    fn emit_alloc_bytes(&mut self, size: &str) -> String {
         let result = self.temp("alloc");
-        self.body.push_str(&format!(
-            "  %{result} = call ptr @yar_alloc(i64 {size}, ptr {descriptor})\n"
-        ));
+        self.body
+            .push_str(&format!("  %{result} = call ptr @yar_alloc(i64 {size})\n"));
         format!("%{result}")
     }
 
     fn emit_alloc_type(&mut self, type_: &str) -> Result<String, CodegenError> {
         let size = self.emit_type_size(type_)?;
-        let descriptor = self.generator.gc_descriptor(type_)?;
-        Ok(self.emit_alloc_bytes(&size, &descriptor))
+        Ok(self.emit_alloc_bytes(&size))
     }
 
     fn emit_array_alloc_size(
@@ -5649,19 +5995,12 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
     }
 
     fn closure_env_type_literal(&self, captures: &[CaptureInfo]) -> Result<String, CodegenError> {
-        if captures.is_empty() {
-            return Ok("{ }".to_string());
-        }
-        let fields = captures
-            .iter()
-            .map(|capture| self.llvm_type(&capture.type_))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(format!("{{ {} }}", fields.join(", ")))
+        self.generator.env_type(captures)
     }
 
     fn closure_env_size(&self, captures: &[CaptureInfo]) -> Result<i32, CodegenError> {
-        let mut size = 0_i32;
-        let mut align = 1_i32;
+        let mut size = GLUE_FIELDS as i32 * 8;
+        let mut align = 8_i32;
         for capture in captures {
             let field_align = self.type_align(&capture.type_)?;
             size = align_to(size, field_align)?;
@@ -5687,54 +6026,45 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
 
     fn zero_value(&self, type_: &str) -> Result<Value, CodegenError> {
         match type_ {
-            "bool" => Ok(Value {
-                type_: type_.to_string(),
-                repr: "false".to_string(),
-            }),
-            "i32" | "i64" => Ok(Value {
-                type_: type_.to_string(),
-                repr: "0".to_string(),
-            }),
-            "str" => Ok(Value {
-                type_: type_.to_string(),
-                repr: "zeroinitializer".to_string(),
-            }),
-            other if self.generator.info.structs.contains_key(other) => Ok(Value {
-                type_: type_.to_string(),
-                repr: "zeroinitializer".to_string(),
-            }),
-            other if self.generator.info.enums.contains_key(other) => Ok(Value {
-                type_: type_.to_string(),
-                repr: "zeroinitializer".to_string(),
-            }),
-            other if self.generator.info.interfaces.contains_key(other) => Ok(Value {
-                type_: type_.to_string(),
-                repr: "zeroinitializer".to_string(),
-            }),
-            other if parse_array_type(other).is_some() => Ok(Value {
-                type_: type_.to_string(),
-                repr: "zeroinitializer".to_string(),
-            }),
-            other if parse_slice_type(other).is_some() => Ok(Value {
-                type_: type_.to_string(),
-                repr: "zeroinitializer".to_string(),
-            }),
-            other if parse_function_type(other).is_some() => Ok(Value {
-                type_: type_.to_string(),
-                repr: "zeroinitializer".to_string(),
-            }),
-            other if parse_pointer_type(other).is_some() => Ok(Value {
-                type_: type_.to_string(),
-                repr: "null".to_string(),
-            }),
-            other if parse_map_type(other).is_some() => Ok(Value {
-                type_: type_.to_string(),
-                repr: "null".to_string(),
-            }),
-            other if parse_chan_type(other).is_some() => Ok(Value {
-                type_: type_.to_string(),
-                repr: "null".to_string(),
-            }),
+            "bool" => Ok(Value::plain(type_.to_string(), "false".to_string())),
+            "i32" | "i64" => Ok(Value::plain(type_.to_string(), "0".to_string())),
+            "str" => Ok(Value::plain(
+                type_.to_string(),
+                "zeroinitializer".to_string(),
+            )),
+            other if self.generator.info.structs.contains_key(other) => Ok(Value::plain(
+                type_.to_string(),
+                "zeroinitializer".to_string(),
+            )),
+            other if self.generator.info.enums.contains_key(other) => Ok(Value::plain(
+                type_.to_string(),
+                "zeroinitializer".to_string(),
+            )),
+            other if self.generator.info.interfaces.contains_key(other) => Ok(Value::plain(
+                type_.to_string(),
+                "zeroinitializer".to_string(),
+            )),
+            other if parse_array_type(other).is_some() => Ok(Value::plain(
+                type_.to_string(),
+                "zeroinitializer".to_string(),
+            )),
+            other if parse_slice_type(other).is_some() => Ok(Value::plain(
+                type_.to_string(),
+                "zeroinitializer".to_string(),
+            )),
+            other if parse_function_type(other).is_some() => Ok(Value::plain(
+                type_.to_string(),
+                "zeroinitializer".to_string(),
+            )),
+            other if parse_pointer_type(other).is_some() => {
+                Ok(Value::plain(type_.to_string(), "null".to_string()))
+            }
+            other if parse_map_type(other).is_some() => {
+                Ok(Value::plain(type_.to_string(), "null".to_string()))
+            }
+            other if parse_chan_type(other).is_some() => {
+                Ok(Value::plain(type_.to_string(), "null".to_string()))
+            }
             other => Err(CodegenError::unsupported(format!(
                 "zero value for {other:?}"
             ))),
@@ -5776,18 +6106,28 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
 struct Local {
     type_: String,
     ptr: String,
+    access: Access,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Address {
     type_: String,
     ptr: String,
+    access: Access,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Place {
+    Address(Address),
+    Value(Value),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct LoopLabels {
     break_label: String,
     continue_label: String,
+    scopes: usize,
+    temps: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -5799,46 +6139,44 @@ struct TaskgroupContext {
 struct FunctionParam {
     name: String,
     type_: String,
+    moved: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Value {
     type_: String,
     repr: String,
+    origin: Origin,
 }
 
-fn llvm_type(type_: &str) -> Result<String, CodegenError> {
-    if let Some(inner) = type_.strip_prefix('!') {
-        return Ok(result_type_name(inner));
+impl Value {
+    fn is_temporary(&self) -> bool {
+        match &self.origin {
+            Origin::Temp(_) => true,
+            Origin::Place { access, .. } => access.temporary,
+            Origin::Borrowed { temporary } => *temporary,
+            _ => false,
+        }
     }
-    match type_ {
-        "void" => Ok("void".to_string()),
-        "noreturn" => Ok("void".to_string()),
-        "bool" => Ok("i1".to_string()),
-        "i32" => Ok("i32".to_string()),
-        "i64" => Ok("i64".to_string()),
-        "str" => Ok("%yar.str".to_string()),
-        "error" => Ok("i32".to_string()),
-        other => {
-            if parse_pointer_type(other).is_some() {
-                return Ok("ptr".to_string());
-            }
-            if parse_function_type(other).is_some() {
-                return Ok("%yar.closure".to_string());
-            }
-            if parse_map_type(other).is_some() {
-                return Ok("ptr".to_string());
-            }
-            if parse_chan_type(other).is_some() {
-                return Ok("ptr".to_string());
-            }
-            if parse_slice_type(other).is_some() {
-                return Ok("%yar.slice".to_string());
-            }
-            if let Some((len, elem)) = parse_array_type(other) {
-                return Ok(format!("[{len} x {}]", llvm_type(&elem)?));
-            }
-            Ok(struct_type_name(other))
+
+    /// Access to what a pointer value refers to.
+    fn pointee_access(&self) -> Access {
+        match &self.origin {
+            Origin::Place { access, .. } => access.indirect(),
+            Origin::Reference(address) => address.access,
+            Origin::None => Access::default(),
+            _ => Access {
+                temporary: true,
+                ..Access::default()
+            },
+        }
+    }
+
+    fn plain(type_: String, repr: String) -> Self {
+        Self {
+            type_,
+            repr,
+            origin: Origin::None,
         }
     }
 }
@@ -5985,12 +6323,24 @@ fn map_key_kind(type_: &str) -> Result<i32, CodegenError> {
     }
 }
 
-fn hoist_allocas(body: &str) -> String {
+fn ungrouped(expression: &Expression) -> &Expression {
+    match expression {
+        Expression::Group(group) => ungrouped(&group.inner),
+        other => other,
+    }
+}
+
+fn hoist_allocas(body: &str, zeroed_slots: &str) -> String {
     let (allocas, rest): (Vec<&str>, Vec<&str>) = body
         .lines()
         .partition(|line| line.trim_start().starts_with('%') && line.contains(" = alloca "));
     let mut out = String::with_capacity(body.len() + 1);
-    for line in allocas.into_iter().chain(rest) {
+    for line in allocas {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str(zeroed_slots);
+    for line in rest {
         out.push_str(line);
         out.push('\n');
     }
@@ -6176,6 +6526,15 @@ fn collect_map_result_types(program: &Program, result_types: &mut Vec<String>) {
             }
         }
     }
+    for method in program.interfaces.iter().flat_map(|decl| &decl.methods) {
+        if method.return_is_bang {
+            result_types.push(method.return_type.to_string());
+        }
+        for param in &method.params {
+            collect_map_result_types_from_type_ref(&param.type_ref, result_types);
+        }
+        collect_map_result_types_from_type_ref(&method.return_type, result_types);
+    }
     for function in &program.functions {
         if let Some(receiver) = &function.receiver {
             collect_map_result_types_from_type_ref(&receiver.type_ref, result_types);
@@ -6189,6 +6548,12 @@ fn collect_map_result_types(program: &Program, result_types: &mut Vec<String>) {
 }
 
 fn collect_map_result_types_from_type_ref(type_ref: &TypeRef, result_types: &mut Vec<String>) {
+    if type_ref.kind == TypeRefKind::Function
+        && type_ref.errorable
+        && let Some(return_type) = type_ref.return_type.as_deref()
+    {
+        result_types.push(return_type.to_string());
+    }
     if let Some((_, value)) = parse_map_type(&type_ref.to_string()) {
         result_types.push(value);
     }
@@ -6389,13 +6754,6 @@ fn result_type_name(type_: &str) -> String {
     format!("%yar.result.{}", sanitize_label(type_))
 }
 
-fn result_struct_literal(type_: &str) -> Result<String, CodegenError> {
-    if type_ == "void" {
-        return Ok("{ i1, i32 }".to_string());
-    }
-    Ok(format!("{{ i1, i32, {} }}", llvm_type(type_)?))
-}
-
 fn errorable_type(type_: &str) -> String {
     format!("!{type_}")
 }
@@ -6407,6 +6765,12 @@ fn arithmetic_op(operator: Kind) -> Result<&'static str, CodegenError> {
         Kind::Star => Ok("mul"),
         Kind::Slash => Ok("sdiv"),
         Kind::Percent => Ok("srem"),
+        Kind::Amp => Ok("and"),
+        Kind::Pipe => Ok("or"),
+        Kind::Caret => Ok("xor"),
+        Kind::ShiftLeft => Ok("shl"),
+        Kind::ShiftRight => Ok("ashr"),
+        Kind::ShiftRightLogical => Ok("lshr"),
         _ => Err(CodegenError::unsupported("binary operator")),
     }
 }
@@ -6454,6 +6818,14 @@ fn is_fs_host_intrinsic(name: &str) -> bool {
             | "fs.read_handle"
             | "fs.write_handle"
             | "fs.close_handle"
+            | "fs.open_shared_handle"
+            | "fs.read_at_handle"
+            | "fs.append_handle"
+            | "fs.truncate_handle"
+            | "fs.sync_handle"
+            | "fs.try_lock_handle"
+            | "fs.unlock_handle"
+            | "fs.rename"
     )
 }
 
@@ -6488,7 +6860,10 @@ fn is_net_host_intrinsic(name: &str) -> bool {
 }
 
 fn is_time_host_intrinsic(name: &str) -> bool {
-    matches!(name, "time.now_unix_nanoseconds" | "time.sleep_nanoseconds")
+    matches!(
+        name,
+        "time.now_unix_nanoseconds" | "time.sleep_nanoseconds" | "time.simulated_sleep"
+    )
 }
 
 fn interface_table_type_name(name: &str) -> String {
@@ -6496,10 +6871,7 @@ fn interface_table_type_name(name: &str) -> String {
 }
 
 fn interface_table_literal(method_count: usize) -> String {
-    if method_count == 0 {
-        return "{ }".to_string();
-    }
-    format!("{{ {} }}", vec!["ptr"; method_count].join(", "))
+    format!("{{ {GLUE_HEADER}{} }}", ", ptr".repeat(method_count))
 }
 
 fn interface_table_global_name(interface_type: &str, concrete_type: &str) -> String {
@@ -6610,11 +6982,9 @@ mod tests {
     use super::*;
 
     const CODEGEN_FIXTURES: &[&str] = &[
-        "testdata/hello/main.yar",
         "testdata/add/main.yar",
         "testdata/array_bounds/main.yar",
-        "testdata/i64/main.yar",
-        "testdata/i64_untyped_binary/main.yar",
+        "testdata/bit_operators/main.yar",
         "testdata/bool_operators/main.yar",
         "testdata/char_literals/main.yar",
         "testdata/closures/main.yar",
@@ -6627,57 +6997,78 @@ mod tests {
         "testdata/concurrency_lifecycle/main.yar",
         "testdata/concurrency_share_safe/main.yar",
         "testdata/deps_local/main.yar",
+        "testdata/derive_cli/main.yar",
+        "testdata/derive_http/main.yar",
+        "testdata/derive_json/main.yar",
         "testdata/divide/main.yar",
         "testdata/enum_positional/main.yar",
         "testdata/enums/main.yar",
         "testdata/error_identity/main.yar",
+        "testdata/error_return/main.yar",
         "testdata/field_visibility/main.yar",
         "testdata/function_values/main.yar",
-        "testdata/garbage_collection/main.yar",
-        "testdata/garbage_collection_tasks/main.yar",
         "testdata/generics/main.yar",
         "testdata/generics_imports/main.yar",
+        "testdata/hello/main.yar",
+        "testdata/i64/main.yar",
+        "testdata/i64_untyped_binary/main.yar",
         "testdata/imports_ok/main.yar",
+        "testdata/index_once/main.yar",
         "testdata/infinite_for/main.yar",
-        "testdata/invalid_string_builder_handle/main.yar",
         "testdata/integer_div_zero/main.yar",
         "testdata/integer_rem_overflow/main.yar",
         "testdata/integer_wrapping/main.yar",
         "testdata/interfaces/main.yar",
+        "testdata/invalid_string_builder_handle/main.yar",
         "testdata/loop_locals/main.yar",
         "testdata/maps/main.yar",
         "testdata/maps_keys/main.yar",
         "testdata/match_else/main.yar",
+        "testdata/memory/main.yar",
+        "testdata/memory_tasks/main.yar",
         "testdata/methods/main.yar",
         "testdata/nil_interface/main.yar",
         "testdata/nil_pointer/main.yar",
+        "testdata/open_ended_slice/main.yar",
+        "testdata/ownership/main.yar",
         "testdata/panic/main.yar",
         "testdata/pointer_escape/main.yar",
         "testdata/pointers/main.yar",
+        "testdata/race/main.yar",
+        "testdata/services/main.yar",
+        "testdata/shadowing/main.yar",
         "testdata/slices/main.yar",
         "testdata/stdlib_conv/main.yar",
+        "testdata/stdlib_crypto/main.yar",
         "testdata/stdlib_fs_path/main.yar",
         "testdata/stdlib_http/main.yar",
+        "testdata/stdlib_http_client/main.yar",
+        "testdata/stdlib_http_tls/main.yar",
         "testdata/stdlib_http_router/main.yar",
         "testdata/stdlib_io/main.yar",
         "testdata/stdlib_json/main.yar",
         "testdata/stdlib_net/main.yar",
         "testdata/stdlib_process_env/main.yar",
         "testdata/stdlib_sort/main.yar",
+        "testdata/stdlib_sql/main.yar",
         "testdata/stdlib_strings/main.yar",
         "testdata/stdlib_strings_ext/main.yar",
         "testdata/stdlib_time/main.yar",
         "testdata/stdlib_url/main.yar",
         "testdata/stdlib_utf8/main.yar",
-        "testdata/open_ended_slice/main.yar",
         "testdata/string_builder/main.yar",
+        "testdata/string_interpolation/main.yar",
         "testdata/string_ops/main.yar",
         "testdata/structs_and_loops/main.yar",
         "testdata/syntax_surface/main.yar",
+        "testdata/test_blocks/main.yar",
+        "testdata/test_blocks_fail/main.yar",
         "testdata/testing_basic/main.yar",
         "testdata/testing_fail/main.yar",
         "testdata/unhandled_error/main.yar",
         "testdata/zero_initialization/main.yar",
+        "testdata/verify/main.yar",
+        "testdata/simulated_clock/main.yar",
     ];
 
     #[test]
@@ -6709,8 +7100,8 @@ mod tests {
                     | "testdata/enum_positional/main.yar"
                     | "testdata/enums/main.yar"
                     | "testdata/function_values/main.yar"
-                    | "testdata/garbage_collection/main.yar"
-                    | "testdata/garbage_collection_tasks/main.yar"
+                    | "testdata/memory/main.yar"
+                    | "testdata/memory_tasks/main.yar"
                     | "testdata/generics/main.yar"
                     | "testdata/generics_imports/main.yar"
                     | "testdata/imports_ok/main.yar"
@@ -6866,7 +7257,7 @@ fn main() !i32 {
             "declare i32 @yar_net_accept(i64, ptr)",
             "declare i32 @yar_net_listener_addr(i64, ptr)",
             "declare i32 @yar_net_close_listener(i64)",
-            "declare i32 @yar_net_connect(ptr, i32, ptr)",
+            "declare i32 @yar_net_connect(ptr, i32, i32, ptr)",
             "declare i32 @yar_net_read(i64, i32, ptr)",
             "declare i32 @yar_net_write(i64, ptr, ptr)",
             "declare i32 @yar_net_close(i64)",
@@ -7028,7 +7419,7 @@ fn main() i32 {
     }
 
     #[test]
-    fn heap_allocates_address_taken_locals_and_parameters() {
+    fn moves_a_local_to_the_heap_only_when_its_address_leaves() {
         let ir = emit_source(
             r#"
 package main
@@ -7049,14 +7440,19 @@ fn parameter_pointer(value i32) *i32 {
     return &value
 }
 
-fn field_pointer() *i32 {
+fn record_pointer() *Record {
     record := Record{value: 8}
-    return &record.value
+    return &record
 }
 
-fn element_pointer() *i32 {
-    values := [2]i32{9, 10}
-    return &values[1]
+fn read(pointer *i32) i32 {
+    return *pointer
+}
+
+fn lent() i32 {
+    value := 9
+    pointer := &value
+    return read(pointer) + read(&value)
 }
 
 fn closure_pointer() *i32 {
@@ -7111,56 +7507,70 @@ fn main() i32 {
         for name in [
             "local_pointer",
             "parameter_pointer",
-            "field_pointer",
-            "element_pointer",
+            "record_pointer",
             "closure.0",
         ] {
             let body = function_body(name);
             assert!(body.contains("call ptr @yar_alloc"), "{name}:\n{body}");
-            assert!(!body.contains("alloca i32"), "{name}:\n{body}");
         }
 
-        let plain = function_body("plain");
-        assert!(plain.contains("alloca i32"), "{plain}");
-        assert!(!plain.contains("call ptr @yar_alloc"), "{plain}");
+        for name in ["plain", "lent"] {
+            let body = function_body(name);
+            assert!(!body.contains("call ptr @yar_alloc"), "{name}:\n{body}");
+        }
 
         let error_pointer = function_body("error_pointer");
-        assert_eq!(error_pointer.matches("call ptr @yar_alloc").count(), 2);
-        assert_eq!(error_pointer.matches("alloca i32").count(), 1);
+        assert_eq!(
+            error_pointer.matches("call ptr @yar_alloc").count(),
+            3,
+            "one box for each returned address:\n{error_pointer}"
+        );
     }
 
     #[test]
-    fn allocations_carry_pointer_layout_descriptors() {
+    fn owners_drop_their_values_and_literals_are_static() {
         let ir = emit_source(
             r#"
 package main
 
 struct Node {
-    id i32
     name str
     next *Node
 }
 
 fn main() i32 {
-    node := &Node{id: 1, name: "a", next: nil}
-    numbers := []i32{1, 2}
-    if node.id + numbers[0] != 2 {
-        return 1
+    node := &Node{name: "a", next: nil}
+    if node.name == "a" {
+        return 0
     }
-    return 0
+    return 1
 }
 "#,
         );
 
-        let descriptor = "@yar.gc.desc.0 = private unnamed_addr constant { i64, i64, [2 x i64] } { i64 32, i64 2, [2 x i64] [i64 8, i64 24] }";
-        assert!(ir.contains(descriptor), "{ir}");
-        assert!(ir.contains(", ptr @yar.gc.desc.0)"), "{ir}");
-        assert_eq!(ir.matches("@yar.gc.desc.").count(), 2, "{ir}");
-        assert!(ir.contains(", ptr null)"), "{ir}");
+        assert!(
+            ir.contains("{ i64 -1, i64 0, [2 x i8] c\"a\\00\" }, align 16"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("; drop main.Node\n") || ir.contains("; drop Node\n"),
+            "{ir}"
+        );
+        let body = &ir[ir.find("define i32 @yar.main(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        for exit in body.split("  ret i32 ").take(2) {
+            assert!(
+                exit.trim_end()
+                    .lines()
+                    .last()
+                    .is_some_and(|line| line.contains("call void @yar.drop.")),
+                "{body}"
+            );
+        }
     }
 
     #[test]
-    fn loop_locals_use_entry_block_stack_slots_and_loops_poll_for_collection() {
+    fn loop_locals_use_entry_block_stack_slots() {
         let ir = emit_source(
             r#"
 package main
@@ -7181,39 +7591,6 @@ fn main() i32 {
         let first_branch = body.find("  br ").unwrap();
         assert_eq!(body.matches(" = alloca ").count(), 3, "{body}");
         assert!(!body[first_branch..].contains(" = alloca "), "{body}");
-        assert!(
-            body.contains("load atomic i32, ptr @yar_gc_safepoint_requested monotonic"),
-            "{body}"
-        );
-        assert!(body.contains("call void @yar_gc_safepoint()"), "{body}");
-    }
-
-    #[test]
-    fn functions_without_loops_poll_for_collection_on_entry() {
-        let ir = emit_source(
-            r#"
-package main
-
-fn fib(n i32) i32 {
-    if n < 2 {
-        return n
-    }
-    return fib(n - 1) + fib(n - 2)
-}
-
-fn main() i32 {
-    return fib(10)
-}
-"#,
-        );
-
-        let body = &ir[ir.find("define i32 @yar.fib(").unwrap()..];
-        let body = &body[..body.find("\n}\n").unwrap()];
-        assert!(
-            body.contains("load atomic i32, ptr @yar_gc_safepoint_requested monotonic"),
-            "{body}"
-        );
-        assert!(body.contains("call void @yar_gc_safepoint()"), "{body}");
     }
 
     #[test]
@@ -7242,8 +7619,8 @@ fn write_field(pointer *Record) void {
     pointer.value = 2
 }
 
-fn field_pointer(pointer *Record) *i32 {
-    return &pointer.value
+fn field_pointer(pointer *Record) i32 {
+    return read(&pointer.value)
 }
 
 fn read_nested(pointer **Record) i32 {
@@ -7254,15 +7631,15 @@ fn write_nested(pointer **Record) void {
     (*pointer).value = 3
 }
 
-fn nested_field_pointer(pointer **Record) *i32 {
-    return &(*pointer).value
+fn nested_field_pointer(pointer **Record) i32 {
+    return read(&(*pointer).value)
 }
 
-fn same_pointer(pointer *Record) *Record {
+fn same_pointer(move pointer *Record) *Record {
     return pointer
 }
 
-fn read_temporary(pointer *Record) i32 {
+fn read_temporary(move pointer *Record) i32 {
     return same_pointer(pointer).value
 }
 
@@ -7272,7 +7649,7 @@ fn main() i32 {
     write(&value)
     write_field(&record)
     field := field_pointer(&record)
-    if field == nil {
+    if field != 2 {
         return 1
     }
     return read(&value) + read_field(&record)
@@ -7281,7 +7658,8 @@ fn main() i32 {
         );
 
         assert_eq!(
-            ir.matches("call void @yar_pointer_check(ptr ").count(),
+            ir.matches("call void @yar_inline.pointer_check(ptr ")
+                .count(),
             12,
             "{ir}"
         );
@@ -7305,20 +7683,25 @@ fn write(values [2]i32, index i32) void {
     values[index] = 1
 }
 
-fn element_pointer(values [2]i32, index i32) *i32 {
-    return &values[index]
+fn load(pointer *i32) i32 {
+    return *pointer
+}
+
+fn element_pointer(values [2]i32, index i32) i32 {
+    return load(&values[index])
 }
 
 fn main() i32 {
     values := [2]i32{1, 2}
     write(values, 0)
-    return read(values, 0) + read_i64(values, 1) + *element_pointer(values, 0)
+    return read(values, 0) + read_i64(values, 1) + element_pointer(values, 0)
 }
 "#,
         );
 
         assert_eq!(
-            ir.matches("call void @yar_array_index_check(i64 ").count(),
+            ir.matches("call void @yar_inline.array_index_check(i64 ")
+                .count(),
             4,
             "{ir}"
         );
@@ -7384,12 +7767,14 @@ fn main() i32 {
         );
 
         assert_eq!(
-            ir.matches("call void @yar_i32_divrem_check(").count(),
+            ir.matches("call void @yar_inline.i32_divrem_check(")
+                .count(),
             2,
             "{ir}"
         );
         assert_eq!(
-            ir.matches("call void @yar_i64_divrem_check(").count(),
+            ir.matches("call void @yar_inline.i64_divrem_check(")
+                .count(),
             2,
             "{ir}"
         );
@@ -7433,12 +7818,14 @@ fn main() i32 {
         );
 
         assert_eq!(
-            ir.matches("call void @yar_i32_divrem_check(").count(),
+            ir.matches("call void @yar_inline.i32_divrem_check(")
+                .count(),
             1,
             "{ir}"
         );
         assert_eq!(
-            ir.matches("call void @yar_i64_divrem_check(").count(),
+            ir.matches("call void @yar_inline.i64_divrem_check(")
+                .count(),
             4,
             "{ir}"
         );
@@ -7461,14 +7848,14 @@ fn main() i32 {
         };
         let invalid_left = function_body("invalid_constant_on_left");
         assert!(
-            invalid_left.find("@yar_i64_divrem_check").unwrap()
+            invalid_left.find("@yar_inline.i64_divrem_check").unwrap()
                 < invalid_left.find("@yar.typed_value").unwrap(),
             "{invalid_left}"
         );
         let invalid_right = function_body("invalid_constant_on_right");
         assert!(
             invalid_right.find("@yar.typed_value").unwrap()
-                < invalid_right.find("@yar_i64_divrem_check").unwrap(),
+                < invalid_right.find("@yar_inline.i64_divrem_check").unwrap(),
             "{invalid_right}"
         );
         let inferred = function_body("inferred_i64_failure");

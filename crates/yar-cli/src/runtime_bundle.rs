@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 pub const MANIFEST_FILE: &str = "yar-runtime.toml";
 pub const FORMAT_VERSION: u32 = 1;
-pub const RUNTIME_ABI: u32 = 6;
+pub const RUNTIME_ABI: u32 = 8;
 pub const COMPILER_COMPATIBILITY: u32 = 1;
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
@@ -209,7 +209,7 @@ mod tests {
             &dir,
             r#"format = 1
 target = "x86_64-unknown-linux-gnu"
-runtime_abi = 6
+runtime_abi = 8
 compiler_compatibility = 1
 archive = "libyar_runtime.a"
 
@@ -295,7 +295,14 @@ system_libraries = ["m", "m", "dl"]
             ),
             (
                 "x86_64-pc-windows-gnu",
-                &["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp"][..],
+                &[
+                    "kernel32",
+                    "ntdll",
+                    "userenv",
+                    "ws2_32",
+                    "dbghelp",
+                    "synchronization",
+                ][..],
             ),
         ] {
             let archive = bundle_dir(target).join("libyar_runtime.a");
@@ -364,7 +371,7 @@ system_libraries = ["m", "m", "dl"]
     fn manifest_with(replacement: &str) -> String {
         let base = r#"format = 1
 target = "x86_64-unknown-linux-gnu"
-runtime_abi = 6
+runtime_abi = 8
 compiler_compatibility = 1
 archive = "libyar_runtime.a"
 

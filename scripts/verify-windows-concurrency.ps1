@@ -30,7 +30,7 @@ Copy-Item $runtime (Join-Path $bundle "libyar_runtime.a")
 Copy-Item "runtime-bundles/$target/yar-runtime.toml" (Join-Path $bundle "yar-runtime.toml")
 
 $env:YAR_RUNTIME_BUNDLE = $bundle
-$env:YAR_GC_HEAP_TARGET_BYTES = "1024"
+$env:YAR_MEMORY_CHECK = "1"
 
 $fixtures = @(
     @{ Name = "concurrency_basic"; Expected = "4`n9" },
@@ -40,8 +40,8 @@ $fixtures = @(
     @{ Name = "concurrency_fs"; Expected = "hello`nhello" },
     @{ Name = "concurrency_lifecycle"; Expected = "251000" },
     @{ Name = "concurrency_share_safe"; Expected = "" },
-    @{ Name = "garbage_collection"; Expected = "142000" },
-    @{ Name = "garbage_collection_tasks"; Expected = "tasks ok" },
+    @{ Name = "memory"; Expected = "142000" },
+    @{ Name = "memory_tasks"; Expected = "tasks ok" },
     @{ Name = "stdlib_http"; Expected = "http ok" },
     @{ Name = "stdlib_net"; Expected = "net ok" },
     @{ Name = "stdlib_time"; Expected = "time ok" }

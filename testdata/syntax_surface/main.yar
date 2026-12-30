@@ -1,5 +1,6 @@
 package main
 
+import "std/json"
 import "support"
 
 error Negative
@@ -13,6 +14,19 @@ pub struct Point[T] {
 
 interface ValueReader {
     read() i32
+}
+
+interface ValueSink {
+    put(move values []i32) i32
+}
+
+struct Held {
+    values []i32
+}
+
+@derive(json)
+struct Derived {
+    name str
 }
 
 pub enum Outcome {
@@ -29,8 +43,28 @@ fn add(left i32, right i32) i32 {
     return left + right
 }
 
-fn generic_identity[T](value T) T {
+fn (h *Held) put(move values []i32) i32 {
+    return len(h.values) + len(values)
+}
+
+fn (move h Held) release() []i32 {
+    return h.values
+}
+
+fn ownership_surface() i32 {
+    values := []i32{1, 2}
+    held := Held{values: clone(values)}
+    var sink ValueSink = &held
+    total := sink.put(values)
+    return total + len(held.release())
+}
+
+fn generic_identity[T](move value T) T {
     return value
+}
+
+fn add_named_move(move i32, clone i32) i32 {
+    return move + clone
 }
 
 fn maybe(value i32) !i32 {
@@ -163,6 +197,54 @@ fn closure_surface() i32 {
     return apply(3)
 }
 
+fn needs_surface() i32 needs { ValueReader } {
+    return ValueReader.read()
+}
+
+fn provide_surface() i32 {
+    provide { ValueReader = Point[i32]{x: 6, y: 7} } {
+        return needs_surface()
+    }
+}
+
+fn race_surface() i32 {
+    return race i32 {
+        spawn add(1, 1)
+    }
+}
+
+fn interpolation_surface() str {
+    return "${1 + 1} ${"nested ${true}"} \${escaped}"
+}
+
+test "plain" {
+    assert interpolation_surface() == "2 nested true \${escaped}"
+}
+
+test "generated" (value i32, text str) {
+    assert value == value && text == text
+}
+
+fn line_start_surface() i32 {
+    value := 3
+    pointer := &value
+    next := value + 1
+    *pointer = next * 2
+    *pointer += next
+    return value
+}
+
+fn bit_surface() i32 {
+    value := 0xFf & 0x3c | 1 << 6 ^ -8 >> 1 >>> 28
+    value &= 0x7f
+    value |= 1
+    value ^= 2
+    value <<= 2
+    value >>= 1
+    value >>>= 1
+    return value
+}
+
 fn main() i32 {
     no_result()
     cafe := 1
@@ -196,6 +278,28 @@ fn main() i32 {
     }
     if nil == &cafe {
         return 9
+    }
+    if provide_surface() != 6 || race_surface() != 2 {
+        return 10
+    }
+    if interpolation_surface() != "2 nested true \${escaped}" {
+        return 11
+    }
+    derived := Derived{name: "yar"}
+    if json.is_null(derived.to_json()) {
+        return 12
+    }
+    if add_named_move(1, 2) != 3 {
+        return 14
+    }
+    if line_start_surface() != 12 {
+        return 16
+    }
+    if bit_surface() != 113 {
+        return 15
+    }
+    if ownership_surface() != 6 {
+        return 13
     }
     print(" surface ok\n")
     return 0

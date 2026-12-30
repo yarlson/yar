@@ -16,7 +16,7 @@ fn main() i32 {
 	print(to_str(len(middle)))
 	print("\n")
 
-	grown := append(middle, 4)
+	grown := append(clone(middle), 4)
 	print(to_str(len(grown)))
 	print("\n")
 	print(to_str(values[2]))

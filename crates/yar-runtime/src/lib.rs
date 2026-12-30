@@ -5,6 +5,7 @@ mod host;
 mod map;
 mod memory;
 mod net;
+mod simulation;
 mod string;
 mod string_builder;
 mod time;
@@ -142,31 +143,113 @@ pub extern "C" fn yar_pointer_check(pointer: *const u8) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn yar_alloc(size: i64, descriptor: *const memory::Descriptor) -> *mut u8 {
-    memory::alloc(size, descriptor)
+pub extern "C" fn yar_alloc(size: i64) -> *mut u8 {
+    let Ok(size) = usize::try_from(size) else {
+        runtime_fail(b"runtime failure: invalid allocation size\n");
+    };
+    memory::alloc(size)
+}
+
+/// Frees a block that has one owner. The caller drops its contents first.
+///
+/// # Safety
+///
+/// `data` must be null or a live block from `yar_alloc`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yar_free(data: *mut u8) {
+    unsafe { memory::free(data) };
+}
+
+/// # Safety
+///
+/// `data` must be null, string literal data, or live string data or a live
+/// channel.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yar_retain(data: *mut u8) {
+    unsafe { memory::retain(data) };
+}
+
+/// # Safety
+///
+/// `data` must be null, string literal data, or live string data that the
+/// caller owns a count of.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yar_str_release(data: *mut u8) {
+    unsafe { string::release(YarStr { ptr: data, len: 0 }) };
+}
+
+/// # Safety
+///
+/// `handle` must be null or a live channel that the caller owns a count of.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yar_chan_release(handle: *mut u8) {
+    unsafe { concurrency::chan_release(handle) };
+}
+
+/// # Safety
+///
+/// `map_ptr` must be null or a live map.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yar_map_free(map_ptr: *mut u8) {
+    unsafe { map::free(map_ptr) };
+}
+
+/// # Safety
+///
+/// `map_ptr` must be a live map.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn yar_map_clone(map_ptr: *mut u8) -> *mut u8 {
+    unsafe { map::clone(map_ptr) }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn yar_gc_init_stack_top(stack_top: *mut u8) {
-    memory::init_main_thread(stack_top);
+pub extern "C" fn yar_str_slice(data: *const u8, len: i64, out: *mut YarStr) {
+    require_abi_out(out);
+    write_abi_out(out, string::substring(data, len));
 }
 
+/// # Safety
+///
+/// `data` must be null or a solely owned box that holds `count` values of
+/// `size` bytes for `drop_value`.
 #[unsafe(no_mangle)]
-pub extern "C" fn yar_gc_safepoint() {
-    memory::safepoint();
+pub unsafe extern "C" fn yar_box_drop(
+    data: *mut u8,
+    count: i64,
+    size: i64,
+    drop_value: memory::DropFn,
+) {
+    unsafe { memory::drop_box(data, abi_size(count), abi_size(size), drop_value) };
 }
 
+/// # Safety
+///
+/// `data` must be null or hold `count` values of `size` bytes for `clone_value`.
 #[unsafe(no_mangle)]
-pub extern "C" fn yar_gc_collect() {
-    memory::collect();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn yar_taskgroup_new(
-    elem_size: i64,
-    descriptor: *const memory::Descriptor,
+pub unsafe extern "C" fn yar_box_clone(
+    data: *mut u8,
+    count: i64,
+    size: i64,
+    clone_value: memory::CloneFn,
 ) -> *mut u8 {
-    concurrency::taskgroup_new(elem_size, descriptor)
+    unsafe { memory::clone_box(data, abi_size(count), abi_size(size), clone_value) }
+}
+
+fn abi_size(size: i64) -> usize {
+    usize::try_from(size)
+        .unwrap_or_else(|_| runtime_fail(b"runtime failure: invalid allocation size\n"))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_main_exit() {
+    let _guard = STDOUT_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let _ = io::stdout().flush();
+    memory::check_exit();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_taskgroup_new(elem_size: i64, drop_result: memory::DropFn) -> *mut u8 {
+    concurrency::taskgroup_new(elem_size, drop_result)
 }
 
 #[unsafe(no_mangle)]
@@ -181,12 +264,18 @@ pub extern "C" fn yar_taskgroup_wait(group: *mut u8, out: *mut YarSlice) {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn yar_race_wait(group: *mut u8, out: *mut YarSlice) {
+    require_abi_out(out);
+    write_abi_out(out, concurrency::race_wait(group));
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn yar_chan_new(
     elem_size: i64,
     capacity: i32,
-    descriptor: *const memory::Descriptor,
+    drop_value: memory::DropFn,
 ) -> *mut u8 {
-    concurrency::chan_new(elem_size, capacity, descriptor)
+    concurrency::chan_new(elem_size, capacity, drop_value)
 }
 
 #[unsafe(no_mangle)]
@@ -208,6 +297,17 @@ pub extern "C" fn yar_chan_close(handle: *mut u8) {
 #[unsafe(no_mangle)]
 pub extern "C" fn yar_set_args(argc: i32, argv: *mut *mut std::ffi::c_char) {
     host::set_args(argc, argv);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_shift_fail(count: i64, width: i32) {
+    runtime_fail(
+        format!(
+            "runtime failure: shift count {count} is not from 0 to {}\n",
+            width - 1
+        )
+        .as_bytes(),
+    )
 }
 
 fn check_integer_divrem(dividend: i64, divisor: i64, min: i64) {
@@ -281,7 +381,7 @@ pub extern "C" fn yar_str_from_byte(value: i32, out: *mut YarStr) {
         runtime_fail(b"runtime failure: byte value out of range\n");
     }
 
-    let ptr = memory::alloc_bytes(1);
+    let ptr = memory::alloc(1);
     // SAFETY: alloc_bytes returned one writable byte or terminated.
     unsafe {
         ptr::write(ptr, value as u8);
@@ -302,8 +402,14 @@ pub extern "C" fn yar_to_str_i64(value: i64, out: *mut YarStr) {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn yar_map_new(key_kind: i32, key_size: i32, value_size: i32) -> *mut u8 {
-    map::new(key_kind, key_size, value_size)
+pub extern "C" fn yar_map_new(
+    key_kind: i32,
+    key_size: i32,
+    value_size: i32,
+    drop_value: memory::DropFn,
+    clone_value: memory::CloneFn,
+) -> *mut u8 {
+    map::new(key_kind, key_size, value_size, drop_value, clone_value)
 }
 
 #[unsafe(no_mangle)]
@@ -312,9 +418,8 @@ pub extern "C" fn yar_map_set(map_ptr: *mut u8, key: *const u8, value: *const u8
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn yar_map_get(map_ptr: *mut u8, key: *const u8, value_out: *mut u8) -> i32 {
-    require_abi_out(value_out);
-    map::get(map_ptr, key, value_out)
+pub extern "C" fn yar_map_find(map_ptr: *mut u8, key: *const u8) -> *mut u8 {
+    map::find(map_ptr, key)
 }
 
 #[unsafe(no_mangle)]
@@ -490,6 +595,54 @@ pub extern "C" fn yar_fs_close_handle(handle: i64) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_open_shared(path: *const YarStr, out: *mut i64) -> i32 {
+    require_abi_out(out);
+    filesystem::open_shared(read_abi_in(path), out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_read_at(
+    handle: i64,
+    offset: i64,
+    max_bytes: i32,
+    out: *mut YarStr,
+) -> i32 {
+    require_abi_out(out);
+    filesystem::read_at(handle, offset, max_bytes, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_append(handle: i64, data: *const YarStr) -> i32 {
+    filesystem::append(handle, read_abi_bytes(data))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_truncate(handle: i64, size: i64) -> i32 {
+    filesystem::truncate(handle, size)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_sync(handle: i64) -> i32 {
+    filesystem::sync(handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_try_lock(handle: i64, out: *mut i32) -> i32 {
+    require_abi_out(out);
+    filesystem::try_lock(handle, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_unlock(handle: i64) -> i32 {
+    filesystem::unlock(handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_rename(from: *const YarStr, to: *const YarStr) -> i32 {
+    filesystem::rename(read_abi_in(from), read_abi_in(to))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn yar_net_listen(host: *const YarStr, port: i32, out: *mut i64) -> i32 {
     require_abi_out(out);
     net::listen(read_abi_in(host), port, out)
@@ -513,9 +666,14 @@ pub extern "C" fn yar_net_close_listener(listener: i64) -> i32 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn yar_net_connect(host: *const YarStr, port: i32, out: *mut i64) -> i32 {
+pub extern "C" fn yar_net_connect(
+    host: *const YarStr,
+    port: i32,
+    timeout_millis: i32,
+    out: *mut i64,
+) -> i32 {
     require_abi_out(out);
-    net::connect(read_abi_in(host), port, out)
+    net::connect(read_abi_in(host), port, timeout_millis, out)
 }
 
 #[unsafe(no_mangle)]
@@ -591,6 +749,16 @@ pub extern "C" fn yar_time_instant_nanoseconds() -> i64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn yar_time_simulated_nanoseconds() -> i64 {
+    simulation::now()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_time_simulated_sleep(nanoseconds: i64) -> i32 {
+    time::simulated_sleep(nanoseconds)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn yar_time_sleep_nanoseconds(nanoseconds: i64) -> i32 {
     time::sleep_nanoseconds(nanoseconds)
 }
@@ -599,6 +767,13 @@ pub extern "C" fn yar_time_sleep_nanoseconds(nanoseconds: i64) -> i32 {
 pub extern "C" fn yar_net_resolve(host: *const YarStr, port: i32, out: *mut YarNetAddr) -> i32 {
     require_abi_out(out);
     net::resolve(read_abi_in(host), port, out)
+}
+
+fn read_abi_bytes<'a>(input: *const YarStr) -> &'a [u8] {
+    let value = read_abi_in(input);
+    // SAFETY: generated code owns the string until the runtime call returns.
+    unsafe { string::bytes(value.ptr, value.len) }
+        .unwrap_or_else(|| runtime_fail(b"runtime failure: invalid ABI string\n"))
 }
 
 fn read_abi_in<T: Copy>(input: *const T) -> T {
@@ -677,7 +852,7 @@ mod tests {
     }
 
     fn yar_net_connect(host: YarStr, port: i32, out: *mut i64) -> i32 {
-        super::yar_net_connect(&host, port, out)
+        super::yar_net_connect(&host, port, 0, out)
     }
 
     fn yar_net_write(conn: i64, data: YarStr, out: *mut i32) -> i32 {
@@ -760,7 +935,7 @@ mod tests {
     fn fatal_worker_terminates_the_process_without_waiting_for_other_tasks() {
         const CHILD_ENV: &str = "YAR_TEST_FATAL_WORKER";
         if std::env::var_os(CHILD_ENV).is_some() {
-            let group = yar_taskgroup_new(0, ptr::null());
+            let group = yar_taskgroup_new(0, None);
             yar_taskgroup_spawn(group, parked_task as *mut u8, ptr::null_mut());
             yar_taskgroup_spawn(group, fatal_task as *mut u8, ptr::null_mut());
             let _: YarSlice = abi_out(|out| yar_taskgroup_wait(group, out));
@@ -781,7 +956,7 @@ mod tests {
         const CHILD_ENV: &str = "YAR_TEST_FATAL_STDERR_CONTENTION";
         if std::env::var_os(CHILD_ENV).is_some() {
             let _stderr_guard = STDERR_WRITE.lock().unwrap_or_else(|err| err.into_inner());
-            let group = yar_taskgroup_new(0, ptr::null());
+            let group = yar_taskgroup_new(0, None);
             yar_taskgroup_spawn(group, fatal_task as *mut u8, ptr::null_mut());
             loop {
                 std::thread::park();
@@ -892,7 +1067,7 @@ mod tests {
             .checked_mul(size_of::<YarStr>())
             .and_then(|size| i64::try_from(size).ok())
             .expect("test slice size should fit");
-        let ptr = memory::alloc_words(total as usize).cast::<YarStr>();
+        let ptr = memory::alloc(total as usize).cast::<YarStr>();
         for (idx, value) in values.iter().enumerate() {
             unsafe {
                 ptr::write(ptr.add(idx), string::from_owned((*value).to_owned()));
@@ -907,7 +1082,7 @@ mod tests {
 
     #[test]
     fn zeroed_allocation_returns_writable_zeroed_memory() {
-        let ptr = yar_alloc(8, ptr::null());
+        let ptr = yar_alloc(8);
         assert!(!ptr.is_null());
 
         let bytes = unsafe { std::slice::from_raw_parts_mut(ptr, 8) };
@@ -1010,7 +1185,7 @@ mod tests {
 
     #[test]
     fn map_helpers_support_i32_keys() {
-        let handle = yar_map_new(1, 4, 4);
+        let handle = yar_map_new(1, 4, 4, None, None);
         assert!(!handle.is_null());
 
         let key = 7_i32;
@@ -1021,16 +1196,12 @@ mod tests {
             (&value as *const i32).cast::<u8>(),
         );
 
-        let mut out = 0_i32;
-        assert_eq!(
-            yar_map_get(
-                handle,
-                (&key as *const i32).cast::<u8>(),
-                (&mut out as *mut i32).cast::<u8>(),
-            ),
-            1
-        );
-        assert_eq!(out, 42);
+        let found = yar_map_find(handle, (&key as *const i32).cast::<u8>());
+        assert!(!found.is_null());
+        // SAFETY: the entry holds an i32.
+        assert_eq!(unsafe { *found.cast::<i32>() }, 42);
+        let missing = key + 1;
+        assert!(yar_map_find(handle, (&missing as *const i32).cast::<u8>()).is_null());
         assert_eq!(yar_map_has(handle, (&key as *const i32).cast::<u8>()), 1);
         assert_eq!(yar_map_len(handle), 1);
 
@@ -1047,7 +1218,7 @@ mod tests {
 
     #[test]
     fn map_helpers_support_string_keys_and_growth() {
-        let handle = yar_map_new(3, 16, 4);
+        let handle = yar_map_new(3, 16, 4, None, None);
         assert!(!handle.is_null());
 
         let mut keys = Vec::new();
@@ -1064,16 +1235,10 @@ mod tests {
 
         assert_eq!(yar_map_len(handle), 12);
         for (key, value) in keys {
-            let mut out = 0_i32;
-            assert_eq!(
-                yar_map_get(
-                    handle,
-                    (&key as *const YarStr).cast::<u8>(),
-                    (&mut out as *mut i32).cast::<u8>(),
-                ),
-                1
-            );
-            assert_eq!(out, value);
+            let found = yar_map_find(handle, (&key as *const YarStr).cast::<u8>());
+            assert!(!found.is_null());
+            // SAFETY: the entry holds an i32.
+            assert_eq!(unsafe { *found.cast::<i32>() }, value);
         }
     }
 
@@ -2017,28 +2182,26 @@ mod tests {
         }
     }
 
+    fn task_context<T>(value: T) -> *mut u8 {
+        let context = yar_alloc(size_of::<T>() as i64);
+        // SAFETY: context is a fresh block that holds one T.
+        unsafe { context.cast::<T>().write(value) };
+        context
+    }
+
     extern "C" fn task_void_count(ctx: *mut u8, _result: *mut u8) {
-        let counter = unsafe { &*(ctx.cast::<std::sync::atomic::AtomicI32>()) };
+        // SAFETY: the context holds a pointer to a counter that outlives the group.
+        let counter = unsafe { &**(ctx.cast::<*const std::sync::atomic::AtomicI32>()) };
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     #[test]
     fn taskgroup_helpers_run_tasks_and_preserve_spawn_order() {
-        let group = yar_taskgroup_new(size_of::<i32>() as i64, ptr::null());
+        let group = yar_taskgroup_new(size_of::<i32>() as i64, None);
         assert!(!group.is_null());
 
-        let mut first = 2_i32;
-        let mut second = 3_i32;
-        yar_taskgroup_spawn(
-            group,
-            task_square as *mut u8,
-            (&mut first as *mut i32).cast::<u8>(),
-        );
-        yar_taskgroup_spawn(
-            group,
-            task_square as *mut u8,
-            (&mut second as *mut i32).cast::<u8>(),
-        );
+        yar_taskgroup_spawn(group, task_square as *mut u8, task_context(2_i32));
+        yar_taskgroup_spawn(group, task_square as *mut u8, task_context(3_i32));
 
         let out = abi_out(|out| yar_taskgroup_wait(group, out));
         assert_eq!(out.len, 2);
@@ -2050,22 +2213,18 @@ mod tests {
 
     #[test]
     fn taskgroup_helpers_support_void_results() {
-        let group = yar_taskgroup_new(0, ptr::null());
+        let group = yar_taskgroup_new(0, None);
         let counter = std::sync::atomic::AtomicI32::new(0);
 
         yar_taskgroup_spawn(
             group,
             task_void_count as *mut u8,
-            (&counter as *const std::sync::atomic::AtomicI32)
-                .cast_mut()
-                .cast::<u8>(),
+            task_context(&counter as *const std::sync::atomic::AtomicI32),
         );
         yar_taskgroup_spawn(
             group,
             task_void_count as *mut u8,
-            (&counter as *const std::sync::atomic::AtomicI32)
-                .cast_mut()
-                .cast::<u8>(),
+            task_context(&counter as *const std::sync::atomic::AtomicI32),
         );
 
         let out = abi_out(|out| yar_taskgroup_wait(group, out));
@@ -2077,7 +2236,7 @@ mod tests {
 
     #[test]
     fn channel_helpers_are_fifo_and_report_closed() {
-        let handle = yar_chan_new(size_of::<i32>() as i64, 2, ptr::null());
+        let handle = yar_chan_new(size_of::<i32>() as i64, 2, None);
         assert!(!handle.is_null());
 
         let first = 7_i32;
@@ -2121,7 +2280,7 @@ mod tests {
             1
         );
 
-        let handle = yar_chan_new(size_of::<i32>() as i64, 1, ptr::null());
+        let handle = yar_chan_new(size_of::<i32>() as i64, 1, None);
         assert_eq!(
             yar_chan_send(handle, (&first as *const i32).cast::<u8>()),
             0
@@ -2158,7 +2317,7 @@ mod tests {
             },
         };
 
-        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, ptr::null());
+        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, None);
         assert_eq!(
             yar_process_run(&argv, 5_000, 1024, 1024, cancel, &mut out),
             0
@@ -2174,7 +2333,7 @@ mod tests {
         let argv = runtime_slice(&["/bin/sh", "-c", "exit 3"]);
         let mut exit_code = 0_i32;
 
-        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, ptr::null());
+        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, None);
         assert_eq!(
             yar_process_run_inherit(&argv, 5_000, cancel, &mut exit_code),
             0
@@ -2185,7 +2344,7 @@ mod tests {
     #[test]
     fn process_run_inherit_honors_preclosed_cancellation_before_launch() {
         let argv = runtime_slice(&["yar-command-that-must-not-launch"]);
-        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, ptr::null());
+        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, None);
         yar_chan_close(cancel);
         let mut exit_code = 9_i32;
 
@@ -2200,7 +2359,7 @@ mod tests {
     #[test]
     fn process_run_inherit_honors_timeout() {
         let argv = runtime_slice(&["/bin/sh", "-c", "sleep 30"]);
-        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, ptr::null());
+        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, None);
         let mut exit_code = 9_i32;
 
         assert_eq!(
@@ -2225,7 +2384,7 @@ mod tests {
             },
         };
 
-        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, ptr::null());
+        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, None);
         assert_eq!(
             yar_process_run(&argv, 5_000, 1024, 1024, cancel, &mut out),
             3
@@ -2240,7 +2399,7 @@ mod tests {
             stdout: string::from_owned("stale stdout".to_owned()),
             stderr: string::from_owned("stale stderr".to_owned()),
         };
-        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, ptr::null());
+        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, None);
 
         for (timeout, stdout, stderr) in [
             (0, 0, 0),
@@ -2274,14 +2433,14 @@ mod tests {
             yar_process_run(&argv, 1, 0, 0, ptr::null_mut(), &mut out),
             3
         );
-        let wrong_channel = yar_chan_new(size_of::<i64>() as i64, 1, ptr::null());
+        let wrong_channel = yar_chan_new(size_of::<i64>() as i64, 1, None);
         assert_eq!(yar_process_run(&argv, 1, 0, 0, wrong_channel, &mut out), 3);
     }
 
     #[test]
     fn process_run_maps_a_preclosed_cancellation() {
         let argv = runtime_slice(&["yar-command-that-must-not-launch"]);
-        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, ptr::null());
+        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, None);
         yar_chan_close(cancel);
         let mut out = YarProcessResult {
             exit_code: 9,
@@ -2301,7 +2460,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn process_run_maps_timeout_and_output_limit() {
-        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, ptr::null());
+        let cancel = yar_chan_new(size_of::<bool>() as i64, 1, None);
         let mut out = YarProcessResult {
             exit_code: 0,
             stdout: YarStr {

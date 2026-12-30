@@ -1,11 +1,14 @@
 use std::{
+    collections::BTreeMap,
     fs,
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use serde_json::{Value, json};
 use yar_compiler::manifest::{
     Dependency, LockDependency, LockEntry, cache_path, hash_dir, parse_lock_file, parse_manifest,
     write_lock_file,
@@ -24,8 +27,8 @@ fn root_help_and_version_are_successful_information_commands() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("usage: yar"), "stdout: {stdout}");
         for command in [
-            "check", "emit-ir", "build", "run", "test", "init", "add", "remove", "fetch", "lock",
-            "update",
+            "new", "check", "emit-ir", "build", "run", "test", "lsp", "init", "add", "remove",
+            "fetch", "lock", "update",
         ] {
             assert!(stdout.contains(command), "missing {command:?}: {stdout}");
         }
@@ -52,11 +55,13 @@ fn every_command_help_is_side_effect_free() {
     let dir = temp_dir("yar-cli-command-help");
     let missing_manifest = dir.join("missing/yar.toml");
     let commands = [
-        ("check", "yar check <file|dir>"),
-        ("emit-ir", "yar emit-ir <file|dir>"),
-        ("build", "yar build <file|dir>"),
-        ("run", "yar run <file|dir> [-- <argument>...]"),
-        ("test", "yar test <file|dir>"),
+        ("check", "yar check [file|dir]"),
+        ("emit-ir", "yar emit-ir [file|dir]"),
+        ("build", "yar build [file|dir]"),
+        ("run", "yar run [file|dir] [-- <argument>...]"),
+        ("test", "yar test [--fresh] [file|dir]"),
+        ("lsp", "yar lsp"),
+        ("new", "yar new <directory>"),
         ("init", "yar init"),
         ("add", "yar add <alias>"),
         ("remove", "yar remove <alias>"),
@@ -591,6 +596,7 @@ fn test_timeout_terminates_the_test_binary() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_yar"))
         .args(["test", fixture("testdata/testing_basic").to_str().unwrap()])
+        .env("YAR_CACHE", temp_dir("yar-cli-cache"))
         .env("CC", &compiler)
         .env("YAR_RUNTIME_BUNDLE", &dir)
         .env("YAR_TEST_TIMEOUT_SECS", "1")
@@ -955,6 +961,7 @@ fn build_windows_target_uses_gnu_triple_and_windows_link_flags() {
             "-luserenv",
             "-lws2_32",
             "-ldbghelp",
+            "-lsynchronization",
         ],
     );
 }
@@ -991,7 +998,7 @@ fn build_process_env_fixture_runs_with_rust_runtime() {
         .arg(&limit_script)
         .arg(&cancel_script)
         .env("YAR_RUNTIME_BUNDLE", &runtime_bundle)
-        .env("YAR_GC_HEAP_TARGET_BYTES", "1024")
+        .env("YAR_MEMORY_CHECK", "1")
         .env("YAR_PROCESS_ENV_TEST", "env ok")
         .output()
         .unwrap();
@@ -1623,6 +1630,7 @@ fn main() !i32 {
 fn test_runs_passing_tests() {
     let output = Command::new(env!("CARGO_BIN_EXE_yar"))
         .args(["test", fixture("testdata/testing_basic").to_str().unwrap()])
+        .env("YAR_CACHE", temp_dir("yar-cli-cache"))
         .output()
         .unwrap();
 
@@ -1636,10 +1644,384 @@ fn test_runs_passing_tests() {
     assert!(stdout.contains("5 passed, 0 failed"));
 }
 
+fn yar_in(dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_yar"))
+        .args(args)
+        .current_dir(dir)
+        .env("YAR_CACHE", temp_dir("yar-cli-cache"))
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn test_skips_passed_tests_until_code_that_they_reach_changes() {
+    let dir = temp_dir("yar-cli-test-cache");
+    let cache = dir.join("cache");
+    let project = dir.join("project");
+    fs::create_dir(&project).unwrap();
+    let source = r#"package main
+
+import "std/fs"
+
+fn double(n i32) i32 { return n * 2 }
+fn triple(n i32) i32 { return n * 3 }
+fn main() i32 { return 0 }
+
+test "double" { assert double(2) == 4 }
+test "triple" (n i32) { assert triple(n) == n + n + n }
+test "disk" { assert len(fs.read_dir(".")?) >= 0 }
+test "both" { assert double(triple(1)) == 6 }
+"#;
+    let test = |source: &str, args: &[&str], code: i32, summary: &str| {
+        fs::write(project.join("main.yar"), source).unwrap();
+        let output = run_yar(&project, &cache, args);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(code), "{stdout}");
+        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        assert!(stdout.contains(summary), "{stdout}");
+        ["double", "triple", "disk", "both"]
+            .into_iter()
+            .filter(|name| stdout.contains(&format!("PASS: {name} (cached)\n")))
+            .collect::<Vec<_>>()
+    };
+
+    let passed = "4 passed, 0 failed";
+    let none: [&str; 0] = [];
+    let pure = ["double", "triple", "both"];
+    assert_eq!(test(source, &["test"], 0, passed), none);
+    assert_eq!(test(source, &["test"], 0, passed), pure);
+    assert_eq!(test(source, &["test", "--fresh"], 0, passed), none);
+
+    let moved = source.replace(
+        "fn double",
+        "\n\nfn unused() str { return \"new\" }\nfn double",
+    );
+    assert_eq!(test(&moved, &["test"], 0, passed), pure);
+
+    let rewritten = moved.replace("n * 3", "n + n * 2");
+    assert_eq!(test(&rewritten, &["test"], 0, passed), ["double"]);
+
+    let broken = rewritten.replace("n * 2 }\nfn triple", "n * 5 }\nfn triple");
+    let failed = "2 passed, 2 failed";
+    assert_eq!(test(&broken, &["test"], 1, failed), ["triple"]);
+    assert_eq!(test(&broken, &["test"], 1, failed), ["triple"]);
+
+    let no_disk = source.replace(
+        "test \"disk\" { assert len(fs.read_dir(\".\")?) >= 0 }\n",
+        "",
+    );
+    let no_disk = no_disk.replace("import \"std/fs\"\n", "");
+    let passed = "3 passed, 0 failed";
+    test(&no_disk, &["test"], 0, passed);
+    assert_eq!(test(&no_disk, &["test"], 0, passed), pure);
+}
+
+#[test]
+fn test_runs_when_saved_results_cannot_be_used() {
+    let dir = temp_dir("yar-cli-test-cache-unusable");
+    let cache = dir.join("cache");
+    fs::write(&cache, "a file").unwrap();
+    fs::write(
+        dir.join("main.yar"),
+        "package main\n\nfn main() i32 { return 0 }\n\ntest \"one\" { assert 1 + 1 == 2 }\n",
+    )
+    .unwrap();
+
+    let output = run_yar(&dir, &cache, &["test"]);
+
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("PASS: one\n"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("saved test results"));
+}
+
+struct Editor {
+    server: std::process::Child,
+    output: BufReader<std::process::ChildStdout>,
+    diagnostics: BTreeMap<String, Vec<String>>,
+}
+
+impl Editor {
+    fn start() -> Self {
+        let mut server = Command::new(env!("CARGO_BIN_EXE_yar"))
+            .arg("lsp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(server.stdout.take().unwrap());
+        let mut editor = Self {
+            server,
+            output,
+            diagnostics: BTreeMap::new(),
+        };
+        editor.request("initialize", json!({}));
+        editor
+    }
+
+    fn send(&mut self, message: Value) {
+        let body = message.to_string();
+        let input = self.server.stdin.as_mut().unwrap();
+        write!(input, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        self.send(json!({"jsonrpc": "2.0", "method": method, "params": params}));
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
+        self.send(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}));
+        loop {
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(
+                    self.output.read_line(&mut line).unwrap(),
+                    0,
+                    "server stopped"
+                );
+                match line.trim_end().strip_prefix("Content-Length: ") {
+                    Some(value) => length = value.parse().unwrap(),
+                    None => break,
+                }
+            }
+            let mut body = vec![0; length];
+            self.output.read_exact(&mut body).unwrap();
+            let message: Value = serde_json::from_slice(&body).unwrap();
+            if message.get("id").is_some() {
+                return message;
+            }
+            let uri = message["params"]["uri"].as_str().unwrap().to_string();
+            let found = message["params"]["diagnostics"].as_array().unwrap();
+            let messages = found
+                .iter()
+                .map(|found| found["message"].as_str().unwrap().to_string())
+                .collect();
+            self.diagnostics.insert(uri, messages);
+        }
+    }
+
+    /// Sends a request for the place just after `before` in the text.
+    fn ask(&mut self, method: &str, uri: &str, text: &str, before: &str) -> Value {
+        let end = text.find(before).unwrap() + before.len();
+        let line_start = text[..end].rfind('\n').map_or(0, |at| at + 1);
+        let params = json!({
+            "textDocument": {"uri": uri},
+            "position": {
+                "line": text[..end].matches('\n').count(),
+                "character": text[line_start..end].encode_utf16().count(),
+            },
+        });
+        self.request(&format!("textDocument/{method}"), params)["result"].take()
+    }
+}
+
+#[test]
+fn lsp_answers_an_editor_while_the_code_is_broken() {
+    let dir = fs::canonicalize(temp_dir("yar-cli-lsp")).unwrap();
+    fs::create_dir(dir.join("geo")).unwrap();
+    fs::write(dir.join("yar.toml"), "[package]\nname = \"app\"\n").unwrap();
+    let geo = "package geo\n\n// Point is a place.\npub struct Point {\n    pub x i32\n    hidden i32\n}\n\npub fn (p Point) add(dx i32) Point {\n    return Point{x: p.x + dx, hidden: 0}\n}\n\npub fn origin() Point { return Point{x: 0, hidden: 0} }\n";
+    fs::write(dir.join("geo/geo.yar"), geo).unwrap();
+    let saved = "package main\n";
+    fs::write(dir.join("main.yar"), saved).unwrap();
+    let uri = format!("file://{}/main.yar", dir.display());
+    let geo_uri = format!("file://{}/geo/geo.yar", dir.display());
+    let text = "package main\n\nimport \"geo\"\n\nfn main() i32 {\n    start := geo.origin()\n    print(\"𝒳é\" + to_str(start.x))\n    return start.add(3).x\n}\n";
+
+    let mut editor = Editor::start();
+    editor.notify(
+        "textDocument/didOpen",
+        json!({"textDocument": {"uri": uri, "languageId": "yar", "version": 1, "text": text}}),
+    );
+
+    let hover = editor.ask("hover", &uri, text, "+ to_str(start.x");
+    assert_eq!(hover["contents"]["value"], "```yar\nx i32\n```\n");
+    let hover = editor.ask("hover", &uri, text, "to_str(sta");
+    assert_eq!(hover["contents"]["value"], "```yar\nstart geo.Point\n```\n");
+    assert_eq!(editor.ask("hover", &uri, text, "retur"), Value::Null);
+    let definition = editor.ask("definition", &uri, text, "start.ad");
+    assert_eq!(definition["uri"], json!(geo_uri));
+    assert_eq!(
+        definition["range"],
+        json!({"start": {"line": 8, "character": 17}, "end": {"line": 8, "character": 20}})
+    );
+    let references = editor.ask("references", &uri, text, "    sta");
+    let lines = references.as_array().unwrap().iter();
+    let lines = lines.map(|found| &found["range"]["start"]["line"]);
+    assert_eq!(lines.collect::<Vec<_>>(), [5, 6, 7]);
+    assert_eq!(editor.diagnostics[&uri], [""; 0]);
+
+    let broken = text.replace("start.add(3).x", "start.\n    if");
+    editor.notify(
+        "textDocument/didChange",
+        json!({"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": broken}]}),
+    );
+    let completion = editor.ask("completion", &uri, &broken, "return start.");
+    let names = completion.as_array().unwrap().iter();
+    let names = names.map(|item| item["label"].as_str().unwrap());
+    assert_eq!(names.collect::<Vec<_>>(), ["add", "x"]);
+    editor.ask("hover", &uri, &broken, "start");
+    assert!(!editor.diagnostics[&uri].is_empty());
+    assert_eq!(fs::read_to_string(dir.join("main.yar")).unwrap(), saved);
+
+    let unknown = editor.request("textDocument/unknown", json!({}));
+    assert_eq!(unknown["error"]["code"], -32601);
+    editor.request("shutdown", Value::Null);
+    editor.notify("exit", Value::Null);
+    assert!(editor.server.wait().unwrap().success());
+}
+
+#[test]
+fn test_blocks_pass_with_generated_inputs() {
+    for (dir, summary) in [
+        ("testdata/test_blocks", "5 passed, 0 failed"),
+        ("testdata/verify", "7 passed, 0 failed"),
+        ("testdata/stdlib_sql", "13 passed, 0 failed"),
+        ("testdata/simulated_clock", "8 passed, 0 failed"),
+        ("testdata/derive_cli", "6 passed, 0 failed"),
+        ("testdata/bit_operators", "6 passed, 0 failed"),
+        ("testdata/derive_http", "5 passed, 0 failed"),
+        ("testdata/derive_json", "3 passed, 0 failed"),
+        ("testdata/stdlib_crypto", "11 passed, 0 failed"),
+    ] {
+        let output = yar_in(&fixture(dir), &["test"]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains(summary),
+            "{dir}: {stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn a_server_speaks_https_to_a_client_that_trusts_it() {
+    let output = Command::new(env!("CARGO_BIN_EXE_yar"))
+        .arg("test")
+        .current_dir(fixture("testdata/stdlib_http_tls"))
+        .env("YAR_CACHE", temp_dir("yar-cli-cache"))
+        .env(
+            "SSL_CERT_FILE",
+            fixture("crates/yar-runtime/testdata/tls_test_ca.pem"),
+        )
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("8 passed, 0 failed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn test_blocks_report_operands_and_minimal_counterexamples() {
+    let output = yar_in(&fixture("testdata/test_blocks_fail"), &["test"]);
+
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "FAIL: shows \"both\" ${sides}\n    main.yar:35: assertion failed: left + \"!\" == right\n      left:  a!\n      right: b\n",
+        "FAIL: unexpected error\n    unexpected error: error.Broken\n",
+        "assertion failed: node == nil\n      left:  <*main.Node>\n",
+        "shrunk to:\n      rows = 1\n",
+        "shrunk to:\n      items = [0, -1]\n",
+        "shrunk to:\n      value = 5000000000\n",
+        "shrunk to:\n      text = \"\\\"\"\n      unrelated = 0\n",
+        "assertion failed: text == \"a  c\"\n      left:  a  b\n",
+        "0 passed, 8 failed",
+    ] {
+        assert!(stdout.contains(expected), "missing {expected:?}: {stdout}");
+    }
+}
+
+#[test]
+fn check_loads_the_files_and_imports_that_tests_use() {
+    let dir = temp_dir("yar-cli-check-test-files");
+    fs::write(
+        dir.join("main.yar"),
+        "package main\n\nfn main() i32 { return 0 }\n\ntest \"gen\" (gen *testing.Gen) { assert gen.range_i32(\"a\", 0, 3) < 4 }\n",
+    )
+    .unwrap();
+    assert!(yar_in(&dir, &["check"]).status.success());
+
+    fs::write(
+        dir.join("main_test.yar"),
+        "package main\n\ntest \"broken\" { assert missing() }\n",
+    )
+    .unwrap();
+    let output = yar_in(&dir, &["check"]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("main_test.yar:3:"), "stderr: {stderr}");
+}
+
+#[test]
+fn check_covers_test_blocks_that_builds_omit() {
+    let dir = temp_dir("yar-cli-check-test-blocks");
+    fs::write(
+        dir.join("main.yar"),
+        "package main\n\nfn main() i32 { return 0 }\n\ntest \"broken\" { assert missing() }\n",
+    )
+    .unwrap();
+
+    let check = yar_in(&dir, &["check"]);
+    assert!(!check.status.success());
+    assert!(String::from_utf8_lossy(&check.stderr).contains("main.yar:5:24"));
+    assert!(yar_in(&dir, &["run"]).status.success());
+}
+
+#[test]
+fn race_returns_the_first_result_and_cancels_the_others() {
+    let start = std::time::Instant::now();
+    let output = yar_in(&fixture("testdata/race"), &["run"]);
+
+    assert!(output.status.success());
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "primary error.Canceled\nwinner replica\n",
+        "stuck error.Closed\n",
+        "inner error.Canceled\n",
+        "late error.Timeout fast true\n",
+        "accept error.Timeout\n",
+    ] {
+        assert!(stdout.contains(expected), "missing {expected:?}: {stdout}");
+    }
+}
+
+#[test]
+fn new_creates_a_project_that_passes_its_tests_and_runs() {
+    let dir = temp_dir("yar-cli-new");
+
+    let created = yar_in(&dir, &["new", "nested/hello"]);
+    assert!(created.status.success());
+    let project = dir.join("nested/hello");
+    assert!(
+        fs::read_to_string(project.join("yar.toml"))
+            .unwrap()
+            .contains("name = \"hello\"")
+    );
+
+    let tested = yar_in(&project, &["test"]);
+    assert!(tested.status.success());
+    assert!(String::from_utf8_lossy(&tested.stdout).contains("2 passed, 0 failed"));
+    let ran = yar_in(&project, &["run"]);
+    assert_eq!(String::from_utf8_lossy(&ran.stdout), "hello, world\n");
+
+    let source = project.join("main.yar");
+    fs::write(&source, "edited").unwrap();
+    let repeated = yar_in(&dir, &["new", "nested/hello"]);
+    assert!(!repeated.status.success());
+    assert!(String::from_utf8_lossy(&repeated.stderr).contains("already exists"));
+    assert_eq!(fs::read_to_string(source).unwrap(), "edited");
+}
+
 #[test]
 fn test_reports_failing_tests() {
     let output = Command::new(env!("CARGO_BIN_EXE_yar"))
         .args(["test", fixture("testdata/testing_fail").to_str().unwrap()])
+        .env("YAR_CACHE", temp_dir("yar-cli-cache"))
         .output()
         .unwrap();
 
@@ -1672,6 +2054,7 @@ fn test_bad() void { return }
 
     let output = Command::new(env!("CARGO_BIN_EXE_yar"))
         .args(["test", dir.to_str().unwrap()])
+        .env("YAR_CACHE", temp_dir("yar-cli-cache"))
         .env("YAR_CC", dir.join("compiler-must-not-run"))
         .output()
         .unwrap();
@@ -4334,7 +4717,14 @@ fn expected_runtime_libraries(target: &str) -> &'static [&'static str] {
         "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" => {
             &["gcc_s", "util", "rt", "pthread", "m", "dl", "c"]
         }
-        "x86_64-pc-windows-gnu" => &["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp"],
+        "x86_64-pc-windows-gnu" => &[
+            "kernel32",
+            "ntdll",
+            "userenv",
+            "ws2_32",
+            "dbghelp",
+            "synchronization",
+        ],
         _ => panic!("missing test runtime libraries for {target}"),
     }
 }

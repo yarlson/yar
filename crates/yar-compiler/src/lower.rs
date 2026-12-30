@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     ast::*,
-    checker::is_builtin_function,
+    checker::{SERVICE_LOCAL_PREFIX, is_builtin_function},
+    derive::from_json_name,
     diag::{Diagnostic, List},
     symbol::canonical_decl_name,
     token::Position,
@@ -59,6 +60,8 @@ struct PackageLowerer<'a> {
     functions: BTreeMap<PackageId, BTreeMap<String, DeclVisibility>>,
     imports: BTreeMap<PackageId, BTreeMap<String, PackageId>>,
     local_scopes: Vec<BTreeSet<String>>,
+    /// Canonical names of the service interfaces bound at this point.
+    services: Vec<String>,
     diag: List,
 }
 
@@ -78,6 +81,7 @@ impl<'a> PackageLowerer<'a> {
             functions: BTreeMap::new(),
             imports: BTreeMap::new(),
             local_scopes: Vec::new(),
+            services: Vec::new(),
             diag: List::default(),
         }
     }
@@ -287,6 +291,9 @@ impl<'a> PackageLowerer<'a> {
                         &decl.name,
                     );
                 }
+                for need in &decl.needs {
+                    self.validate_exported_local_type_ref(path, need, None, "function", &decl.name);
+                }
                 for param in &decl.params {
                     self.validate_exported_local_type_ref(
                         path,
@@ -421,12 +428,16 @@ impl<'a> PackageLowerer<'a> {
     }
 
     fn lower_interfaces(&mut self, package: &Package) -> Vec<InterfaceDecl> {
+        for decl in package.interfaces.iter().filter(|decl| decl.derives_http) {
+            self.check_derived_methods(package, decl);
+        }
         package
             .interfaces
             .iter()
             .map(|decl| InterfaceDecl {
                 interface_pos: decl.interface_pos.clone(),
                 exported: decl.exported,
+                derives_http: decl.derives_http,
                 name: canonical_decl_name(&self.graph.entry, package, &decl.name),
                 name_pos: decl.name_pos.clone(),
                 methods: decl
@@ -444,13 +455,75 @@ impl<'a> PackageLowerer<'a> {
             .collect()
     }
 
+    fn check_derived_fields(&mut self, package: &Package, decl: &StructDecl) {
+        for field in &decl.fields {
+            let subject = format!(
+                "@derive(json) does not support field {:?} of type {}",
+                field.name, field.type_ref
+            );
+            self.check_json_type(package, &field.type_ref, &subject);
+        }
+    }
+
+    fn check_derived_methods(&mut self, package: &Package, decl: &InterfaceDecl) {
+        for method in &decl.methods {
+            for param in &method.params {
+                let subject = format!(
+                    "@derive(http) does not support parameter {:?} of type {}",
+                    param.name, param.type_ref
+                );
+                self.check_json_type(package, &param.type_ref, &subject);
+            }
+            let subject = format!(
+                "@derive(http) does not support result type {} of method {:?}",
+                method.return_type, method.name
+            );
+            self.check_json_type(package, &method.return_type, &subject);
+        }
+    }
+
+    fn check_json_type(&mut self, package: &Package, mut type_ref: &TypeRef, subject: &str) {
+        while let Some(inner) = type_ref.elem.as_deref().or(type_ref.value.as_deref()) {
+            type_ref = inner;
+        }
+        let (owner, name) = match type_ref.name.split_once('.') {
+            Some((import, member)) => (self.import_target(package, import), member),
+            None => (Some(package), type_ref.name.as_str()),
+        };
+        let Some(owner) = owner else { return };
+        if self.type_kind(&owner.id, name).is_none() {
+            return;
+        }
+        let decoder = from_json_name(name);
+        let supported = owner.functions.iter().any(|function| {
+            function.name == "to_json"
+                && function
+                    .receiver
+                    .as_ref()
+                    .is_some_and(|receiver| receiver.type_ref.to_string() == name)
+        }) && owner
+            .functions
+            .iter()
+            .any(|function| function.receiver.is_none() && function.name == decoder);
+        if !supported {
+            self.diag.add(
+                type_ref.pos.clone(),
+                format!("{subject}; {type_ref} needs a to_json method and a {decoder} function"),
+            );
+        }
+    }
+
     fn lower_structs(&mut self, package: &Package) -> Vec<StructDecl> {
         package
             .structs
             .iter()
             .map(|decl| {
+                if decl.derives_json {
+                    self.check_derived_fields(package, decl);
+                }
                 let type_params = type_param_set(&decl.type_params);
                 StructDecl {
+                    derives_json: decl.derives_json,
                     struct_pos: decl.struct_pos.clone(),
                     exported: decl.exported,
                     resource: decl.resource,
@@ -528,6 +601,7 @@ impl<'a> PackageLowerer<'a> {
             .map(|decl| {
                 let type_params = type_param_set(&decl.type_params);
                 let receiver = decl.receiver.as_ref().map(|receiver| ReceiverDecl {
+                    moved: receiver.moved,
                     name: receiver.name.clone(),
                     name_pos: receiver.name_pos.clone(),
                     type_ref: self.rewrite_type_ref(
@@ -549,9 +623,37 @@ impl<'a> PackageLowerer<'a> {
                 if let Some(receiver) = &decl.receiver {
                     function_scope.insert(receiver.name.clone());
                 }
+                let mut params = self.lower_params(package, &decl.params, Some(&type_params));
+                if !decl.needs.is_empty() && package.id == self.graph.entry && decl.name == "main" {
+                    self.diag.add(
+                        decl.name_pos.clone(),
+                        "main cannot need services; bind them with provide",
+                    );
+                }
+                self.services.clear();
+                for need in &decl.needs {
+                    let Some(service) = self.service_type(package, need) else {
+                        continue;
+                    };
+                    if self.services.contains(&service.name) {
+                        self.diag.add(
+                            need.pos.clone(),
+                            format!("service {:?} is already declared", need.name),
+                        );
+                        continue;
+                    }
+                    self.services.push(service.name.clone());
+                    params.push(Param {
+                        moved: false,
+                        name: service_local(&service.name),
+                        name_pos: need.pos.clone(),
+                        type_ref: service,
+                    });
+                }
                 self.local_scopes.push(function_scope);
                 let body = self.rewrite_block(package, &decl.body, Some(&type_params));
                 self.local_scopes.pop();
+                self.services.clear();
 
                 FunctionDecl {
                     exported: decl.exported,
@@ -560,15 +662,167 @@ impl<'a> PackageLowerer<'a> {
                     name_pos: decl.name_pos.clone(),
                     type_params: decl.type_params.clone(),
                     receiver,
-                    params: self.lower_params(package, &decl.params, Some(&type_params)),
+                    params,
                     return_type: self.rewrite_type_ref(
                         package,
                         &decl.return_type,
                         Some(&type_params),
                     ),
                     return_is_bang: decl.return_is_bang,
+                    needs: Vec::new(),
                     body,
                 }
+            })
+            .collect()
+    }
+
+    fn service_type(&mut self, package: &Package, ref_: &TypeRef) -> Option<TypeRef> {
+        let (owner, name) = match ref_.name.split_once('.') {
+            Some((import, member)) => (self.import_target(package, import), member),
+            None => (Some(package), ref_.name.as_str()),
+        };
+        let is_interface = ref_.kind == TypeRefKind::Named
+            && ref_.type_args.is_empty()
+            && owner.is_some_and(|owner| self.type_kind(&owner.id, name) == Some("interface"));
+        if !is_interface {
+            self.diag.add(
+                ref_.pos.clone(),
+                format!("service {:?} must be an interface", ref_.to_string()),
+            );
+            return None;
+        }
+        Some(self.rewrite_type_ref(package, ref_, None))
+    }
+
+    /// Resolves `Files.read` or `fs.Files.read` to the bound service value.
+    fn rewrite_service_method(
+        &mut self,
+        package: &Package,
+        callee: &Expression,
+    ) -> Option<Expression> {
+        let Expression::Selector(method) = callee else {
+            return None;
+        };
+        let inner = self.rewrite_service(package, &method.inner)?;
+        Some(Expression::Selector(Box::new(SelectorExpr {
+            inner,
+            dot_pos: method.dot_pos.clone(),
+            name: method.name.clone(),
+            name_pos: method.name_pos.clone(),
+        })))
+    }
+
+    /// Resolves the name of a service interface to its bound value.
+    fn rewrite_service(
+        &mut self,
+        package: &Package,
+        expression: &Expression,
+    ) -> Option<Expression> {
+        let (owner, name, pos) = match expression {
+            Expression::Ident(ident) if !self.local_is_visible(&ident.name) => {
+                (package, &ident.name, &ident.name_pos)
+            }
+            Expression::Selector(selector) => {
+                let Expression::Ident(qualifier) = &selector.inner else {
+                    return None;
+                };
+                if self.local_is_visible(&qualifier.name) {
+                    return None;
+                }
+                (
+                    self.import_target(package, &qualifier.name)?,
+                    &selector.name,
+                    &qualifier.name_pos,
+                )
+            }
+            _ => return None,
+        };
+        if self.type_kind(&owner.id, name) != Some("interface") {
+            return None;
+        }
+        let service = canonical_decl_name(&self.graph.entry, owner, name);
+        Some(
+            self.service_value(&service, pos, None)
+                .unwrap_or_else(|| expression.clone()),
+        )
+    }
+
+    fn service_value(
+        &mut self,
+        service: &str,
+        pos: &Position,
+        caller_of: Option<&str>,
+    ) -> Option<Expression> {
+        if !self.services.iter().any(|bound| bound == service) {
+            let reason = match caller_of {
+                Some(function) => format!("function {function:?} needs service {service:?}"),
+                None => format!("service {service:?} is not available here"),
+            };
+            self.diag.add(
+                pos.clone(),
+                format!("{reason}; add it to needs or bind it with provide"),
+            );
+            return None;
+        }
+        Some(Expression::Ident(Box::new(IdentExpr {
+            name: service_local(service),
+            name_pos: pos.clone(),
+        })))
+    }
+
+    /// The service arguments that a call to a function with `needs` receives
+    /// from the services bound at the call.
+    fn service_args(&mut self, package: &Package, callee: &Expression) -> Vec<Expression> {
+        let callee = match callee {
+            Expression::TypeApplication(applied) => &applied.inner,
+            callee => callee,
+        };
+        let (owner, name, pos) = match callee {
+            Expression::Ident(ident) if !self.local_is_visible(&ident.name) => {
+                (package, &ident.name, &ident.name_pos)
+            }
+            Expression::Selector(selector) => {
+                let Expression::Ident(qualifier) = &selector.inner else {
+                    return Vec::new();
+                };
+                if self.local_is_visible(&qualifier.name) {
+                    return Vec::new();
+                }
+                let Some(target) = self.import_target(package, &qualifier.name) else {
+                    return Vec::new();
+                };
+                (target, &selector.name, &selector.name_pos)
+            }
+            _ => return Vec::new(),
+        };
+        let Some(decl) = owner
+            .functions
+            .iter()
+            .find(|decl| decl.receiver.is_none() && &decl.name == name)
+        else {
+            return Vec::new();
+        };
+        self.needed_services(owner, decl, pos)
+    }
+
+    fn needed_services(
+        &mut self,
+        owner: &Package,
+        decl: &FunctionDecl,
+        pos: &Position,
+    ) -> Vec<Expression> {
+        decl.needs
+            .iter()
+            .filter_map(|need| {
+                let (package, name) = match need.name.split_once('.') {
+                    Some((import, member)) => (self.import_target(owner, import)?, member),
+                    None => (owner, need.name.as_str()),
+                };
+                if self.type_kind(&package.id, name) != Some("interface") {
+                    return None;
+                }
+                let service = canonical_decl_name(&self.graph.entry, package, name);
+                self.service_value(&service, pos, Some(&decl.name))
             })
             .collect()
     }
@@ -582,6 +836,7 @@ impl<'a> PackageLowerer<'a> {
         params
             .iter()
             .map(|param| Param {
+                moved: param.moved,
                 name: param.name.clone(),
                 name_pos: param.name_pos.clone(),
                 type_ref: self.rewrite_type_ref(package, &param.type_ref, type_params),
@@ -678,11 +933,13 @@ impl<'a> PackageLowerer<'a> {
         type_params: Option<&BTreeSet<String>>,
     ) -> BlockStmt {
         self.local_scopes.push(BTreeSet::new());
+        let outer_services = self.services.len();
         let stmts = block
             .stmts
             .iter()
             .map(|stmt| self.rewrite_statement(package, stmt, type_params))
             .collect();
+        self.services.truncate(outer_services);
         self.local_scopes.pop();
         BlockStmt {
             lbrace: block.lbrace.clone(),
@@ -715,6 +972,21 @@ impl<'a> PackageLowerer<'a> {
                     .value
                     .as_ref()
                     .map(|expr| self.rewrite_expr(package, expr, type_params));
+                if stmt.provides {
+                    let Some(service) = self.service_type(package, &stmt.type_ref) else {
+                        return Statement::Block(Box::new(BlockStmt {
+                            lbrace: stmt.var_pos.clone(),
+                            stmts: Vec::new(),
+                        }));
+                    };
+                    self.services.push(service.name.clone());
+                    return Statement::Var(Box::new(VarStmt {
+                        name: service_local(&service.name),
+                        type_ref: service,
+                        value,
+                        ..VarStmt::clone(stmt)
+                    }));
+                }
                 self.declare_local(&stmt.name);
                 Statement::Var(Box::new(VarStmt {
                     var_pos: stmt.var_pos.clone(),
@@ -722,6 +994,7 @@ impl<'a> PackageLowerer<'a> {
                     name_pos: stmt.name_pos.clone(),
                     type_ref: self.rewrite_type_ref(package, &stmt.type_ref, type_params),
                     value,
+                    provides: false,
                 }))
             }
             Statement::Assign(stmt) => Statement::Assign(Box::new(AssignStmt {
@@ -813,25 +1086,42 @@ impl<'a> PackageLowerer<'a> {
             Statement::Expr(stmt) => Statement::Expr(Box::new(ExprStmt {
                 expr: self.rewrite_expr(package, &stmt.expr, type_params),
             })),
-            Statement::Spawn(stmt) => Statement::Spawn(Box::new(SpawnStmt {
-                spawn_pos: stmt.spawn_pos.clone(),
-                call: self.rewrite_expr(package, &stmt.call, type_params),
-            })),
+            Statement::Spawn(stmt) => {
+                let mut call = self.rewrite_expr(package, &stmt.call, type_params);
+                if let (Expression::Call(source), Expression::Call(call)) = (&stmt.call, &mut call)
+                {
+                    // A task owns its arguments, and a service stays bound.
+                    for service in call.args.iter_mut().skip(source.args.len()) {
+                        *service = Expression::Call(Box::new(CallExpr {
+                            callee: Expression::Ident(Box::new(IdentExpr {
+                                name: "clone".to_string(),
+                                name_pos: service.pos(),
+                            })),
+                            args: vec![service.clone()],
+                        }));
+                    }
+                }
+                Statement::Spawn(Box::new(SpawnStmt {
+                    spawn_pos: stmt.spawn_pos.clone(),
+                    call,
+                }))
+            }
         }
     }
 
     fn rewrite_expr(
         &mut self,
         package: &Package,
-        expr: &Expression,
+        expression: &Expression,
         type_params: Option<&BTreeSet<String>>,
     ) -> Expression {
-        match expr {
+        match expression {
             Expression::Ident(expr) => {
                 if self.local_is_visible(&expr.name) {
                     return Expression::Ident(expr.clone());
                 }
                 self.function_value(package, &expr.name, &expr.name_pos)
+                    .or_else(|| self.rewrite_service(package, expression))
                     .unwrap_or_else(|| Expression::Ident(expr.clone()))
             }
             Expression::Int(expr) => Expression::Int(expr.clone()),
@@ -859,6 +1149,7 @@ impl<'a> PackageLowerer<'a> {
             }
             Expression::Taskgroup(expr) => Expression::Taskgroup(Box::new(TaskgroupExpr {
                 taskgroup_pos: expr.taskgroup_pos.clone(),
+                race: expr.race,
                 result_type: self.rewrite_type_ref(package, &expr.result_type, type_params),
                 body: self.rewrite_block(package, &expr.body, type_params),
             })),
@@ -873,14 +1164,18 @@ impl<'a> PackageLowerer<'a> {
                         .collect(),
                 }))
             }
-            Expression::Call(expr) => Expression::Call(Box::new(CallExpr {
-                callee: self.rewrite_callee(package, &expr.callee, type_params),
-                args: expr
+            Expression::Call(expr) => {
+                let callee = self
+                    .rewrite_service_method(package, &expr.callee)
+                    .unwrap_or_else(|| self.rewrite_callee(package, &expr.callee, type_params));
+                let mut args = expr
                     .args
                     .iter()
                     .map(|arg| self.rewrite_expr(package, arg, type_params))
-                    .collect(),
-            })),
+                    .collect::<Vec<_>>();
+                args.extend(self.service_args(package, &expr.callee));
+                Expression::Call(Box::new(CallExpr { callee, args }))
+            }
             Expression::Unary(expr) => Expression::Unary(Box::new(UnaryExpr {
                 operator: expr.operator,
                 op_pos: expr.op_pos.clone(),
@@ -898,6 +1193,9 @@ impl<'a> PackageLowerer<'a> {
                 }
                 if let Some(rewritten) = self.rewrite_imported_function_value(package, expr) {
                     return rewritten;
+                }
+                if let Some(service) = self.rewrite_service(package, expression) {
+                    return service;
                 }
                 if let Some(rewritten) = self.rewrite_imported_error(package, expr) {
                     return rewritten;
@@ -1059,6 +1357,7 @@ impl<'a> PackageLowerer<'a> {
             );
             return None;
         }
+        let services = self.needed_services(owner, decl, pos);
         let call = Expression::Call(Box::new(CallExpr {
             callee: Expression::Ident(Box::new(IdentExpr {
                 name: canonical_decl_name(&self.graph.entry, owner, name),
@@ -1071,6 +1370,7 @@ impl<'a> PackageLowerer<'a> {
                         name_pos: pos.clone(),
                     }))
                 })
+                .chain(services)
                 .collect(),
         }));
         let body = if return_type == "void" && !decl.return_is_bang {
@@ -1409,6 +1709,10 @@ impl<'a> PackageLowerer<'a> {
             .rev()
             .any(|scope| scope.contains(name))
     }
+}
+
+fn service_local(service: &str) -> String {
+    format!("{SERVICE_LOCAL_PREFIX}{service}")
 }
 
 fn forwarded_param_name(index: usize) -> String {

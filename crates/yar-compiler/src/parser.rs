@@ -1,5 +1,8 @@
 use crate::{
     ast::*,
+    checker::SHOW_BUILTIN,
+    derive::{self, Derive},
+    derive_http::{self, Route, Status},
     diag::{Diagnostic, List},
     lexer::{Lexer, parse_char_literal, parse_int_literal},
     token::{Kind, Position, Token, compound_assign_op},
@@ -15,9 +18,12 @@ pub fn parse_file(path: &str, src: &str) -> (Program, Vec<Diagnostic>) {
     let lex_diagnostics = lexer.diagnostics();
 
     let mut parser = Parser {
+        src,
+        spans: lexer.spans(),
         tokens,
         index: 0,
         diag: List::default(),
+        in_test: false,
     };
     let program = parser.parse_program();
 
@@ -27,14 +33,16 @@ pub fn parse_file(path: &str, src: &str) -> (Program, Vec<Diagnostic>) {
     (program, diagnostics)
 }
 
-#[derive(Clone)]
-struct Parser {
+struct Parser<'a> {
+    src: &'a str,
+    spans: &'a [(usize, usize)],
     tokens: Vec<Token>,
     index: usize,
     diag: List,
+    in_test: bool,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn parse_program(&mut self) -> Program {
         let package_tok = self.expect(Kind::Package, "expected package declaration");
         let name_tok = self.expect(Kind::Ident, "expected package name");
@@ -50,6 +58,7 @@ impl Parser {
         }
 
         while !self.at(Kind::Eof) {
+            let (derives, statuses) = self.parse_attributes();
             let exported = if self.at(Kind::Pub) {
                 self.advance();
                 true
@@ -57,12 +66,65 @@ impl Parser {
                 false
             };
 
+            for (pos, derive) in &derives {
+                let on_interface = matches!(derive, Derive::Http);
+                if on_interface && !self.at(Kind::Interface) {
+                    self.diag.add(
+                        pos.clone(),
+                        "@derive(http) applies only to an interface declaration",
+                    );
+                } else if !on_interface && !self.at(Kind::Struct) {
+                    self.diag
+                        .add(pos.clone(), "@derive applies only to a struct declaration");
+                }
+            }
+            let http = derives
+                .iter()
+                .find(|(_, derive)| matches!(derive, Derive::Http))
+                .map(|(pos, _)| pos);
+            if let Some(status) = statuses.first()
+                && http.is_none()
+            {
+                self.diag
+                    .add(status.pos.clone(), "@status requires @derive(http)");
+            }
             match self.current().kind {
-                Kind::Struct => program.structs.push(self.parse_struct(exported)),
-                Kind::Interface => program.interfaces.push(self.parse_interface(exported)),
+                Kind::Struct => {
+                    let mut decl = self.parse_struct(exported);
+                    decl.derives_json = derives
+                        .iter()
+                        .any(|(_, derive)| matches!(derive, Derive::Json));
+                    for (pos, derive) in &derives {
+                        let source = self.derive(&decl, *derive, pos, &program.imports);
+                        self.parse_derived(&source, pos, &mut program);
+                    }
+                    program.structs.push(decl);
+                }
+                Kind::Interface => {
+                    let (mut decl, routes) = self.parse_interface(exported);
+                    if let Some(pos) = http {
+                        decl.derives_http = true;
+                        let source =
+                            self.derive_http(&decl, &routes, &statuses, pos, &program.imports);
+                        self.parse_derived(&source, pos, &mut program);
+                    } else if let Some(route) = routes.iter().flatten().next() {
+                        self.diag.add(
+                            route.pos.clone(),
+                            format!("@{} requires @derive(http) on the interface", route.verb),
+                        );
+                    }
+                    program.interfaces.push(decl);
+                }
                 Kind::Enum => program.enums.push(self.parse_enum(exported)),
                 Kind::Error => program.errors.push(self.parse_error(exported)),
                 Kind::Fn => program.functions.push(self.parse_function(exported)),
+                Kind::Ident
+                    if !exported
+                        && self.current().text == "test"
+                        && matches!(self.peek().kind, Kind::String | Kind::LParen) =>
+                {
+                    program.tests.push(self.parse_test());
+                }
                 _ => {
                     self.error_current(
                         "expected function, struct, interface, enum, or error declaration",
@@ -73,6 +135,185 @@ impl Parser {
         }
 
         program
+    }
+
+    /// Returns each valid `@derive` with its position, and each `@status`.
+    fn parse_attributes(&mut self) -> (Vec<(Position, Derive)>, Vec<Status>) {
+        let mut derives = Vec::new();
+        let mut statuses = Vec::new();
+        while self.at(Kind::At) {
+            let pos = self.current().pos;
+            self.advance();
+            let attribute = self.expect(Kind::Ident, "expected attribute name");
+            self.expect(Kind::LParen, "expected '(' after attribute name");
+            if attribute.text == "status" {
+                statuses.push(self.parse_status(pos));
+                continue;
+            }
+            let argument = self.expect(Kind::Ident, "expected attribute argument");
+            self.expect(Kind::RParen, "expected ')' after attribute argument");
+            match Derive::from_name(&argument.text) {
+                Some(derive) if attribute.text == "derive" => derives.push((pos, derive)),
+                _ => self.diag.add(
+                    pos,
+                    format!(
+                        "unknown attribute @{}({}); the supported attributes are @derive(json), @derive(cli), @derive(sql), and @derive(http)",
+                        attribute.text, argument.text
+                    ),
+                ),
+            }
+        }
+        (derives, statuses)
+    }
+
+    /// Parses `404, error.NotFound)`.
+    fn parse_status(&mut self, pos: Position) -> Status {
+        let code = self.expect(Kind::Int, "expected a status code").text;
+        self.expect(Kind::Comma, "expected ',' after the status code");
+        let owner = if self.at(Kind::Error) {
+            self.advance();
+            "error".to_string()
+        } else {
+            self.expect(Kind::Ident, "expected an error, such as error.NotFound")
+                .text
+        };
+        self.expect(Kind::Dot, "expected '.' in the error");
+        let name = self.expect(Kind::Ident, "expected an error name").text;
+        self.expect(Kind::RParen, "expected ')' after the error");
+        Status {
+            pos,
+            code,
+            error: format!("{owner}.{name}"),
+        }
+    }
+
+    /// Parses the route before an interface method, such as `@get("/todos")`.
+    fn parse_route(&mut self) -> Option<Route> {
+        let mut route = None;
+        while self.at(Kind::At) {
+            let pos = self.current().pos;
+            self.advance();
+            let verb = self.expect(Kind::Ident, "expected attribute name").text;
+            self.expect(Kind::LParen, "expected '(' after attribute name");
+            let pattern = self.expect(Kind::String, "expected a path string").text;
+            self.expect(Kind::RParen, "expected ')' after the path");
+            if !matches!(verb.as_str(), "get" | "post" | "put" | "patch" | "delete") {
+                self.diag.add(
+                    pos,
+                    format!(
+                        "unknown attribute @{verb}; a method can have @get, @post, @put, @patch, or @delete"
+                    ),
+                );
+            } else if route.is_some() {
+                self.diag.add(pos, "a method can have only one route");
+            } else {
+                route = Some(Route { pos, verb, pattern });
+            }
+        }
+        route
+    }
+
+    fn derive_http(
+        &mut self,
+        decl: &InterfaceDecl,
+        routes: &[Option<Route>],
+        statuses: &[Status],
+        pos: &Position,
+        imports: &[ImportDecl],
+    ) -> String {
+        for path in ["std/http", "std/json"] {
+            if !imports.iter().any(|import| import.path == path) {
+                self.diag.add(
+                    pos.clone(),
+                    format!("@derive(http) requires import {path:?}"),
+                );
+                return String::new();
+            }
+        }
+        derive_http::http(decl, routes, statuses).unwrap_or_else(|(pos, message)| {
+            self.diag.add(pos, message);
+            String::new()
+        })
+    }
+
+    fn derive(
+        &mut self,
+        decl: &StructDecl,
+        derive: Derive,
+        pos: &Position,
+        imports: &[ImportDecl],
+    ) -> String {
+        let name = derive.name();
+        if !decl.type_params.is_empty() {
+            self.diag.add(
+                pos.clone(),
+                format!("@derive({name}) does not support generic structs"),
+            );
+            return String::new();
+        }
+        if !imports
+            .iter()
+            .any(|import| import.path == format!("std/{name}"))
+        {
+            self.diag.add(
+                pos.clone(),
+                format!("@derive({name}) requires import \"std/{name}\""),
+            );
+            return String::new();
+        }
+        let generated = match derive {
+            Derive::Json => derive::json(decl),
+            Derive::Sql => derive::sql(decl),
+            Derive::Http => return String::new(),
+            Derive::Cli => {
+                let lines = self.src.lines().collect::<Vec<_>>();
+                derive::cli(decl, |line| {
+                    let above = lines.get(..line.saturating_sub(1)).unwrap_or_default();
+                    derive::comment_above(above.iter().rev())
+                })
+            }
+        };
+        match generated {
+            Ok(source) => source,
+            Err(unsupported) => {
+                self.diag.add(
+                    unsupported.type_ref.pos.clone(),
+                    format!(
+                        "@derive({name}) does not support field {:?} of type {}{}",
+                        unsupported.field, unsupported.type_ref, unsupported.reason
+                    ),
+                );
+                String::new()
+            }
+        }
+    }
+
+    /// Adds the declarations in derived source to the program.
+    fn parse_derived(&mut self, source: &str, pos: &Position, program: &mut Program) {
+        let mut tokens = Lexer::new(source).lex();
+        for token in &mut tokens {
+            token.pos = pos.clone();
+        }
+        let mut parser = Parser {
+            src: source,
+            spans: &[],
+            tokens,
+            index: 0,
+            diag: List::default(),
+            in_test: false,
+        };
+        while !parser.at(Kind::Eof) {
+            let exported = parser.at(Kind::Pub);
+            if exported {
+                parser.advance();
+            }
+            if parser.at(Kind::Struct) {
+                program.structs.push(parser.parse_struct(exported));
+            } else {
+                program.functions.push(parser.parse_function(exported));
+            }
+        }
+        self.diag.append(&parser.diag.items());
     }
 
     fn parse_error(&mut self, exported: bool) -> ErrorDecl {
@@ -110,6 +351,7 @@ impl Parser {
             name_pos: name_tok.pos,
             type_params,
             fields: Vec::new(),
+            derives_json: false,
         };
         while !self.at(Kind::RBrace) && !self.at(Kind::Eof) {
             let start = self.index;
@@ -133,7 +375,7 @@ impl Parser {
         decl
     }
 
-    fn parse_interface(&mut self, exported: bool) -> InterfaceDecl {
+    fn parse_interface(&mut self, exported: bool) -> (InterfaceDecl, Vec<Option<Route>>) {
         let interface_tok = self.expect(Kind::Interface, "expected interface");
         let name_tok = self.expect(Kind::Ident, "expected interface name");
         self.expect(Kind::LBrace, "expected '{' after interface name");
@@ -141,12 +383,15 @@ impl Parser {
         let mut decl = InterfaceDecl {
             interface_pos: interface_tok.pos,
             exported,
+            derives_http: false,
             name: name_tok.text,
             name_pos: name_tok.pos,
             methods: Vec::new(),
         };
+        let mut routes = Vec::new();
         while !self.at(Kind::RBrace) && !self.at(Kind::Eof) {
             let start = self.index;
+            routes.push(self.parse_route());
             let method_name = self.expect(Kind::Ident, "expected interface method name");
             self.expect(Kind::LParen, "expected '(' after interface method name");
             let params = self.parse_param_list();
@@ -161,7 +406,7 @@ impl Parser {
             self.advance_if_stalled(start);
         }
         self.expect(Kind::RBrace, "expected '}' after interface body");
-        decl
+        (decl, routes)
     }
 
     fn parse_enum(&mut self, exported: bool) -> EnumDecl {
@@ -217,10 +462,12 @@ impl Parser {
         self.expect(Kind::Fn, "expected fn");
         let receiver = if self.at(Kind::LParen) {
             self.advance();
+            let moved = self.parse_move();
             let recv_name = self.expect(Kind::Ident, "expected receiver name");
             let recv_type = self.parse_type_ref();
             self.expect(Kind::RParen, "expected ')' after receiver");
             Some(ReceiverDecl {
+                moved,
                 name: recv_name.text,
                 name_pos: recv_name.pos,
                 type_ref: recv_type,
@@ -233,6 +480,7 @@ impl Parser {
         self.expect(Kind::LParen, "expected '(' after function name");
         let params = self.parse_param_list();
         let (return_is_bang, return_type) = self.parse_return_type();
+        let needs = self.parse_needs(receiver.is_some());
         let body = self.parse_block();
 
         FunctionDecl {
@@ -245,8 +493,180 @@ impl Parser {
             params,
             return_type,
             return_is_bang,
+            needs,
             body,
         }
+    }
+
+    fn parse_needs(&mut self, method: bool) -> Vec<TypeRef> {
+        let mut needs = Vec::new();
+        if !self.at(Kind::Ident) || self.current().text != "needs" {
+            return needs;
+        }
+        if method {
+            self.error_current("methods cannot declare needs; pass the service as a parameter");
+        }
+        self.advance();
+        self.expect(Kind::LBrace, "expected '{' after needs");
+        while !self.at(Kind::RBrace) && !self.at(Kind::Eof) {
+            needs.push(self.parse_type_ref());
+            if !self.at(Kind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(Kind::RBrace, "expected '}' after services");
+        needs
+    }
+
+    /// Lowers `provide { A = a, B = b } { body }` to a block that binds each
+    /// service in order and then runs the body.
+    fn parse_provide(&mut self) -> Statement {
+        let provide_tok = self.expect(Kind::Ident, "expected provide");
+        self.expect(Kind::LBrace, "expected '{' after provide");
+        let mut stmts = Vec::new();
+        while !self.at(Kind::RBrace) && !self.at(Kind::Eof) {
+            let type_ref = self.parse_type_ref();
+            self.expect(Kind::Assign, "expected '=' after service name");
+            stmts.push(Statement::Var(Box::new(VarStmt {
+                var_pos: type_ref.pos.clone(),
+                name: String::new(),
+                name_pos: type_ref.pos.clone(),
+                type_ref,
+                value: Some(self.parse_expression()),
+                provides: true,
+            })));
+            if !self.at(Kind::Comma) {
+                break;
+            }
+            self.advance();
+        }
+        self.expect(Kind::RBrace, "expected '}' after provided services");
+        stmts.push(Statement::Block(Box::new(self.parse_block())));
+        Statement::Block(Box::new(BlockStmt {
+            lbrace: provide_tok.pos,
+            stmts,
+        }))
+    }
+
+    fn parse_test(&mut self) -> TestDecl {
+        let test_tok = self.expect(Kind::Ident, "expected test");
+        if self.at(Kind::LParen) {
+            self.error_current("a test name must be a string literal without interpolation");
+            self.parse_expression();
+        }
+        let name_tok = if self.at(Kind::String) {
+            self.expect(Kind::String, "expected test name")
+        } else {
+            self.current()
+        };
+        let params = if self.at(Kind::LParen) {
+            self.advance();
+            self.parse_param_list()
+        } else {
+            Vec::new()
+        };
+        self.in_test = true;
+        let mut body = self.parse_block();
+        self.in_test = false;
+        body.stmts
+            .push(test_result(String::new(), test_tok.pos.clone()));
+
+        TestDecl {
+            name: name_tok.text,
+            name_pos: name_tok.pos,
+            function: FunctionDecl {
+                exported: false,
+                host_intrinsic: false,
+                name: String::new(),
+                name_pos: test_tok.pos.clone(),
+                type_params: Vec::new(),
+                receiver: None,
+                params,
+                return_type: TypeRef::named("str", test_tok.pos),
+                return_is_bang: true,
+                needs: Vec::new(),
+                body,
+            },
+        }
+    }
+
+    /// Lowers `assert left == right` to a block that evaluates each operand
+    /// once and returns a failure message when the comparison is false.
+    fn parse_assert(&mut self) -> Statement {
+        let assert_tok = self.expect(Kind::Ident, "expected assert");
+        let pos = assert_tok.pos;
+        let first = self.index;
+        let condition = self.parse_expression();
+        let source = self.source_text(first, self.index);
+        let file = pos.file.rsplit(['/', '\\']).next().unwrap_or_default();
+        let mut message = Expression::String(StringLiteral {
+            value: format!("{file}:{}: assertion failed: {source}", pos.line),
+            is_failure_text: true,
+            lit_pos: pos.clone(),
+        });
+
+        let mut stmts = Vec::new();
+        let condition = match condition {
+            Expression::Binary(mut binary) if is_comparison(binary.operator) => {
+                for (operand, name, label) in [
+                    (&mut binary.left, "$left", "\n      left:  "),
+                    (&mut binary.right, "$right", "\n      right: "),
+                ] {
+                    if is_constant(operand) {
+                        continue;
+                    }
+                    let local = ident(name, &operand.pos());
+                    let value = std::mem::replace(operand, local.clone());
+                    stmts.push(Statement::Let(Box::new(LetStmt {
+                        let_pos: value.pos(),
+                        name: name.to_string(),
+                        name_pos: value.pos(),
+                        value,
+                    })));
+                    let shown = Expression::Call(Box::new(CallExpr {
+                        callee: ident(SHOW_BUILTIN, &pos),
+                        args: vec![local],
+                    }));
+                    message = concat(concat(message, string_literal(label, &pos)), shown);
+                }
+                Expression::Binary(binary)
+            }
+            condition => condition,
+        };
+        stmts.push(Statement::If(Box::new(IfStmt {
+            if_pos: pos.clone(),
+            cond: Expression::Unary(Box::new(UnaryExpr {
+                operator: Kind::Bang,
+                op_pos: condition.pos(),
+                inner: Expression::Group(Box::new(GroupExpr { inner: condition })),
+            })),
+            then_block: BlockStmt {
+                lbrace: pos.clone(),
+                stmts: vec![Statement::Return(Box::new(ReturnStmt {
+                    return_pos: pos.clone(),
+                    value: Some(message),
+                }))],
+            },
+            else_stmt: None,
+        })));
+        Statement::Block(Box::new(BlockStmt { lbrace: pos, stmts }))
+    }
+
+    fn source_text(&self, first: usize, end: usize) -> String {
+        let (Some(first), Some(last)) = (
+            self.spans.get(first),
+            end.checked_sub(1).and_then(|last| self.spans.get(last)),
+        ) else {
+            return String::new();
+        };
+        self.src
+            .get(first.0..last.1)
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn parse_type_ref(&mut self) -> TypeRef {
@@ -409,6 +829,12 @@ impl Parser {
             Kind::Spawn => Some(self.parse_spawn()),
             Kind::LBrace => Some(Statement::Block(Box::new(self.parse_block()))),
             Kind::Ident if self.peek().kind == Kind::ColonAssign => Some(self.parse_short_decl()),
+            Kind::Ident if self.current().text == "provide" && self.peek().kind == Kind::LBrace => {
+                Some(self.parse_provide())
+            }
+            Kind::Ident if self.in_test && self.current().text == "assert" => {
+                Some(self.parse_assert())
+            }
             _ => {
                 let expr = self.parse_expression();
                 if self.is_assign_op() {
@@ -448,6 +874,7 @@ impl Parser {
             name_pos: name_tok.pos,
             type_ref,
             value,
+            provides: false,
         }))
     }
 
@@ -631,6 +1058,13 @@ impl Parser {
         } else {
             Some(self.parse_expression())
         };
+        if self.in_test {
+            if value.is_some() {
+                self.diag
+                    .add(return_tok.pos.clone(), "a test block cannot return a value");
+            }
+            return test_result(String::new(), return_tok.pos);
+        }
         Statement::Return(Box::new(ReturnStmt {
             return_pos: return_tok.pos,
             value,
@@ -817,7 +1251,10 @@ impl Parser {
 
     fn parse_additive(&mut self) -> Expression {
         let mut expr = self.parse_multiplicative();
-        while self.at(Kind::Plus) || self.at(Kind::Minus) {
+        while matches!(
+            self.current().kind,
+            Kind::Plus | Kind::Minus | Kind::Pipe | Kind::Caret
+        ) {
             let op = self.current();
             self.advance();
             let right = self.parse_multiplicative();
@@ -833,7 +1270,20 @@ impl Parser {
 
     fn parse_multiplicative(&mut self) -> Expression {
         let mut expr = self.parse_unary();
-        while self.at(Kind::Star) || self.at(Kind::Slash) || self.at(Kind::Percent) {
+        while matches!(
+            self.current().kind,
+            Kind::Star
+                | Kind::Slash
+                | Kind::Percent
+                | Kind::Amp
+                | Kind::ShiftLeft
+                | Kind::ShiftRight
+                | Kind::ShiftRightLogical
+        ) {
+            // A star on a new line starts a statement such as `*p = 1`.
+            if self.at(Kind::Star) && self.starts_line() {
+                break;
+            }
             let op = self.current();
             self.advance();
             let right = self.parse_unary();
@@ -864,6 +1314,10 @@ impl Parser {
     fn parse_postfix(&mut self) -> Expression {
         let mut expr = self.parse_primary();
         loop {
+            // A bracket on a new line starts a statement such as `(*p).x = 1`.
+            if (self.at(Kind::LParen) || self.at(Kind::LBracket)) && self.starts_line() {
+                return expr;
+            }
             if self.at(Kind::LParen) {
                 expr = self.finish_call(expr);
                 continue;
@@ -917,6 +1371,7 @@ impl Parser {
     fn parse_primary(&mut self) -> Expression {
         let tok = self.current();
         match tok.kind {
+            Kind::Ident if self.at_race() => self.parse_race(),
             Kind::Ident => {
                 self.advance();
                 if self.at(Kind::LBrace) && self.looks_like_struct_literal() {
@@ -955,6 +1410,7 @@ impl Parser {
                 self.advance();
                 Expression::String(StringLiteral {
                     value: tok.text,
+                    is_failure_text: false,
                     lit_pos: tok.pos,
                 })
             }
@@ -1010,8 +1466,55 @@ impl Parser {
         let body = self.parse_block();
         Expression::Taskgroup(Box::new(TaskgroupExpr {
             taskgroup_pos: taskgroup_tok.pos,
+            race: false,
             result_type,
             body,
+        }))
+    }
+
+    /// `race` is a name unless a result type follows it on the same line.
+    fn at_race(&self) -> bool {
+        let next = self.peek();
+        self.at(Kind::Ident)
+            && self.current().text == "race"
+            && next.pos.line == self.current().pos.line
+            && (matches!(
+                next.kind,
+                Kind::Ident | Kind::Bang | Kind::Map | Kind::Error
+            ) || next.kind == Kind::LBracket
+                && self
+                    .tokens
+                    .get(self.index + 2)
+                    .is_some_and(|token| token.kind == Kind::RBracket))
+    }
+
+    /// Lowers `race T { ... }` to the first element of a racing `[]T` group.
+    fn parse_race(&mut self) -> Expression {
+        let race_tok = self.expect(Kind::Ident, "expected race");
+        let pos = race_tok.pos;
+        let element = self.parse_type_ref();
+        if element.to_string() == "void" {
+            self.diag.add(
+                element.pos.clone(),
+                "race requires a result type; use !void for tasks without a value",
+            );
+        }
+        let mut result_type = TypeRef::named("", pos.clone());
+        result_type.kind = TypeRefKind::Slice;
+        result_type.elem = Some(Box::new(element));
+        let body = self.parse_block();
+        Expression::Index(Box::new(IndexExpr {
+            inner: Expression::Taskgroup(Box::new(TaskgroupExpr {
+                taskgroup_pos: pos.clone(),
+                race: true,
+                result_type,
+                body,
+            })),
+            lbracket_pos: pos.clone(),
+            index: Expression::Int(IntLiteral {
+                value: 0,
+                lit_pos: pos,
+            }),
         }))
     }
 
@@ -1019,8 +1522,16 @@ impl Parser {
         let fn_tok = self.expect(Kind::Fn, "expected fn");
         self.expect(Kind::LParen, "expected '(' after fn");
         let params = self.parse_param_list();
+        for param in params.iter().filter(|param| param.moved) {
+            self.diag.add(
+                param.name_pos.clone(),
+                "a function literal borrows its parameters; remove move",
+            );
+        }
         let (return_is_bang, return_type) = self.parse_return_type();
+        let in_test = std::mem::replace(&mut self.in_test, false);
         let body = self.parse_block();
+        self.in_test = in_test;
         Expression::FunctionLiteral(Box::new(FunctionLiteralExpr {
             fn_pos: fn_tok.pos,
             enclosing_function: String::new(),
@@ -1178,12 +1689,29 @@ impl Parser {
         Expression::Call(Box::new(CallExpr { callee, args }))
     }
 
+    fn parse_move(&mut self) -> bool {
+        let moved = self.at(Kind::Ident)
+            && self.current().text == "move"
+            && self.peek().kind == Kind::Ident
+            // `move i32` names a parameter `move`.
+            && !self
+                .tokens
+                .get(self.index + 2)
+                .is_some_and(|token| matches!(token.kind, Kind::RParen | Kind::Comma | Kind::Dot));
+        if moved {
+            self.advance();
+        }
+        moved
+    }
+
     fn parse_param_list(&mut self) -> Vec<Param> {
         let mut params = Vec::new();
         while !self.at(Kind::RParen) && !self.at(Kind::Eof) {
+            let moved = self.parse_move();
             let param_name = self.expect(Kind::Ident, "expected parameter name");
             let param_type = self.parse_type_ref();
             params.push(Param {
+                moved,
                 name: param_name.text,
                 name_pos: param_name.pos,
                 type_ref: param_type,
@@ -1253,25 +1781,16 @@ impl Parser {
         if !self.at(Kind::LBracket) {
             return None;
         }
-        let mut temp = self.clone();
-        temp.diag = List::default();
-        temp.expect(Kind::LBracket, "expected '['");
-        let mut args = Vec::new();
-        while !temp.at(Kind::RBracket) && !temp.at(Kind::Eof) {
-            args.push(temp.parse_type_ref());
-            if !temp.at(Kind::Comma) {
-                break;
-            }
-            temp.advance();
-        }
-        temp.expect(Kind::RBracket, "expected ']' after type argument list");
-        if !temp.diag.is_empty() {
+        let start = self.index;
+        let diag = std::mem::take(&mut self.diag);
+        let args = self.parse_optional_type_arg_list();
+        let applies =
+            self.diag.is_empty() && (self.at(Kind::LParen) || self.looks_like_struct_literal());
+        self.diag = diag;
+        if !applies {
+            self.index = start;
             return None;
         }
-        if !temp.at(Kind::LParen) && (!temp.at(Kind::LBrace) || !temp.looks_like_struct_literal()) {
-            return None;
-        }
-        self.index = temp.index;
         Some(args)
     }
 
@@ -1310,7 +1829,17 @@ impl Parser {
     }
 
     fn at(&self, kind: Kind) -> bool {
-        self.current().kind == kind
+        self.tokens
+            .get(self.index)
+            .map_or(kind == Kind::Eof, |token| token.kind == kind)
+    }
+
+    fn starts_line(&self) -> bool {
+        let previous = self
+            .index
+            .checked_sub(1)
+            .and_then(|index| self.tokens.get(index));
+        previous.is_some_and(|previous| previous.pos.line < self.current().pos.line)
     }
 
     fn advance(&mut self) {
@@ -1344,6 +1873,65 @@ impl Parser {
 
     fn error_current(&mut self, message: &str) {
         self.diag.add(self.current().pos, message);
+    }
+}
+
+fn string_literal(value: impl Into<String>, pos: &Position) -> Expression {
+    Expression::String(StringLiteral {
+        value: value.into(),
+        is_failure_text: false,
+        lit_pos: pos.clone(),
+    })
+}
+
+fn ident(name: &str, pos: &Position) -> Expression {
+    Expression::Ident(Box::new(IdentExpr {
+        name: name.to_string(),
+        name_pos: pos.clone(),
+    }))
+}
+
+fn concat(left: Expression, right: Expression) -> Expression {
+    Expression::Binary(Box::new(BinaryExpr {
+        op_pos: left.pos(),
+        left,
+        operator: Kind::Plus,
+        right,
+    }))
+}
+
+fn test_result(message: String, pos: Position) -> Statement {
+    Statement::Return(Box::new(ReturnStmt {
+        value: Some(string_literal(message, &pos)),
+        return_pos: pos,
+    }))
+}
+
+fn is_comparison(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::EqualEqual
+            | Kind::BangEqual
+            | Kind::Less
+            | Kind::LessEqual
+            | Kind::Greater
+            | Kind::GreaterEqual
+    )
+}
+
+/// Constants stay in place so that the other operand gives them their type.
+fn is_constant(expr: &Expression) -> bool {
+    match expr {
+        Expression::Int(_)
+        | Expression::Char(_)
+        | Expression::String(_)
+        | Expression::Bool(_)
+        | Expression::Nil(_)
+        | Expression::Error(_) => true,
+        Expression::Unary(expr) => is_constant(&expr.inner),
+        Expression::Group(expr) => is_constant(&expr.inner),
+        Expression::Binary(expr) => is_constant(&expr.left) && is_constant(&expr.right),
+        _ => false,
     }
 }
 
@@ -1552,6 +2140,16 @@ fn main() i32 {
         };
         assert!(matches!(loop_.init, Some(Statement::Assign(_))));
         assert!(matches!(loop_.post, Some(Statement::Assign(_))));
+    }
+
+    #[test]
+    fn bracket_on_a_new_line_starts_a_statement() {
+        let (program, diagnostics) = parse(
+            "package main\nfn set(p *Point, v i32) void {\n    next := v\n    (*p).x = next\n}\n",
+        );
+
+        assert_eq!(diagnostics, Vec::new());
+        assert_eq!(program.functions[0].body.stmts.len(), 2);
     }
 
     #[test]

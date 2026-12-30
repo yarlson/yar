@@ -1,13 +1,18 @@
 package net
 
+import "std/crypto"
+
 pub error AddrInUse
 pub error ConnectionRefused
 pub error ConnectionReset
 pub error IO
 pub error InvalidArgument
+pub error InvalidCertificate
 pub error NotFound
 pub error PermissionDenied
+pub error TLSFailure
 pub error Timeout
+pub error UntrustedCertificate
 
 pub struct Addr {
     pub host str
@@ -16,10 +21,13 @@ pub struct Addr {
 
 pub struct Conn {
     handle i64
+    secure bool
+    session Session
 }
 
 pub struct Listener {
     handle i64
+    identity chan[Identity]
 }
 
 fn listen(host str, port i32) !i64 {
@@ -38,7 +46,7 @@ fn close_listener(listener i64) !void {
     panic("net.close_listener intrinsic")
 }
 
-fn connect(host str, port i32) !i64 {
+fn connect(host str, port i32, timeout_millis i32) !i64 {
     panic("net.connect intrinsic")
 }
 
@@ -88,17 +96,48 @@ pub fn resolve(host str, port i32) !Addr {
 
 pub fn listen_stream(host str, port i32) !Listener {
     handle := listen(host, port)?
-    return Listener{handle: handle}
+    identity := chan_new[Identity](1)
+    chan_send(identity, Identity{enabled: false, key: crypto.PrivateKey.EC{curve: crypto.Curve.P256, secret: ""}, chain: []str{}})?
+    return Listener{handle: handle, identity: identity}
 }
 
 pub fn connect_stream(host str, port i32) !Conn {
-    handle := connect(host, port)?
-    return Conn{handle: handle}
+    handle := connect(host, port, 0)?
+    return plain(handle)
+}
+
+pub fn connect_stream_within(host str, port i32, timeout_millis i32) !Conn {
+    if timeout_millis < 1 {
+        return error.InvalidArgument
+    }
+    handle := connect(host, port, timeout_millis)?
+    return plain(handle)
 }
 
 pub fn (l Listener) accept() !Conn {
     handle := accept(l.handle)?
-    return Conn{handle: handle}
+    identity := chan_recv(l.identity) or |err| {
+        close(handle)?
+        return err
+    }
+    mine := clone(identity)
+    chan_send(l.identity, identity)?
+    if mine.enabled {
+        return Conn{handle: handle, secure: true, session: new_session(mine)?}
+    }
+    return plain(handle)
+}
+
+// use_certificate makes the connections that accept returns from now on use TLS.
+// The certificate chain and the private key are PEM text. The handshake runs in
+// the first read or write. Call it again to replace the certificate.
+pub fn (l Listener) use_certificate(certificate str, key str) !void {
+    // Reports a closed listener.
+    listener_addr(l.handle)?
+    identity := read_identity(certificate, key)?
+    chan_recv(l.identity)?
+    chan_send(l.identity, identity)?
+    return
 }
 
 pub fn (l Listener) addr() !Addr {
@@ -110,20 +149,46 @@ pub fn (l Listener) close() !void {
     return
 }
 
+// start_tls returns an encrypted form of a connection from connect_stream. Use only
+// that form from then on. The server must prove with its certificate that it is
+// server_name. The read and write deadlines limit the handshake.
+pub fn (c Conn) start_tls(server_name str) !Conn {
+    if c.secure || len(server_name) == 0 {
+        return error.InvalidArgument
+    }
+    return Conn{handle: c.handle, secure: true, session: client_handshake(c.handle, server_name)?}
+}
+
+fn plain(handle i64) Conn {
+    return Conn{handle: handle, secure: false, session: Session{}}
+}
+
 pub fn (c Conn) read(max_bytes i32) !str {
+    if c.secure {
+        return read_secure(c.handle, c.session, max_bytes)
+    }
     return read(c.handle, max_bytes)
 }
 
 pub fn (c Conn) write(data str) !i32 {
+    if c.secure {
+        return write_secure(c.handle, c.session, data)
+    }
     return write(c.handle, data)
 }
 
 pub fn (c Conn) close() !void {
+    if c.secure {
+        say_goodbye(c.handle, c.session)
+    }
     close(c.handle)?
     return
 }
 
 pub fn (c Conn) shutdown_write() !void {
+    if c.secure {
+        end_secure(c.handle, c.session)?
+    }
     shutdown_write(c.handle)?
     return
 }

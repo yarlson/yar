@@ -44,5 +44,9 @@ fn main() i32 {
 	expr := Expr.Name{text: "main"}
 	print_expr(expr)
 	print_kind(TokenKind.Ident)
+	kind := TokenKind.Int
+	if kind == TokenKind.Int && kind != TokenKind.Ident {
+		print("equal\n")
+	}
 	return 0
 }

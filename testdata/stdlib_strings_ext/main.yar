@@ -27,6 +27,13 @@ fn test_parse_error_sign_only() bool {
     return false
 }
 
+fn overflows(text str) bool {
+    strings.parse_i64(text) or |err| {
+        return err == strings.IntegerOverflow
+    }
+    return false
+}
+
 fn main() !i32 {
     b := strings.from_byte(65)
     if b != "A" {
@@ -63,6 +70,19 @@ fn main() !i32 {
     }
     if !test_parse_error_sign_only() {
         return 9
+    }
+
+    if strings.parse_i64("9223372036854775807")? != 9223372036854775807 {
+        return 10
+    }
+    if strings.parse_i64("-9223372036854775808")? != -9223372036854775807 - 1 {
+        return 11
+    }
+    if !overflows("9223372036854775808") || !overflows("-9223372036854775809") {
+        return 12
+    }
+    if !overflows("23000000000000000000") || !overflows("-23000000000000000000") {
+        return 13
     }
 
     print("strings_ext ok\n")

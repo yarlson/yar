@@ -73,6 +73,13 @@ pub fn listen(addr net.Addr, limits Limits) !Server {
     return Server{listener: listener, limits: limits}
 }
 
+// use_certificate makes the server speak https to the connections that it accepts
+// from now on. Call it again to replace the certificate.
+pub fn (s Server) use_certificate(certificate str, key str) !void {
+    s.listener.use_certificate(certificate, key)?
+    return
+}
+
 pub fn (s Server) accept() !Connection {
     conn := s.listener.accept()?
     return Connection{conn: conn, limits: s.limits}

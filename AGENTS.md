@@ -49,7 +49,7 @@ delivery to its owning repository.
   something custom.
 - If an API surface starts looking ugly or over-layered, step down to the
   missing language/runtime/stdlib substrate instead of piling helpers on top.
-- Runtime owns raw allocation, GC, collection layout, channels, taskgroups,
+- Runtime owns raw allocation, collection layout, channels, taskgroups,
   OS handles, syscalls, and ABI shims. Stdlib owns user-facing API shape,
   deterministic policy, and composition expressible in YAR.
 - Public stdlib or routing design should be grounded in current ecosystem

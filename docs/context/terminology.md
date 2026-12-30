@@ -123,8 +123,13 @@ user code.
 internal builtin — A builtin (`chr`, `i32_to_i64`, `i64_to_i32`) restricted to
 stdlib packages and rejected in user code by the package lowerer.
 
-slice — A runtime-managed dynamic sequence type `[]T` backed by a pointer,
-length, and capacity descriptor.
+slice — A dynamic sequence type `[]T` that owns its elements, backed by a
+pointer, length, and capacity descriptor.
+
+view — A local bound to a part of another value. The owner keeps the value, and
+the view is valid until the owner changes, moves, or ends.
+
+move — A transfer of a value to a new owner. The old place no longer holds it.
 
 taskgroup — A structured-concurrency expression `taskgroup []R { ... }` that
 spawns calls, waits for them to finish, and yields a result slice in spawn
@@ -136,7 +141,7 @@ whose return shape must match the taskgroup element type.
 channel — A bounded builtin `chan[T]` value used for FIFO communication
 between tasks.
 
-map — A runtime-managed hash table type `map[K]V` with key types restricted to
+map — A hash table type `map[K]V` with key types restricted to
 `bool`, `i32`, `i64`, and `str`.
 
 pub — Export marker for top-level `struct`, `interface`, `enum`, `error`, `fn`,

@@ -99,6 +99,7 @@ impl Monomorphizer {
             name: decl.name.clone(),
             name_pos: decl.name_pos.clone(),
             type_params: Vec::new(),
+            derives_json: decl.derives_json,
             fields: decl
                 .fields
                 .iter()
@@ -120,6 +121,7 @@ impl Monomorphizer {
         InterfaceDecl {
             interface_pos: decl.interface_pos.clone(),
             exported: decl.exported,
+            derives_http: decl.derives_http,
             name: decl.name.clone(),
             name_pos: decl.name_pos.clone(),
             methods: decl
@@ -151,6 +153,7 @@ impl Monomorphizer {
             name_pos: decl.name_pos.clone(),
             type_params: Vec::new(),
             receiver: decl.receiver.as_ref().map(|receiver| ReceiverDecl {
+                moved: receiver.moved,
                 name: receiver.name.clone(),
                 name_pos: receiver.name_pos.clone(),
                 type_ref: self.rewrite_type_ref(&receiver.type_ref, subst),
@@ -158,6 +161,7 @@ impl Monomorphizer {
             params: self.rewrite_params(&decl.params, subst),
             return_type: self.rewrite_type_ref(&decl.return_type, subst),
             return_is_bang: decl.return_is_bang,
+            needs: Vec::new(),
             body: self.rewrite_block(&decl.body, subst),
         };
         self.current_function = previous_function;
@@ -172,6 +176,7 @@ impl Monomorphizer {
         params
             .iter()
             .map(|param| Param {
+                moved: param.moved,
                 name: param.name.clone(),
                 name_pos: param.name_pos.clone(),
                 type_ref: self.rewrite_type_ref(&param.type_ref, subst),
@@ -216,6 +221,7 @@ impl Monomorphizer {
                     .value
                     .as_ref()
                     .map(|expr| self.rewrite_expr(expr, subst)),
+                provides: stmt.provides,
             })),
             Statement::Assign(stmt) => Statement::Assign(Box::new(AssignStmt {
                 target: self.rewrite_expr(&stmt.target, subst),
@@ -323,6 +329,7 @@ impl Monomorphizer {
             }
             Expression::Taskgroup(expr) => Expression::Taskgroup(Box::new(TaskgroupExpr {
                 taskgroup_pos: expr.taskgroup_pos.clone(),
+                race: expr.race,
                 result_type: self.rewrite_type_ref(&expr.result_type, subst),
                 body: self.rewrite_block(&expr.body, subst),
             })),
@@ -718,10 +725,12 @@ fn is_builtin_function(name: &str) -> bool {
             | "panic"
             | "len"
             | "append"
+            | "clone"
             | "has"
             | "delete"
             | "keys"
             | "to_str"
+            | crate::checker::SHOW_BUILTIN
             | "sb_new"
             | "sb_write"
             | "sb_string"

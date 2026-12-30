@@ -3,10 +3,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     ast::*,
     diag::{Diagnostic, List},
-    token::{Kind, Position},
+    ownership::{ExpressionTypes, check_ownership},
+    token::{Kind, Position, is_arithmetic_op},
 };
 
 pub type Type = String;
+
+/// `to_str` for assertion messages: it accepts every type. User code cannot
+/// spell this name.
+pub(crate) const SHOW_BUILTIN: &str = "$show";
+/// `to_str` as string interpolation calls it.
+pub(crate) const INTERPOLATE_BUILTIN: &str = "$to_str";
+
+/// Prefix of the locals and parameters that hold bound services.
+pub(crate) const SERVICE_LOCAL_PREFIX: &str = "$service.";
 
 const TYPE_INVALID: &str = "";
 const TYPE_VOID: &str = "void";
@@ -51,11 +61,20 @@ pub struct Signature {
     pub method: bool,
     pub receiver: Type,
     pub params: Vec<Type>,
+    /// Whether the callee owns each argument. Empty when it borrows them all.
+    pub moved: Vec<bool>,
     pub return_type: Type,
     pub errorable: bool,
     pub builtin: bool,
     pub host_intrinsic: bool,
     pub exported: bool,
+}
+
+impl Signature {
+    /// Whether the callee owns the argument at `index`.
+    pub(crate) fn takes(&self, index: usize) -> bool {
+        self.moved.get(index).copied().unwrap_or(false)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -77,6 +96,7 @@ pub struct StructInfo {
 pub struct InterfaceMethodInfo {
     pub name: String,
     pub params: Vec<Type>,
+    pub moved: Vec<bool>,
     pub return_type: Type,
     pub errorable: bool,
 }
@@ -136,13 +156,38 @@ pub fn check_program_metadata(program: &Program) -> (Info, Vec<Diagnostic>) {
     check_program_with_bodies(program, false)
 }
 
+/// Types that the checker found, by the position of the name.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct NameTypes {
+    /// The type of the value in front of a field or a method.
+    pub receivers: BTreeMap<Position, Type>,
+    /// The type of a local that is declared without one.
+    pub locals: BTreeMap<Position, Type>,
+}
+
+/// Checks the program and keeps the types that an editor shows.
+pub(crate) fn check_program_names(program: &Program) -> (NameTypes, Vec<Diagnostic>) {
+    let mut checker = Checker::new();
+    checker.names = Some(NameTypes::default());
+    checker.check_program(program, true);
+    if checker.diag.items().is_empty() {
+        check_ownership(program, &checker.info, &checker.types, &mut checker.diag);
+    }
+    (checker.names.unwrap_or_default(), checker.diag.items())
+}
+
 fn check_program_with_bodies(program: &Program, check_bodies: bool) -> (Info, Vec<Diagnostic>) {
     let mut checker = Checker::new();
     checker.check_program(program, check_bodies);
+    if check_bodies && checker.diag.items().is_empty() {
+        check_ownership(program, &checker.info, &checker.types, &mut checker.diag);
+    }
     (checker.info, checker.diag.items())
 }
 
 struct Checker {
+    interface_uses: BTreeMap<Type, BTreeSet<Type>>,
+    spawn_boundaries: Vec<(crate::token::Position, String, Type)>,
     diag: List,
     functions: BTreeMap<String, Signature>,
     function_signatures: BTreeMap<String, Signature>,
@@ -151,6 +196,8 @@ struct Checker {
     enum_decls: BTreeMap<String, EnumDecl>,
     current: Option<FunctionContext>,
     info: Info,
+    types: ExpressionTypes,
+    names: Option<NameTypes>,
 }
 
 #[derive(Clone, Debug)]
@@ -187,6 +234,8 @@ struct TaskShareSafetyViolation {
     path: Vec<String>,
     type_: Type,
     resource: bool,
+    /// The type with shared state behind an interface.
+    implementer: Option<Type>,
 }
 
 impl TaskShareSafetyViolation {
@@ -195,6 +244,7 @@ impl TaskShareSafetyViolation {
             path: Vec::new(),
             type_: type_.into(),
             resource: false,
+            implementer: None,
         }
     }
 
@@ -203,6 +253,7 @@ impl TaskShareSafetyViolation {
             path: Vec::new(),
             type_: type_.into(),
             resource: true,
+            implementer: None,
         }
     }
 
@@ -212,6 +263,17 @@ impl TaskShareSafetyViolation {
     }
 
     fn describe(&self) -> String {
+        match &self.implementer {
+            Some(implementer) => format!(
+                "{}, because {:?} can have state that a copy does not share",
+                self.describe_type(),
+                diagnostic_type_name(implementer)
+            ),
+            None => self.describe_type(),
+        }
+    }
+
+    fn describe_type(&self) -> String {
         let type_name = diagnostic_type_name(&self.type_);
         if self.path.is_empty() {
             if self.resource {
@@ -240,6 +302,10 @@ impl Checker {
             enum_decls: BTreeMap::new(),
             current: None,
             info: Info::default(),
+            types: ExpressionTypes::new(),
+            names: None,
+            interface_uses: BTreeMap::new(),
+            spawn_boundaries: Vec::new(),
         }
     }
 
@@ -260,6 +326,7 @@ impl Checker {
         if check_bodies {
             self.check_function_bodies(program);
         }
+        self.check_spawn_boundaries();
         self.assign_error_codes();
     }
 
@@ -455,6 +522,7 @@ impl Checker {
                 let mut method_info = InterfaceMethodInfo {
                     name: method.name.clone(),
                     params: Vec::new(),
+                    moved: Vec::new(),
                     return_type,
                     errorable: method.return_is_bang,
                 };
@@ -477,6 +545,7 @@ impl Checker {
                         break;
                     }
                     method_info.params.push(param_type);
+                    method_info.moved.push(param.moved);
                 }
                 if valid {
                     info.methods.push(method_info);
@@ -592,6 +661,7 @@ impl Checker {
                 method: false,
                 receiver: String::new(),
                 params: Vec::new(),
+                moved: Vec::new(),
                 return_type: self.resolve_type_ref(&function.return_type),
                 errorable: function.return_is_bang,
                 builtin: false,
@@ -622,6 +692,7 @@ impl Checker {
                 sig.full_name = method_full_name(&receiver_type, &function.name);
                 sig.package = package_for_method_receiver(&receiver_type);
                 sig.params.push(receiver_type.clone());
+                sig.moved.push(receiver.moved);
             } else if self.functions.contains_key(&function.name) {
                 self.diag.add(
                     function.name_pos.clone(),
@@ -661,6 +732,7 @@ impl Checker {
                     continue;
                 }
                 sig.params.push(param_type);
+                sig.moved.push(param.moved);
             }
             if !valid_params {
                 continue;
@@ -904,7 +976,20 @@ impl Checker {
             );
             return;
         }
+        self.name_local(&stmt.name_pos, &value.base);
         self.bind_local(&stmt.name, value.base);
+    }
+
+    fn name_local(&mut self, pos: &Position, type_: &str) {
+        if let Some(names) = &mut self.names {
+            names.locals.insert(pos.clone(), type_.to_string());
+        }
+    }
+
+    fn name_receiver(&mut self, pos: &Position, type_: &str) {
+        if let Some(names) = &mut self.names {
+            names.receivers.insert(pos.clone(), type_.to_string());
+        }
     }
 
     fn check_var(&mut self, stmt: &VarStmt) {
@@ -1126,6 +1211,12 @@ impl Checker {
             self.diag.add(value_expr.pos(), "return requires a value");
             return;
         }
+        if signature.errorable
+            && (value.base == TYPE_ERROR
+                || parse_errorable_type(&value.base).as_ref() == Some(&signature.return_type))
+        {
+            return;
+        }
         value = self.coerce_value(value_expr, value, &signature.return_type);
         if value.base != signature.return_type {
             self.diag.add(
@@ -1195,6 +1286,7 @@ impl Checker {
                 }
                 (false, false, false) => {
                     self.push_scope();
+                    self.name_local(&arm.bind_name_pos, &enum_case.payload_type);
                     self.bind_local(&arm.bind_name, enum_case.payload_type.clone());
                     self.check_block_in_current_scope(&arm.body);
                     self.pop_scope();
@@ -1238,6 +1330,17 @@ impl Checker {
     }
 
     fn check_expression(&mut self, expr: &Expression) -> ExprType {
+        let type_ = self.check_expression_type(expr);
+        let recorded = if type_.errorable {
+            format!("!{}", type_.base)
+        } else {
+            type_.base.clone()
+        };
+        self.types.insert(expr, recorded);
+        type_
+    }
+
+    fn check_expression_type(&mut self, expr: &Expression) -> ExprType {
         match expr {
             Expression::Ident(expr) => match self.lookup_local(&expr.name) {
                 Some(binding) => {
@@ -1246,6 +1349,8 @@ impl Checker {
                     }
                     ExprType::plain(binding.type_)
                 }
+                // The rejected `provide` binding was already reported.
+                None if expr.name.starts_with(SERVICE_LOCAL_PREFIX) => ExprType::invalid(),
                 None => {
                     self.diag.add(
                         expr.name_pos.clone(),
@@ -1467,7 +1572,7 @@ impl Checker {
             Kind::Plus if left.base == TYPE_STR && right.base == TYPE_STR => {
                 ExprType::plain(TYPE_STR)
             }
-            Kind::Plus | Kind::Minus | Kind::Star | Kind::Slash | Kind::Percent => {
+            operator if is_arithmetic_op(operator) => {
                 match self.coerce_binary_integers(&binary.left, left, &binary.right, right) {
                     Some(result) => ExprType::plain(result),
                     None => {
@@ -1518,11 +1623,17 @@ impl Checker {
                             binary.op_pos.clone(),
                             "comparison operands must have the same type",
                         );
-                    } else {
+                    } else if self.info.enums[&left.base]
+                        .cases
+                        .iter()
+                        .any(|case| !case.fields.is_empty())
+                    {
                         self.diag.add(
                             binary.op_pos.clone(),
-                            "comparison is not supported for enum values in v0.4",
+                            "comparison is not supported for enums with payloads; use match",
                         );
+                    } else {
+                        return ExprType::plain(TYPE_BOOL);
                     }
                     return ExprType::invalid();
                 }
@@ -1598,6 +1709,7 @@ impl Checker {
         }
 
         let inner = self.check_expression(&selector.inner);
+        self.name_receiver(&selector.name_pos, &inner.base);
         if inner.errorable {
             self.diag.add(
                 selector.dot_pos.clone(),
@@ -2023,6 +2135,7 @@ impl Checker {
                     method: false,
                     receiver: String::new(),
                     params: function_type.params,
+                    moved: Vec::new(),
                     return_type: function_type.return_type,
                     errorable: function_type.errorable,
                     builtin: false,
@@ -2124,6 +2237,7 @@ impl Checker {
                 method: false,
                 receiver: String::new(),
                 params: function_type.params,
+                moved: Vec::new(),
                 return_type: function_type.return_type,
                 errorable: function_type.errorable,
                 builtin: false,
@@ -2314,23 +2428,65 @@ impl Checker {
         }
     }
 
+    /// The check runs after all bodies, because it depends on every type that the
+    /// program uses as an interface.
     fn check_spawn_boundary_type(
         &mut self,
         position: crate::token::Position,
         boundary: String,
         type_: &str,
     ) {
-        let mut visiting = BTreeSet::new();
-        let Some(violation) = self.task_share_safety_violation(type_, &mut visiting) else {
-            return;
-        };
-        self.diag.add(
-            position,
-            format!(
-                "{boundary} cannot cross a task boundary: {}",
-                violation.describe()
-            ),
-        );
+        self.spawn_boundaries
+            .push((position, boundary, type_.to_string()));
+    }
+
+    fn check_spawn_boundaries(&mut self) {
+        for (position, boundary, type_) in std::mem::take(&mut self.spawn_boundaries) {
+            let mut visiting = BTreeSet::new();
+            if let Some(violation) = self.task_share_safety_violation(&type_, &mut visiting) {
+                self.diag.add(
+                    position,
+                    format!(
+                        "{boundary} cannot cross a task boundary: {}",
+                        violation.describe()
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Tells whether a copy of a value acts exactly like the value.
+    fn is_plain_value(&self, type_: &str, visiting: &mut BTreeSet<Type>) -> bool {
+        if matches!(
+            type_,
+            TYPE_BOOL | TYPE_I32 | TYPE_I64 | TYPE_STR | TYPE_ERROR
+        ) {
+            return true;
+        }
+        if let Some(element) = parse_chan_type(type_) {
+            return self
+                .task_share_safety_violation(&element, &mut BTreeSet::new())
+                .is_none();
+        }
+        if let Some((_, element)) = parse_array_type(type_) {
+            return self.is_plain_value(&element, visiting);
+        }
+        if !visiting.insert(type_.to_string()) {
+            return true;
+        }
+        if let Some(info) = self.info.structs.get(type_) {
+            return !info.resource
+                && info
+                    .fields
+                    .iter()
+                    .all(|field| self.is_plain_value(&field.type_, visiting));
+        }
+        self.info.enums.get(type_).is_some_and(|info| {
+            info.cases
+                .iter()
+                .flat_map(|case| &case.fields)
+                .all(|field| self.is_plain_value(&field.type_, visiting))
+        })
     }
 
     fn task_share_safety_violation(
@@ -2355,13 +2511,37 @@ impl Checker {
                 .task_share_safety_violation(&inner, visiting)
                 .map(|violation| violation.prepend("error value"));
         }
-        if parse_pointer_type(type_).is_some()
-            || parse_slice_type(type_).is_some()
-            || parse_map_type(type_).is_some()
-            || parse_function_type(type_).is_some()
-            || self.info.interfaces.contains_key(type_)
-        {
+        // A task owns its arguments, so memory behind them has one owner. A
+        // function value can hide a resource.
+        if parse_function_type(type_).is_some() {
             return Some(TaskShareSafetyViolation::disallowed(type_));
+        }
+        if self.info.interfaces.contains_key(type_) {
+            let implementer = self
+                .interface_uses
+                .get(type_)
+                .into_iter()
+                .flatten()
+                .find(|implementer| !self.is_plain_value(implementer, &mut BTreeSet::new()))?;
+            return Some(TaskShareSafetyViolation {
+                implementer: Some(implementer.clone()),
+                ..TaskShareSafetyViolation::disallowed(type_)
+            });
+        }
+        if let Some(target) = parse_pointer_type(type_) {
+            return self
+                .task_share_safety_violation(&target, visiting)
+                .map(|violation| violation.prepend("pointer target"));
+        }
+        if let Some(element) = parse_slice_type(type_) {
+            return self
+                .task_share_safety_violation(&element, visiting)
+                .map(|violation| violation.prepend("slice element"));
+        }
+        if let Some((_, value)) = parse_map_type(type_) {
+            return self
+                .task_share_safety_violation(&value, visiting)
+                .map(|violation| violation.prepend("map value"));
         }
         if let Some(elem_type) = parse_chan_type(type_) {
             return self
@@ -2459,6 +2639,7 @@ impl Checker {
             method: false,
             receiver: String::new(),
             params: params.clone(),
+            moved: Vec::new(),
             return_type: return_type.clone(),
             errorable: literal.return_is_bang,
             builtin: false,
@@ -2542,6 +2723,7 @@ impl Checker {
 
     fn check_selector_call(&mut self, selector: &SelectorExpr, call: &CallExpr) -> ExprType {
         let receiver = self.check_expression(&selector.inner);
+        self.name_receiver(&selector.name_pos, &receiver.base);
         if receiver.errorable {
             self.diag.add(
                 selector.dot_pos.clone(),
@@ -2573,6 +2755,9 @@ impl Checker {
                 receiver: receiver.base.clone(),
                 params: std::iter::once(receiver.base.clone())
                     .chain(method.params.iter().cloned())
+                    .collect(),
+                moved: std::iter::once(false)
+                    .chain(method.moved.iter().copied())
                     .collect(),
                 return_type: method.return_type.clone(),
                 errorable: method.errorable,
@@ -2702,7 +2887,7 @@ impl Checker {
                 }
                 Some(ExprType::plain(TYPE_I32))
             }
-            "to_str" => {
+            "to_str" | INTERPOLATE_BUILTIN | SHOW_BUILTIN => {
                 self.require_arg_count(name, name_pos, call, 1)?;
                 let mut arg = self.check_expression(&call.args[0]);
                 if arg.errorable {
@@ -2715,10 +2900,12 @@ impl Checker {
                 if arg.base == TYPE_UNTYPED_INT {
                     arg = self.coerce_value(&call.args[0], arg, TYPE_I32);
                 }
-                if !matches!(
-                    arg.base.as_str(),
-                    TYPE_I32 | TYPE_I64 | TYPE_BOOL | TYPE_STR | TYPE_ERROR
-                ) {
+                if name != SHOW_BUILTIN
+                    && !matches!(
+                        arg.base.as_str(),
+                        TYPE_I32 | TYPE_I64 | TYPE_BOOL | TYPE_STR | TYPE_ERROR
+                    )
+                {
                     self.diag.add(
                         call.args[0].pos(),
                         "to_str requires an i32, i64, bool, str, or error argument",
@@ -2726,6 +2913,21 @@ impl Checker {
                     return Some(ExprType::invalid());
                 }
                 Some(ExprType::plain(TYPE_STR))
+            }
+            "clone" => {
+                self.require_arg_count(name, name_pos, call, 1)?;
+                let value = self.check_expression(&call.args[0]);
+                if value.base == TYPE_INVALID {
+                    return Some(ExprType::invalid());
+                }
+                if value.errorable
+                    || matches!(value.base.as_str(), TYPE_VOID | TYPE_NORETURN | TYPE_NIL)
+                {
+                    self.diag
+                        .add(call.args[0].pos(), "clone requires a plain value");
+                    return Some(ExprType::invalid());
+                }
+                Some(value)
             }
             "append" => {
                 self.require_arg_count(name, name_pos, call, 2)?;
@@ -3125,10 +3327,17 @@ impl Checker {
             );
             return Some(TYPE_INVALID.to_string());
         }
+        self.types.insert(target, value_type.clone());
         Some(value_type)
     }
 
     fn check_addressable_expr(&mut self, expr: &Expression, allow_composite_literal: bool) -> Type {
+        let type_ = self.check_addressable_type(expr, allow_composite_literal);
+        self.types.insert(expr, type_.clone());
+        type_
+    }
+
+    fn check_addressable_type(&mut self, expr: &Expression, allow_composite_literal: bool) -> Type {
         match expr {
             Expression::Ident(expr) => match self.lookup_local(&expr.name) {
                 Some(binding) => {
@@ -3258,7 +3467,13 @@ impl Checker {
                 return expr_type;
             }
             match self.satisfies_interface(&expr_type.base, target) {
-                Ok(true) => return ExprType::plain(target.to_string()),
+                Ok(true) => {
+                    self.interface_uses
+                        .entry(target.to_string())
+                        .or_default()
+                        .insert(expr_type.base);
+                    return ExprType::plain(target.to_string());
+                }
                 Ok(false) => {}
                 Err(message) => {
                     self.diag.add(expr.pos(), message);
@@ -3566,6 +3781,9 @@ impl Checker {
                 || sig.errorable != method.errorable
                 || sig.params.len() != method.params.len() + 1
                 || sig.params.iter().skip(1).ne(method.params.iter())
+                // A call through an interface borrows the receiver.
+                || sig.takes(0)
+                || sig.moved.iter().skip(1).ne(method.moved.iter())
             {
                 return Err(format!(
                     "method {:?} on {:?} does not match interface {:?}",
@@ -3960,7 +4178,7 @@ impl Checker {
     }
 }
 
-fn builtin_functions() -> BTreeMap<String, Signature> {
+pub(crate) fn builtin_functions() -> BTreeMap<String, Signature> {
     [
         ("print", vec![TYPE_STR], TYPE_VOID, false),
         ("panic", vec![TYPE_STR], TYPE_NORETURN, false),
@@ -3974,6 +4192,7 @@ fn builtin_functions() -> BTreeMap<String, Signature> {
         ("has", vec![TYPE_INVALID, TYPE_INVALID], TYPE_BOOL, false),
         ("delete", vec![TYPE_INVALID, TYPE_INVALID], TYPE_VOID, false),
         ("keys", vec![TYPE_INVALID], TYPE_INVALID, false),
+        ("clone", vec![TYPE_INVALID], TYPE_INVALID, false),
         ("chr", vec![TYPE_I32], TYPE_STR, false),
         ("i32_to_i64", vec![TYPE_I32], TYPE_I64, false),
         ("i64_to_i32", vec![TYPE_I64], TYPE_I32, false),
@@ -3992,6 +4211,8 @@ fn builtin_functions() -> BTreeMap<String, Signature> {
         ("chan_recv", vec![TYPE_INVALID], TYPE_INVALID, true),
         ("chan_close", vec![TYPE_INVALID], TYPE_VOID, false),
         ("to_str", vec![TYPE_INVALID], TYPE_STR, false),
+        (INTERPOLATE_BUILTIN, vec![TYPE_INVALID], TYPE_STR, false),
+        (SHOW_BUILTIN, vec![TYPE_INVALID], TYPE_STR, false),
     ]
     .into_iter()
     .map(|(name, params, return_type, errorable)| {
@@ -4004,6 +4225,7 @@ fn builtin_functions() -> BTreeMap<String, Signature> {
                 method: false,
                 receiver: String::new(),
                 params: params.into_iter().map(ToString::to_string).collect(),
+                moved: Vec::new(),
                 return_type: return_type.to_string(),
                 errorable,
                 builtin: true,
@@ -4038,7 +4260,7 @@ fn is_pointer_type(type_: &str) -> bool {
     parse_pointer_type(type_).is_some()
 }
 
-fn parse_pointer_type(type_: &str) -> Option<Type> {
+pub(crate) fn parse_pointer_type(type_: &str) -> Option<Type> {
     type_.strip_prefix('*').map(ToString::to_string)
 }
 
@@ -4046,11 +4268,11 @@ fn parse_errorable_type(type_: &str) -> Option<Type> {
     type_.strip_prefix('!').map(ToString::to_string)
 }
 
-fn parse_slice_type(type_: &str) -> Option<Type> {
+pub(crate) fn parse_slice_type(type_: &str) -> Option<Type> {
     type_.strip_prefix("[]").map(ToString::to_string)
 }
 
-fn parse_chan_type(type_: &str) -> Option<Type> {
+pub(crate) fn parse_chan_type(type_: &str) -> Option<Type> {
     let elem = type_.strip_prefix("chan[")?.strip_suffix(']')?;
     if elem.is_empty() {
         return None;
@@ -4058,7 +4280,7 @@ fn parse_chan_type(type_: &str) -> Option<Type> {
     Some(elem.to_string())
 }
 
-fn parse_array_type(type_: &str) -> Option<(usize, Type)> {
+pub(crate) fn parse_array_type(type_: &str) -> Option<(usize, Type)> {
     let rest = type_.strip_prefix('[')?;
     let end = rest.find(']')?;
     let len = rest[..end].parse::<usize>().ok()?;
@@ -4069,7 +4291,7 @@ fn parse_array_type(type_: &str) -> Option<(usize, Type)> {
     Some((len, elem))
 }
 
-fn parse_map_type(type_: &str) -> Option<(Type, Type)> {
+pub(crate) fn parse_map_type(type_: &str) -> Option<(Type, Type)> {
     let rest = type_.strip_prefix("map[")?;
     let mut depth = 0usize;
     for (idx, ch) in rest.char_indices() {
@@ -4091,13 +4313,13 @@ fn parse_map_type(type_: &str) -> Option<(Type, Type)> {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct FunctionType {
-    params: Vec<Type>,
-    return_type: Type,
-    errorable: bool,
+pub(crate) struct FunctionType {
+    pub(crate) params: Vec<Type>,
+    pub(crate) return_type: Type,
+    pub(crate) errorable: bool,
 }
 
-fn parse_function_type(type_: &str) -> Option<FunctionType> {
+pub(crate) fn parse_function_type(type_: &str) -> Option<FunctionType> {
     let rest = type_.strip_prefix("fn(")?;
     let close = find_matching_paren(rest)?;
     let params_text = &rest[..close];
@@ -4319,6 +4541,17 @@ pub(crate) fn const_integer_expression(expr: &Expression) -> Option<i64> {
                 Kind::Star => left.checked_mul(right),
                 Kind::Slash if right != 0 => left.checked_div(right),
                 Kind::Percent if right != 0 => left.checked_rem(right),
+                Kind::Amp => Some(left & right),
+                Kind::Pipe => Some(left | right),
+                Kind::Caret => Some(left ^ right),
+                Kind::ShiftLeft => {
+                    let shifted = left.checked_shl(u32::try_from(right).ok()?)?;
+                    (shifted >> right == left).then_some(shifted)
+                }
+                Kind::ShiftRight => left.checked_shr(u32::try_from(right).ok()?),
+                Kind::ShiftRightLogical if left >= 0 => {
+                    left.checked_shr(u32::try_from(right).ok()?)
+                }
                 _ => None,
             }
         }
@@ -4333,12 +4566,7 @@ pub(crate) fn is_untyped_integer_expression(expr: &Expression) -> bool {
         Expression::Unary(expr) if expr.operator == Kind::Minus => {
             is_untyped_integer_expression(&expr.inner)
         }
-        Expression::Binary(expr)
-            if matches!(
-                expr.operator,
-                Kind::Plus | Kind::Minus | Kind::Star | Kind::Slash | Kind::Percent
-            ) =>
-        {
+        Expression::Binary(expr) if is_arithmetic_op(expr.operator) => {
             is_untyped_integer_expression(&expr.left) && is_untyped_integer_expression(&expr.right)
         }
         _ => false,
@@ -4374,12 +4602,7 @@ fn int_expression_operands_fit(expr: &Expression, target: &str) -> bool {
         Expression::Unary(expr) if expr.operator == Kind::Minus => {
             int_expression_operands_fit(&expr.inner, target)
         }
-        Expression::Binary(expr)
-            if matches!(
-                expr.operator,
-                Kind::Plus | Kind::Minus | Kind::Star | Kind::Slash | Kind::Percent
-            ) =>
-        {
+        Expression::Binary(expr) if is_arithmetic_op(expr.operator) => {
             int_expression_operands_fit(&expr.left, target)
                 && int_expression_operands_fit(&expr.right, target)
         }
@@ -5422,54 +5645,52 @@ interface Reader {
 
 struct ReaderImpl {
     value i32
+    seen []i32
 }
 
 fn (reader ReaderImpl) read() i32 {
     return reader.value
 }
 
-struct WithSlice {
-    items []i32
+struct WithCallback {
+    run fn() void
 }
 
 enum Choice {
     Safe { value i32 }
-    Unsafe { values map[str]i32 }
+    Unsafe { run fn() void }
 }
 
 struct Box[T] {
     value T
 }
 
-fn take_pointer(value *i32) void { return }
-fn take_slice(value []i32) void { return }
-fn take_map(value map[str]i32) void { return }
+fn take_pointer(value *fn() void) void { return }
+fn take_slice(value []fn() void) void { return }
+fn take_map(value map[str]Reader) void { return }
 fn take_interface(value Reader) void { return }
 fn take_function(value fn() void) void { return }
-fn take_array(value [1][]i32) void { return }
-fn take_struct(value WithSlice) void { return }
+fn take_array(value [1]Reader) void { return }
+fn take_struct(value WithCallback) void { return }
 fn take_enum(value Choice) void { return }
-fn take_box(value Box[map[str]i32]) void { return }
-fn take_channel(value chan[WithSlice]) void { return }
+fn take_box(value Box[Reader]) void { return }
+fn take_channel(value chan[WithCallback]) void { return }
 
 fn main() i32 {
-    number := 1
-    items := []i32{1}
-    lookup := map[str]i32{"a": 1}
     callback := fn() void { return }
-    reader := ReaderImpl{value: 1}
-    channel := chan_new[WithSlice](1)
+    reader := ReaderImpl{value: 1, seen: []i32{}}
+    channel := chan_new[WithCallback](1)
 
     taskgroup []void {
-        spawn take_pointer(&number)
-        spawn take_slice(items)
-        spawn take_map(lookup)
+        spawn take_pointer(&callback)
+        spawn take_slice([]fn() void{callback})
+        spawn take_map(map[str]Reader{"a": reader})
         spawn take_interface(reader)
         spawn take_function(callback)
-        spawn take_array([1][]i32{items})
-        spawn take_struct(WithSlice{items: items})
+        spawn take_array([1]Reader{reader})
+        spawn take_struct(WithCallback{run: callback})
         spawn take_enum(Choice.Safe{value: 1})
-        spawn take_box(Box[map[str]i32]{value: lookup})
+        spawn take_box(Box[Reader]{value: reader})
         spawn take_channel(channel)
     }
 
@@ -5493,19 +5714,19 @@ fn main() i32 {
         );
         assert_has(
             &diagnostics,
-            "spawn argument 1 cannot cross a task boundary: type \"*i32\" is not share-safe",
+            "spawn argument 1 cannot cross a task boundary: pointer target has non-share-safe type \"fn() void\"",
         );
         assert_has(
             &diagnostics,
-            "spawn argument 1 cannot cross a task boundary: type \"[]i32\" is not share-safe",
+            "spawn argument 1 cannot cross a task boundary: slice element has non-share-safe type \"fn() void\"",
         );
         assert_has(
             &diagnostics,
-            "spawn argument 1 cannot cross a task boundary: type \"map[str]i32\" is not share-safe",
+            "spawn argument 1 cannot cross a task boundary: map value has non-share-safe type \"Reader\", because \"ReaderImpl\" can have state that a copy does not share",
         );
         assert_has(
             &diagnostics,
-            "spawn argument 1 cannot cross a task boundary: type \"Reader\" is not share-safe",
+            "spawn argument 1 cannot cross a task boundary: type \"Reader\" is not share-safe, because \"ReaderImpl\" can have state that a copy does not share",
         );
         assert_has(
             &diagnostics,
@@ -5513,23 +5734,23 @@ fn main() i32 {
         );
         assert_has(
             &diagnostics,
-            "spawn argument 1 cannot cross a task boundary: array element has non-share-safe type \"[]i32\"",
+            "spawn argument 1 cannot cross a task boundary: array element has non-share-safe type \"Reader\", because \"ReaderImpl\" can have state that a copy does not share",
         );
         assert_has(
             &diagnostics,
-            "spawn argument 1 cannot cross a task boundary: field \"items\" has non-share-safe type \"[]i32\"",
+            "spawn argument 1 cannot cross a task boundary: field \"run\" has non-share-safe type \"fn() void\"",
         );
         assert_has(
             &diagnostics,
-            "spawn argument 1 cannot cross a task boundary: enum case \"Unsafe\" -> field \"values\" has non-share-safe type \"map[str]i32\"",
+            "spawn argument 1 cannot cross a task boundary: enum case \"Unsafe\" -> field \"run\" has non-share-safe type \"fn() void\"",
         );
         assert_has(
             &diagnostics,
-            "spawn argument 1 cannot cross a task boundary: field \"value\" has non-share-safe type \"map[str]i32\"",
+            "spawn argument 1 cannot cross a task boundary: field \"value\" has non-share-safe type \"Reader\", because \"ReaderImpl\" can have state that a copy does not share",
         );
         assert_has(
             &diagnostics,
-            "spawn argument 1 cannot cross a task boundary: channel element -> field \"items\" has non-share-safe type \"[]i32\"",
+            "spawn argument 1 cannot cross a task boundary: channel element -> field \"run\" has non-share-safe type \"fn() void\"",
         );
     }
 
@@ -5551,7 +5772,7 @@ fn launch[T](value T) i32 {
 
 fn main() i32 {
     safe := launch[i32](1)
-    unsafe := launch[[]i32]([]i32{1})
+    unsafe := launch[fn() void](fn() void { return })
     return safe + unsafe
 }
 "#,
@@ -5563,7 +5784,7 @@ fn main() i32 {
 
         assert_has(
             &diagnostics,
-            "spawned closure capture \"value\" cannot cross a task boundary: type \"[]i32\" is not share-safe",
+            "spawned closure capture \"value\" cannot cross a task boundary: type \"fn() void\" is not share-safe",
         );
         let mut capture_types = info
             .function_literals
@@ -5573,7 +5794,7 @@ fn main() i32 {
             .map(|capture| capture.type_.as_str())
             .collect::<Vec<_>>();
         capture_types.sort_unstable();
-        assert_eq!(capture_types, vec!["[]i32", "i32"]);
+        assert_eq!(capture_types, vec!["fn() void", "i32"]);
     }
 
     #[test]
@@ -5591,7 +5812,7 @@ fn (worker Worker) run() i32 {
 }
 
 fn main() i32 {
-    items := []i32{1}
+    items := []fn() i32{}
     callable := fn(value i32) i32 {
         return value
     }
@@ -5603,14 +5824,14 @@ fn main() i32 {
 
     captured := taskgroup []i32 {
         spawn fn() i32 {
-            return items[0]
+            return items[0]()
         }()
     }
 
     nested_capture := taskgroup []i32 {
         spawn fn() i32 {
             read := fn() i32 {
-                return items[0]
+                return items[0]()
             }
             return read()
         }()
@@ -5643,7 +5864,7 @@ fn main() i32 {
 
         assert_has(
             &diagnostics,
-            "spawned closure capture \"items\" cannot cross a task boundary: type \"[]i32\" is not share-safe",
+            "spawned closure capture \"items\" cannot cross a task boundary: slice element has non-share-safe type \"fn() i32\"",
         );
         assert_eq!(
             diagnostics
@@ -5962,18 +6183,18 @@ fn main() i32 {
     }
 
     #[test]
-    fn rejects_enum_equality_with_stable_diagnostic() {
+    fn rejects_equality_of_enums_with_payloads() {
         let program = parse_ok(
             r#"
 package main
 
-enum TokenKind {
-    Ident
-    Int
+enum Token {
+    Ident { name str }
+    End
 }
 
 fn main() i32 {
-    ok := TokenKind.Ident == TokenKind.Int
+    ok := Token.End == Token.End
     return 0
 }
 "#,
@@ -5982,7 +6203,7 @@ fn main() i32 {
         let (_info, diagnostics) = check_program(&program);
         assert_has(
             &diagnostics,
-            "comparison is not supported for enum values in v0.4",
+            "comparison is not supported for enums with payloads; use match",
         );
     }
 

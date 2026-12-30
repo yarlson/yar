@@ -61,18 +61,17 @@ Status: accepted
 Local handling is supported as front-end sugar over explicit error checks and
 control flow.
 
-### Spawn boundaries require share-safe values
+### Tasks own their inputs
 
 Status: accepted
 
-Each `spawn` starts a native thread with shallow copies of its arguments and
-inline-literal captures. The checker therefore permits only transitively
-share-safe inputs: scalars, strings, errors, errorable values and channels with
-share-safe payloads, and aggregates composed entirely from share-safe values.
-Pointers, slices, maps, interfaces, functions, and file resource structs cannot
-cross the boundary. Typed `net.Conn` and `net.Listener` values are deliberate
-share-safe resource references. Results are exempt because the parent observes
-them only after join.
+Each `spawn` starts a native thread, and its arguments and captures move into
+that task. The ownership check therefore prevents two tasks from sharing a slice,
+map, or pointer. Strings and channels are shared by atomic count. Function
+values and file resources stay out, because they can hide a handle that two tasks
+would use. An interface value crosses only when each type behind it has plain
+values and channels, so that the copy for the task acts like the original. Results are exempt because the parent observes them
+only after the join.
 
 Spawn targets are limited to named functions and immediately called inline
 function literals so the checker can validate the complete boundary. Bare
@@ -162,33 +161,37 @@ operational boundaries. This file records locked decisions. Proposals preserve
 design history and may contain explicitly labeled deferred or superseded work;
 they do not override the implemented reference or current architecture.
 
-### Heap memory is runtime-managed
+### Memory has one owner and no collector
 
 Status: accepted
 
-Heap-backed features must use one runtime-managed memory model: user code does
-not manually free storage, and allocation failure is an unrecoverable runtime
-failure rather than part of the ordinary `error` model.
+Every value has one owner, and the compiler emits the code that frees it. User
+code never frees storage, and allocation failure is an unrecoverable runtime
+failure rather than part of the ordinary `error` model. This replaces the
+runtime collector: programs have no collection pauses and free memory at
+known points. The cost is that programs state when they keep or copy a value.
 
-### Garbage collection stays runtime-only
-
-Status: accepted
-
-YAR may reclaim unreachable heap-backed storage, but collection remains a
-runtime concern rather than a user-visible language feature. There is no
-`gc()` builtin, no manual `free`, and no source-level promise about exact
-collection timing.
-
-### The collector traces heaps precisely and stacks conservatively
+### Parameters borrow unless they say `move`
 
 Status: accepted
 
-Codegen passes each allocation's pointer layout, so the runtime traces heap
-objects precisely and never scans pointer-free data. Thread stacks stay
-conservative, which keeps code generation free of stack maps and GC-aware
-calling conventions, and in turn keeps the collector non-moving. Every thread
-running Yar code stops at allocation, function-entry, loop, or
-blocking-operation safepoints, so collection continues while tasks run.
+Most functions only read their arguments, so the common case needs no syntax.
+Results are always owned, so no signature needs a lifetime.
+
+### Views are checked by use, not by scope
+
+Status: accepted
+
+A change to an owner makes its views stale, and only a later use of a stale view
+is an error. This accepts more programs than a rule that locks the owner while a
+view exists, and the message can name both lines.
+
+### Strings and channels count their owners
+
+Status: accepted
+
+Text is immutable and channels synchronize their contents, so sharing them is
+safe. An atomic count lets both copy freely between locals and tasks.
 
 ### Boolean operators are short-circuiting
 
@@ -431,8 +434,8 @@ Status: accepted
 The compiler embeds a standard library written in Yar. Its packages use the
 reserved import paths `std/strings`, `std/utf8`, `std/conv`, `std/sort`,
 `std/path`, `std/fs`, `std/io`, `std/process`, `std/env`, `std/stdio`,
-`std/net`, `std/http`, `std/url`, `std/json`, `std/time`, and
-`std/testing`. Direct and stdlib-internal imports
+`std/net`, `std/http`, `std/url`, `std/json`, `std/sql`, `std/crypto`,
+`std/time`, and `std/testing`. Direct and stdlib-internal imports
 resolve only to the embedded stdlib origin and cannot be shadowed by project or
 dependency sources.
 
@@ -446,7 +449,8 @@ cancellation, logging, and error policy. Each served connection incrementally
 parses one strict HTTP/1.1 request under explicit byte limits and fixed
 deadlines, writes one validated response, and closes. The package supports
 bounded `Content-Length` and chunked bodies while rejecting ambiguous framing
-and response splitting. HTTP clients, TLS, keep-alive, and streaming bodies
+and response splitting. The client uses the same limits and parsers, and
+for `https` it always verifies the certificate. Keep-alive and streaming bodies
 require separate designs.
 
 ### HTTP routing is declarative and strict
@@ -566,6 +570,26 @@ runs; raw linker arguments are not bundle surface. `YAR_RUNTIME_BUNDLE` selects
 an explicit bundle, release installations use `runtimes/<target-triple>/`, and
 host source builds reuse the same checked-in manifests with a Cargo-built
 archive. `YAR_RUNTIME_ARCHIVE` is rejected with migration guidance.
+
+---
+
+### Tests, services, race, and derives are language features
+
+Status: accepted
+
+Test blocks, `assert`, property inputs, `needs`/`provide`, `race`, string
+interpolation, and `@derive(json)` are syntax, not libraries. A library cannot
+show the source of a failed assertion, check that a service is bound, or cancel a
+losing task without extra code in every program. Each form desugars before type
+checking into functions, interfaces, taskgroups, and concatenation, so there is
+no second semantic model. The new words are contextual and stay valid names.
+
+The user chose capability over a minimal surface. This narrows the earlier rule
+that the language earns new surface slowly. Derives are a closed set owned by the
+compiler. User-defined macros stay out.
+
+Cancellation is cooperative. The runtime wakes blocking operations with an
+error and never stops a thread. Race losers are always joined.
 
 ---
 

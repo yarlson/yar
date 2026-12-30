@@ -24,16 +24,21 @@ fn checksum(list *Node) i32 {
 	return total
 }
 
+fn index_labels(list *Node) map[str]i32 {
+	index := map[str]i32{}
+	node := list
+	for node != nil {
+		index[node.label] = node.value
+		node = node.next
+	}
+	return index
+}
+
 fn produce(id i32, out chan[str], rounds i32) i32 {
 	total := 0
 	for round := 0; round < rounds; round = round + 1 {
 		list := build(id, 200)
-		index := map[str]i32{}
-		node := list
-		for node != nil {
-			index[node.label] = node.value
-			node = node.next
-		}
+		index := index_labels(list)
 		parts := []str{}
 		for k := 0; k < 20; k = k + 1 {
 			parts = append(parts, to_str(k * id))

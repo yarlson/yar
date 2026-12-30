@@ -9,13 +9,14 @@ use crate::{
     checker::{Info, check_program},
     codegen::{CodegenError, emit_llvm_with_options},
     diag::{Diagnostic, List},
+    fingerprint::Module,
     lower::lower_package_graph,
     mono::monomorphize_program,
     package::{LoadError, load_package_graph_with_root},
     parser::parse_file,
 };
 
-const TESTING_IMPORT_PATH: &str = "std/testing";
+pub(crate) const TESTING_IMPORT_PATH: &str = "std/testing";
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CompileOptions {
@@ -105,12 +106,41 @@ pub fn check_path(
     Ok(check_graph(&graph))
 }
 
-pub fn compile_test_path(
+/// Checks the entry package including its tests, which builds omit.
+pub fn check_path_with_tests(
     path: impl AsRef<Path>,
-    options: &CompileOptions,
-) -> Result<(Option<Unit>, Vec<Diagnostic>), CompileError> {
-    let (mut graph, diagnostics) =
-        load_package_graph_with_root(path, options.project_root.as_deref(), true)?;
+    project_root: Option<&Path>,
+) -> Result<(Option<CheckedProgram>, Vec<Diagnostic>), LoadError> {
+    let (mut graph, diagnostics) = load_package_graph_with_root(path, project_root, true)?;
+    if !diagnostics.is_empty() {
+        return Ok((None, diagnostics));
+    }
+    let (_, diagnostics) = discover_test_functions(&graph);
+    if !diagnostics.is_empty() {
+        return Ok((None, diagnostics));
+    }
+    let (_, diagnostics) = take_test_blocks(&mut graph);
+    if !diagnostics.is_empty() {
+        return Ok((None, diagnostics));
+    }
+
+    Ok(check_graph(&graph))
+}
+
+/// The tests of an entry package, ready to compile into a runner.
+#[derive(Clone, Debug)]
+pub struct TestProgram {
+    graph: PackageGraph,
+    tests: Vec<TestFunction>,
+    blocks: Vec<TestBlock>,
+}
+
+/// Finds the tests of the entry package.
+pub fn load_tests(
+    path: impl AsRef<Path>,
+    project_root: Option<&Path>,
+) -> Result<(Option<TestProgram>, Vec<Diagnostic>), CompileError> {
+    let (mut graph, diagnostics) = load_package_graph_with_root(path, project_root, true)?;
     if !diagnostics.is_empty() {
         return Ok((None, diagnostics));
     }
@@ -120,20 +150,86 @@ pub fn compile_test_path(
         return Ok((None, diagnostics));
     }
 
-    inject_test_runner(&mut graph, &tests)?;
-    compile_graph(&graph, options)
+    let (blocks, diagnostics) = take_test_blocks(&mut graph);
+    if !diagnostics.is_empty() {
+        return Ok((None, diagnostics));
+    }
+    if tests.is_empty() && blocks.is_empty() {
+        return Err(CompileError::Internal("no tests found".to_string()));
+    }
+
+    Ok((
+        Some(TestProgram {
+            graph,
+            tests,
+            blocks,
+        }),
+        Vec::new(),
+    ))
+}
+
+impl TestProgram {
+    /// The names of the tests in the order in which they run.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        let tests = self.tests.iter().map(|test| test.name.as_str());
+        tests.chain(self.blocks.iter().map(|block| block.name.as_str()))
+    }
+
+    /// Compiles a program that runs the tests and saves which of them passed in
+    /// `results`. A test that is `cached` is only reported.
+    pub fn compile(
+        &self,
+        target_triple: Option<&str>,
+        cached: &[bool],
+        results: &Path,
+    ) -> Result<(Option<Unit>, Vec<Diagnostic>), CompileError> {
+        let Some(results) = results.to_str() else {
+            return Err(CompileError::Internal(format!(
+                "the path {results:?} is not valid UTF-8"
+            )));
+        };
+        let mut graph = self.graph.clone();
+        inject_test_runner(&mut graph, |package| {
+            generate_test_main(package, &self.tests, &self.blocks, cached, results)
+        })?;
+        compile_graph(&graph, target_triple)
+    }
+
+    /// A fingerprint for each test, from the IR of a runner without cached
+    /// tests. Equal fingerprints mean equal results. `None` marks a test whose
+    /// result can change without a change to the program.
+    pub fn fingerprints(&self, unit: &Unit) -> Vec<Option<String>> {
+        let module = Module::parse(&unit.ir);
+        let package = self
+            .graph
+            .packages
+            .get(&self.graph.entry)
+            .map_or("", |package| package.name.as_str());
+        let tests = self.tests.iter().map(|test| {
+            module.fingerprint(&[
+                format!("yar.{package}.{}", test.name),
+                "yar.testing.new".to_string(),
+                "yar.testing.T.has_failed".to_string(),
+            ])
+        });
+        let blocks = self
+            .blocks
+            .iter()
+            .map(|block| module.fingerprint(&[format!("yar.{package}.{}_run", block.function)]));
+        tests.chain(blocks).collect()
+    }
 }
 
 fn compile_graph(
     graph: &PackageGraph,
-    options: &CompileOptions,
+    target_triple: Option<&str>,
 ) -> Result<(Option<Unit>, Vec<Diagnostic>), CompileError> {
     let (checked, diagnostics) = check_graph(graph);
     let Some(checked) = checked else {
         return Ok((None, diagnostics));
     };
 
-    let unit = checked.emit_llvm(options.target_triple.as_deref())?;
+    let unit = checked.emit_llvm(target_triple)?;
     Ok((Some(unit), diagnostics))
 }
 
@@ -163,11 +259,104 @@ fn check_graph(graph: &PackageGraph) -> (Option<CheckedProgram>, Vec<Diagnostic>
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct TestFunction {
+pub(crate) struct TestFunction {
     name: String,
 }
 
-fn discover_test_functions(graph: &PackageGraph) -> (Vec<TestFunction>, Vec<Diagnostic>) {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TestBlock {
+    name: String,
+    function: String,
+    inputs: Vec<TestInput>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct TestInput {
+    name: String,
+    generator: Option<&'static str>,
+}
+
+/// Moves the entry package's `test` blocks into its functions so that the
+/// ordinary pipeline checks and compiles them.
+pub(crate) fn take_test_blocks(graph: &mut PackageGraph) -> (Vec<TestBlock>, Vec<Diagnostic>) {
+    let mut blocks = Vec::new();
+    let mut diagnostics = List::default();
+    let Some(entry) = graph.packages.get_mut(&graph.entry) else {
+        return (blocks, Vec::new());
+    };
+    for file in &mut entry.files {
+        for mut test in std::mem::take(&mut file.tests) {
+            if blocks
+                .iter()
+                .any(|block: &TestBlock| block.name == test.name)
+            {
+                diagnostics.add(
+                    test.name_pos.clone(),
+                    format!("test {:?} is already declared", test.name),
+                );
+            }
+            let mut inputs = Vec::new();
+            for param in &mut test.function.params {
+                let type_name = param.type_ref.to_string();
+                let generator = match type_name.as_str() {
+                    "i32" => Some("any_i32"),
+                    "i64" => Some("any_i64"),
+                    "bool" => Some("any_bool"),
+                    "str" => Some("any_str"),
+                    "[]i32" => Some("any_i32s"),
+                    "[]i64" => Some("any_i64s"),
+                    "[]str" => Some("any_strs"),
+                    "*testing.Gen" => None,
+                    _ => {
+                        diagnostics.add(
+                            param.type_ref.pos.clone(),
+                            format!(
+                                "cannot generate test input of type {type_name}; use bool, i32, i64, str, []i32, []i64, []str, or *testing.Gen"
+                            ),
+                        );
+                        continue;
+                    }
+                };
+                param.moved = generator.is_some();
+                inputs.push(TestInput {
+                    name: param.name.clone(),
+                    generator,
+                });
+            }
+            test.function.name = format!("yar_test_block_{}", blocks.len());
+            blocks.push(TestBlock {
+                name: test.name,
+                function: test.function.name.clone(),
+                inputs,
+            });
+            file.functions.push(test.function.clone());
+            entry.functions.push(test.function);
+        }
+    }
+    (blocks, diagnostics.items())
+}
+
+fn yar_string(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '$' => out.push_str("\\$"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(crate) fn discover_test_functions(
+    graph: &PackageGraph,
+) -> (Vec<TestFunction>, Vec<Diagnostic>) {
     let Some(entry) = graph.packages.get(&graph.entry) else {
         return (Vec::new(), Vec::new());
     };
@@ -291,69 +480,143 @@ fn is_void_type(return_type: &crate::ast::TypeRef) -> bool {
         && return_type.type_args.is_empty()
 }
 
-fn generate_test_main(package_name: &str, tests: &[TestFunction]) -> String {
-    let mut src = String::new();
-    src.push_str("package ");
-    src.push_str(package_name);
-    src.push_str("\n\n");
-    src.push_str("import \"std/testing\"\n\n");
-    src.push_str("fn main() i32 {\n");
-    src.push_str("    passed := 0\n");
-    src.push_str("    failed := 0\n\n");
+fn generate_test_main(
+    package_name: &str,
+    tests: &[TestFunction],
+    blocks: &[TestBlock],
+    cached: &[bool],
+    results: &str,
+) -> String {
+    let mut src = format!("package {package_name}\n\nimport \"{TESTING_IMPORT_PATH}\"\n\n");
+    let is_cached = |index: usize| cached.get(index).copied().unwrap_or_default();
+    let report_cached = |name: &str| {
+        let line = yar_string(&format!("PASS: {name} (cached)\n"));
+        format!("\n    print({line})\n    passed = passed + 1\n")
+    };
 
-    for (index, test) in tests.iter().enumerate() {
-        let test_var = format!("t{index}");
+    for (index, block) in blocks.iter().enumerate() {
+        if is_cached(tests.len() + index) {
+            continue;
+        }
+        let function = &block.function;
+        if block.inputs.is_empty() {
+            src.push_str(&format!(
+                r#"fn {function}_run() str {{
+    failure := {function}() or |err| {{
+        return "unexpected error: " + to_str(err)
+    }}
+    return failure
+}}
+
+"#
+            ));
+            continue;
+        }
+        let mut args = Vec::new();
+        let mut draws = String::new();
+        for (index, input) in block.inputs.iter().enumerate() {
+            let Some(generator) = input.generator else {
+                args.push("gen".to_string());
+                continue;
+            };
+            draws.push_str(&format!(
+                "    input{index} := gen.{generator}({})\n",
+                yar_string(&input.name)
+            ));
+            args.push(format!("input{index}"));
+        }
         src.push_str(&format!(
-            "    {test_var} := testing.new(\"{}\")\n",
-            test.name
+            r#"fn {function}_property(gen *testing.Gen) !str {{
+{draws}    return {function}({})
+}}
+
+fn {function}_run() str {{
+    return testing.falsify({function}_property)
+}}
+
+"#,
+            args.join(", ")
         ));
-        src.push_str(&format!("    {}({test_var})\n", test.name));
-        src.push_str(&format!("    if {test_var}.has_failed() {{\n"));
-        src.push_str(&format!("        print(\"FAIL: {}\\n\")\n", test.name));
-        src.push_str(&format!("        i{index} := 0\n"));
-        src.push_str(&format!(
-            "        for i{index} < {test_var}.message_count() {{\n"
-        ));
-        src.push_str(&format!(
-            "            print(\"    \" + {test_var}.message(i{index}) + \"\\n\")\n"
-        ));
-        src.push_str(&format!("            i{index} = i{index} + 1\n"));
-        src.push_str("        }\n");
-        src.push_str("        failed = failed + 1\n");
-        src.push_str("    } else {\n");
-        src.push_str(&format!("        print(\"PASS: {}\\n\")\n", test.name));
-        src.push_str("        passed = passed + 1\n");
-        src.push_str("    }\n\n");
     }
 
+    src.push_str("fn main() i32 {\n    passed := 0\n    failed := 0\n    results := \"\"\n");
+    for (index, test) in tests.iter().enumerate() {
+        let name = &test.name;
+        if is_cached(index) {
+            src.push_str(&report_cached(name));
+            continue;
+        }
+        src.push_str(&format!(
+            r#"
+    t{index} := testing.new("{name}")
+    {name}(t{index})
+    if t{index}.has_failed() {{
+        print("FAIL: {name}\n")
+        i{index} := 0
+        for i{index} < t{index}.message_count() {{
+            print("    " + t{index}.message(i{index}) + "\n")
+            i{index} = i{index} + 1
+        }}
+        failed = failed + 1
+        results = results + "0"
+    }} else {{
+        print("PASS: {name}\n")
+        passed = passed + 1
+        results = results + "1"
+    }}
+"#
+        ));
+    }
+    for (index, block) in blocks.iter().enumerate() {
+        let function = &block.function;
+        if is_cached(tests.len() + index) {
+            src.push_str(&report_cached(&block.name));
+            continue;
+        }
+        let name = yar_string(&block.name);
+        src.push_str(&format!(
+            r#"
+    b{index} := {function}_run()
+    if b{index} == "" {{
+        print("PASS: " + {name} + "\n")
+        passed = passed + 1
+        results = results + "1"
+    }} else {{
+        print("FAIL: " + {name} + "\n    " + b{index} + "\n")
+        failed = failed + 1
+        results = results + "0"
+    }}
+"#
+        ));
+    }
+    src.push_str(&format!(
+        "\n    testing.save_results({}, results)",
+        yar_string(results)
+    ));
     src.push_str(
-        "    print(\"\\n\" + to_str(passed) + \" passed, \" + to_str(failed) + \" failed\\n\")\n",
+        r#"
+    print("\n" + to_str(passed) + " passed, " + to_str(failed) + " failed\n")
+    if failed > 0 {
+        return 1
+    }
+    return 0
+}
+"#,
     );
-    src.push_str("    if failed > 0 {\n");
-    src.push_str("        return 1\n");
-    src.push_str("    }\n");
-    src.push_str("    return 0\n");
-    src.push_str("}\n");
     src
 }
 
 fn inject_test_runner(
     graph: &mut PackageGraph,
-    tests: &[TestFunction],
+    generate: impl FnOnce(&str) -> String,
 ) -> Result<(), CompileError> {
-    if tests.is_empty() {
-        return Err(CompileError::Internal(
-            "no test functions found".to_string(),
-        ));
-    }
-
     let entry_path = graph.entry.clone();
     let Some(entry_package) = graph.packages.get(&entry_path) else {
         return Err(CompileError::Internal(format!(
             "entry package {entry_path:?} not found"
         )));
     };
-    let runner_src = generate_test_main(&entry_package.name, tests);
+    let runner_src = generate(&entry_package.name);
     let (runner, diagnostics) = parse_file("<generated test runner>", &runner_src);
     if !diagnostics.is_empty() {
         return Err(CompileError::Internal(format!(
@@ -562,22 +825,30 @@ pub struct T {}
                     name: "test_sub".to_string(),
                 },
             ],
+            &[],
+            &[true, false],
+            "/tmp/results",
         );
 
         assert!(source.contains("package main"));
         assert!(source.contains("import \"std/testing\""));
-        assert!(source.contains("test_add(t0)"));
+        assert!(source.contains("PASS: test_add (cached)"));
+        assert!(!source.contains("test_add(t0)"));
         assert!(source.contains("test_sub(t1)"));
+    }
+
+    fn compile_tests(path: &Path) -> (Option<Unit>, Vec<Diagnostic>) {
+        let (tests, diagnostics) = load_tests(path, None).unwrap();
+        match tests {
+            Some(tests) => tests.compile(None, &[], Path::new("/tmp/results")).unwrap(),
+            None => (None, diagnostics),
+        }
     }
 
     #[test]
     fn compiles_test_path_to_ir() {
         let root = repo_root();
-        let (unit, diagnostics) = compile_test_path(
-            root.join("testdata/testing_basic"),
-            &CompileOptions::default(),
-        )
-        .unwrap();
+        let (unit, diagnostics) = compile_tests(&root.join("testdata/testing_basic"));
 
         assert_eq!(diagnostics, Vec::new());
         let unit = unit.unwrap();
@@ -611,7 +882,7 @@ fn (s *Suite) test_many_problems[V]() !i32 { return error.Failed }
 "#,
         );
 
-        let (unit, diagnostics) = compile_test_path(&root, &CompileOptions::default()).unwrap();
+        let (unit, diagnostics) = compile_tests(&root);
 
         assert!(unit.is_none());
         assert_eq!(
@@ -638,6 +909,225 @@ fn (s *Suite) test_many_problems[V]() !i32 { return error.Failed }
         assert!(diagnostics.iter().all(|diagnostic| {
             diagnostic.pos.file.ends_with("main_test.yar") && diagnostic.pos.column > 0
         }));
+    }
+
+    fn check_messages(name: &str, source: &str) -> Vec<String> {
+        let root = temp_dir(name);
+        write_source(&root.join("main.yar"), source);
+        let (_, diagnostics) = check_path_with_tests(&root, None).unwrap();
+        diagnostics
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect()
+    }
+
+    #[test]
+    fn diagnoses_unbound_and_invalid_services() {
+        assert_eq!(
+            check_messages(
+                "yar-rust-service-diagnostics",
+                r#"package main
+
+interface A { a() i32 }
+struct S {}
+fn (s S) a() i32 { return 1 }
+fn use_a() i32 needs { A } { return A.a() }
+fn twice() i32 needs { A, A } { return A.a() }
+fn concrete() i32 needs { S } { return 1 }
+fn unbound_call() i32 { return use_a() }
+fn unbound_method() i32 { return A.a() }
+fn unbound_value() i32 { f := use_a return f() }
+fn ended() i32 { provide { A = S{} } { use_a() } return use_a() }
+fn main() i32 needs { A } { return 0 }
+"#,
+            ),
+            [
+                "service \"A\" is already declared",
+                "service \"S\" must be an interface",
+                "function \"use_a\" needs service \"main.A\"; add it to needs or bind it with provide",
+                "service \"main.A\" is not available here; add it to needs or bind it with provide",
+                "function \"use_a\" needs service \"main.A\"; add it to needs or bind it with provide",
+                "function \"use_a\" needs service \"main.A\"; add it to needs or bind it with provide",
+                "main cannot need services; bind them with provide",
+            ]
+        );
+        assert_eq!(
+            check_messages(
+                "yar-rust-service-type-diagnostics",
+                r#"package main
+
+interface A { a() i32 }
+fn use_a() i32 needs { A } { return A.a() }
+fn main() i32 { provide { A = 3 } { return use_a() } }
+"#,
+            ),
+            ["type \"untyped-int\" does not satisfy interface \"A\" (missing method \"a\")"]
+        );
+        assert_eq!(
+            check_messages(
+                "yar-rust-service-method-diagnostics",
+                "package main\n\ninterface A { a() i32 }\nstruct S {}\nfn (s S) b() i32 needs { A } { return 1 }\nfn main() i32 { return 0 }\n",
+            ),
+            ["methods cannot declare needs; pass the service as a parameter"]
+        );
+    }
+
+    #[test]
+    fn diagnoses_invalid_test_blocks_races_and_derives() {
+        for (source, message) in [
+            (
+                "test \"a\" { return 1 }",
+                "a test block cannot return a value",
+            ),
+            (
+                "test \"a\" { return }\ntest \"a\" { return }",
+                "test \"a\" is already declared",
+            ),
+            (
+                "test \"a\" (m map[str]i32) { return }",
+                "cannot generate test input of type map[str]i32; use bool, i32, i64, str, []i32, []i64, []str, or *testing.Gen",
+            ),
+            (
+                "fn f() void { return }\nfn g() void { x := race void { spawn f() } }",
+                "race requires a result type; use !void for tasks without a value",
+            ),
+            (
+                "test \"a ${1}\" { return }",
+                "a test name must be a string literal without interpolation",
+            ),
+            (
+                "@derive(json)\nstruct A {}",
+                "@derive(json) requires import \"std/json\"",
+            ),
+            (
+                "@derive(toml)\nstruct A {}",
+                "unknown attribute @derive(toml); the supported attributes are @derive(json), @derive(cli), @derive(sql), and @derive(http)",
+            ),
+            (
+                "@derive(json)\nfn f() void { return }",
+                "@derive applies only to a struct declaration",
+            ),
+        ] {
+            let messages = check_messages(
+                "yar-rust-new-syntax-diagnostics",
+                &format!("package main\n\n{source}\nfn main() i32 {{ return 0 }}\n"),
+            );
+            assert_eq!(messages, [message], "{source}");
+        }
+        assert_eq!(
+            check_messages(
+                "yar-rust-derive-named-type-diagnostics",
+                "package main\nimport \"std/json\"\nenum Color { Red Green }\n@derive(json)\nstruct A { colors []Color }\nfn main() i32 { return 0 }\n",
+            ),
+            [
+                "@derive(json) does not support field \"colors\" of type []Color; Color needs a to_json method and a color_from_json function",
+            ]
+        );
+        assert_eq!(
+            check_messages(
+                "yar-rust-derive-type-diagnostics",
+                "package main\nimport \"std/json\"\n@derive(json)\nstruct A { f fn() void }\n@derive(json)\nstruct B[T] { t T }\nfn main() i32 { return 0 }\n",
+            ),
+            [
+                "@derive(json) does not support field \"f\" of type fn() void",
+                "@derive(json) does not support generic structs",
+            ]
+        );
+        assert_eq!(
+            check_messages(
+                "yar-rust-derive-cli-diagnostics",
+                "package main\nimport \"std/cli\"\n@derive(cli)\nstruct A { tags [][]str }\n@derive(cli)\nstruct B { files []str name str }\n@derive(cli)\nstruct C { help bool }\n@derive(cli)\nstruct D { quiet *bool }\nfn main() i32 { return 0 }\n",
+            ),
+            [
+                "@derive(cli) does not support field \"tags\" of type [][]str",
+                "@derive(cli) does not support field \"name\" of type str; no argument can follow a slice, which takes all that are left",
+                "@derive(cli) does not support field \"help\" of type bool; --help is built in",
+                "@derive(cli) does not support field \"quiet\" of type *bool",
+            ]
+        );
+        for (source, message) in [
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\ninterface A {\na() !void\n}\nfn main() i32 { return 0 }\n",
+                "@derive(http) needs a route for method \"a\", such as @get(\"/a\")",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\ninterface A {\n@get(\"a\")\na() !void\n}\nfn main() i32 { return 0 }\n",
+                "route \"a\" must start with \"/\"",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\ninterface A {\n@get(\"/a b\")\na() !void\n}\nfn main() i32 { return 0 }\n",
+                "route \"/a b\" has the invalid segment \"a b\"",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\ninterface A {\n@get(\"/{x...}/b\")\na(x str) !void\n}\nfn main() i32 { return 0 }\n",
+                "route \"/{x...}/b\" can have \"...\" only in the last segment",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\ninterface A {\n@get(\"/{x}\")\na(x str) !void\n@get(\"/{y}\")\nb(y i32) !void\n}\nfn main() i32 { return 0 }\n",
+                "@get(\"/{y}\") matches the same requests as an earlier route",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\ninterface A {\n@get(\"/{x}\")\na() !void\n}\nfn main() i32 { return 0 }\n",
+                "the route of method \"a\" has {x}, but the method has no parameter \"x\"",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\ninterface A {\n@get(\"/{x}\")\na(x bool) !void\n}\nfn main() i32 { return 0 }\n",
+                "@derive(http) does not support parameter \"x\" of type bool; a path has text and integers",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\ninterface A {\n@get(\"/\")\na(x []str) !void\n}\nfn main() i32 { return 0 }\n",
+                "@derive(http) does not support parameter \"x\" of type []str; a GET request has no body",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\ninterface A {\n@post(\"/\")\na(x []str, y []str) !void\n}\nfn main() i32 { return 0 }\n",
+                "@derive(http) does not support parameter \"y\" of type []str; a request has only one body",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\ninterface A {\n@get(\"/\")\na() i32\n}\nfn main() i32 { return 0 }\n",
+                "@derive(http) needs an error result for method \"a\": a call can fail, so use !i32",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\ninterface A {\n@get(\"/\")\na() !chan[i32]\n}\nfn main() i32 { return 0 }\n",
+                "@derive(http) does not support result type chan[i32] of method \"a\"",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\ninterface A {\n@get(\"/\")\n@post(\"/\")\na() !void\n}\nfn main() i32 { return 0 }\n",
+                "a method can have only one route",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\ninterface A {\n@head(\"/\")\n@get(\"/\")\na() !void\n}\nfn main() i32 { return 0 }\n",
+                "unknown attribute @head; a method can have @get, @post, @put, @patch, or @delete",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\n@status(200, error.E)\ninterface A {\n@get(\"/\")\na() !void\n}\nfn main() i32 { return 0 }\n",
+                "@status needs a code from 400 to 599, but has 200",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@derive(http)\n@status(404, error.E)\n@status(409, error.E)\ninterface A {\n@get(\"/\")\na() !void\n}\nfn main() i32 { return 0 }\n",
+                "error.E already has a status",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n\ninterface A {\n@get(\"/\")\na() !void\n}\nfn main() i32 { return 0 }\n",
+                "@get requires @derive(http) on the interface",
+            ),
+            (
+                "package main\nimport \"std/http\"\nimport \"std/json\"\nerror E\nenum Color { Red Green }\n@status(404, error.E)\ninterface A {\na() !void\n}\nfn main() i32 { return 0 }\n",
+                "@status requires @derive(http)",
+            ),
+        ] {
+            assert_eq!(
+                check_messages("yar-rust-derive-http-diagnostics", source),
+                [message],
+                "{source}"
+            );
+        }
+        assert_eq!(
+            check_messages(
+                "yar-rust-derive-sql-diagnostics",
+                "package main\nimport \"std/sql\"\n@derive(sql)\nstruct A { tags []str }\nfn main() i32 { return 0 }\n",
+            ),
+            ["@derive(sql) does not support field \"tags\" of type []str"]
+        );
     }
 
     #[test]

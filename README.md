@@ -4,68 +4,170 @@
 
 Yar is a compiled programming language that targets native executables through
 LLVM. It has explicit error handling, closed enums with exhaustive matching,
-generics, interfaces, structured concurrency, and runtime-managed heap
-allocation with no exceptions, no implicit coercions, and no hidden control
-flow.
+generics, interfaces, services, property tests, structured concurrency with
+cancellation, and ownership-checked memory. It has no garbage collector, no
+exceptions, no implicit coercions, and no hidden control flow.
 
 Read [The Yar Code](docs/language/the-yar-code.md) before you write a line.
 
 ## Quick look
 
+```bash
+yar new hello
+cd hello
+yar test
+yar run
 ```
+
+Tests live next to the code. A test with parameters runs against generated
+inputs, and a failure is shrunk to a minimal example:
+
+```yar
 package main
 
-import "std/strings"
+fn page_count(rows i32) i32 {
+    return rows / 25
+}
 
-fn greet(name str) !void {
-    if strings.contains(name, " ") {
-        return error.InvalidName
+fn main() i32 {
+    print("pages: ${page_count(100)}\n")
+    return 0
+}
+
+test "a full page" {
+    assert page_count(25) == 1
+}
+
+test "every row has a page" (seed i32) {
+    rows := seed % 1000
+    assert page_count(rows) * 25 >= rows
+}
+```
+
+```
+$ yar test
+PASS: a full page
+FAIL: every row has a page
+    failed on case 1, shrunk to:
+      seed = 1
+    main.yar:18: assertion failed: page_count(rows) * 25 >= rows
+      left:  0
+      right: 1
+
+1 passed, 1 failed
+```
+
+Functions say what they need, and tests replace it. No mocks, no globals:
+
+```yar
+package main
+
+import "std/fs"
+
+fn greeting() str needs { fs.Files } {
+    name := fs.Files.read_file("name.txt") or |err| {
+        return "hello, stranger"
     }
-    print("hello, " + name + "\n")
+    return "hello, ${name}"
+}
+
+fn main() i32 {
+    provide { fs.Files = fs.disk() } {
+        print("${greeting()}\n")
+    }
+    return 0
+}
+
+test "greets by name" {
+    provide { fs.Files = fs.memory() } {
+        assert greeting() == "hello, stranger"
+        fs.Files.write_file("name.txt", "Ada")?
+        assert greeting() == "hello, Ada"
+    }
+}
+```
+
+`race` returns the first result, cancels the other tasks, and waits for them to
+stop:
+
+```yar
+package main
+
+import "std/time"
+
+error Timeout
+
+fn fetch(name str, delay i64) !str {
+    time.sleep(time.milliseconds(delay)?)?
+    return name
+}
+
+fn limit(delay i64) !str {
+    time.sleep(time.milliseconds(delay)?)?
+    return error.Timeout
 }
 
 fn main() !i32 {
-    greet("world")?
+    winner := race !str {
+        spawn fetch("primary", 5000)
+        spawn fetch("replica", 10)
+        spawn limit(1000)
+    }?
+    print("${winner} won\n")
     return 0
 }
 ```
 
-```
-$ yar run greet.yar
-hello, world
+`@derive(json)` writes the encoder and the decoder:
+
+```yar
+package main
+
+import "std/json"
+
+@derive(json)
+struct Todo {
+    title str
+    done bool
+    tags []str
+}
+
+fn main() !i32 {
+    todo := todo_from_json(json.parse("{\"title\":\"ship\",\"done\":false,\"tags\":[]}")?)?
+    todo.done = true
+    print(json.encode(todo.to_json())? + "\n")
+    return 0
+}
 ```
 
 Enums are closed. `match` is exhaustive:
 
-```
+```yar
 package main
 
 enum Shape {
-    case Circle { radius i32 }
-    case Rect { w i32, h i32 }
+    Circle { radius i32 }
+    Rect {
+        w i32
+        h i32
+    }
 }
 
 fn area(s Shape) i32 {
     match s {
-        case Shape.Circle { radius } {
-            return radius * radius * 3
-        }
-        case Shape.Rect { w, h } {
-            return w * h
-        }
+    case Shape.Circle(c) {
+        return c.radius * c.radius * 3
+    }
+    case Shape.Rect(r) {
+        return r.w * r.h
+    }
     }
 }
 
 fn main() i32 {
-    s := Shape.Rect{w: 4, h: 5}
-    print("area: " + to_str(area(s)) + "\n")
+    print("area: ${area(Shape.Rect{w: 4, h: 5})}\n")
     return 0
 }
-```
-
-```
-$ yar run shapes.yar
-area: 20
 ```
 
 Structured concurrency uses `taskgroup` and typed bounded channels:
@@ -116,16 +218,15 @@ $ yar run squares.yar
   a deterministic runtime error.
 - Interfaces are named and implicit. A concrete type satisfies an interface by
   providing every required method with an exact signature match.
-- Closures capture by value at creation time.
+- Closures capture by value at creation time. A closure that outlives its scope
+  takes the values that it captures.
 - Structured concurrency uses `taskgroup` for scoped spawning and `chan[T]`
   for bounded FIFO communication.
-- The runtime owns heap allocation and reclaims unreachable managed storage
-  with a non-moving collector. It traces heap objects precisely, scans thread
-  stacks conservatively, marks in parallel on large heaps, and keeps
-  collecting while tasks run. There is no manual `free` or user-visible
-  collection API.
-- `YAR_GC_HEAP_TARGET_BYTES` overrides the minimum 4 MiB allocation budget
-  between collections; it is primarily a runtime-testing and tuning control.
+- Memory has no garbage collector and no `free`. Every value has one owner, and
+  the compiler frees it when the owner ends. Parameters borrow, `move` takes,
+  and `clone` copies. The compiler rejects a use after a move or a view of a
+  value that changed.
+- `YAR_MEMORY_CHECK=1` makes a program stop on a leak or a double free.
 - The compiler produces LLVM IR and native executables through `clang`.
   There is no interpreter and no VM.
 - The standard library is written in Yar and compiled through the same pipeline
@@ -149,22 +250,25 @@ operand width. Invalid division and remainder terminate deterministically.
   literals inside a taskgroup body; arbitrary function values cannot be
   spawned. Builtins, methods, and host intrinsics without a dedicated task
   wrapper must be called from an inline literal instead.
-- Spawn arguments and inline-literal captures must be recursively share-safe;
-  pointers, slices, maps, interfaces, functions, and resource structs cannot
-  cross the task boundary.
+- A task owns its arguments and captures, so two tasks never share a slice, map,
+  or pointer. Function values, interfaces, and file resources cannot enter a
+  task.
 - `?` is rejected inside a taskgroup body because propagation could bypass the
   mandatory join; handle errors locally or propagate after the group yields.
+- `race T { ... }` yields the first result, cancels the other tasks, and joins
+  them. Canceled sleeps, channel and socket operations, and child processes stop.
 - `chan[T]` is a bounded typed channel created with `chan_new[T](capacity)`.
 - `chan_send`, `chan_recv`, and `chan_close` provide the channel operations.
 - Each successful `spawn` starts one native OS thread immediately on Linux,
   macOS, and Windows GNU.
 - Runtime output is atomic per call. Taskgroup joins reclaim their internal
-  handles, and unreachable managed channel tokens finalize external state.
+  handles, and the last owner of a channel frees it.
 
 ## Standard library
 
 | Package   | What it does                                          |
 | --------- | ----------------------------------------------------- |
+| `cli`     | Command-line arguments and help from a struct         |
 | `strings` | Split, join, trim, contains, replace, case conversion |
 | `utf8`    | Decoding and rune classification                      |
 | `conv`    | Numeric and byte/string conversions                   |
@@ -176,11 +280,14 @@ operand width. Invalid division and remainder terminate deterministically.
 | `env`     | Environment variable lookup                           |
 | `stdio`   | Stderr output                                         |
 | `net`     | TCP networking and stream wrappers                    |
-| `http`    | Bounded HTTP/1.1 server connections and routing       |
+| `http`    | Bounded HTTP/1.1 server, routing, and client          |
 | `url`     | Percent-encoding and query/form parsing               |
 | `json`    | JSON parsing and encoding                             |
+| `sql`     | Embedded SQL database, rows to structs                |
+| `crypto`  | Hashes, encryption, signatures, and certificates      |
 | `time`    | Clocks, durations, sleep, UTC and RFC 3339            |
-| `testing` | Test assertions and framework                         |
+| `verify`  | Model checking of small state machines                |
+| `testing` | Test assertions and generated inputs                  |
 
 `std/http` keeps server control flow explicit: applications create a bounded
 server, accept a connection, and serve one request with ordinary Yar errors.
@@ -255,13 +362,14 @@ The Rust 2024 CLI is the shipped `yar` command:
 ./target/release/yar build main.yar
 ./target/release/yar run main.yar -- first-argument --flag
 ./target/release/yar test .
+./target/release/yar new hello
 ./target/release/yar init
 ./target/release/yar add local_lib --path=../local-lib
 ./target/release/yar add http https://github.com/user/http.git --tag=v1.0.0
 ./target/release/yar fetch
 ```
 
-The CLI supports `check`, `emit-ir`, `build`, host `run`, host `test`, `init`,
+The CLI supports `new`, `check`, `emit-ir`, `build`, host `run`, host `test`, `init`,
 and dependency manifest, lock, fetch, and update commands. It links the Rust
 runtime static library for native build/run/test paths. `YAR_RUNTIME_BUNDLE`
 may select a directory containing `yar-runtime.toml` and its static archive;
@@ -331,11 +439,12 @@ yar --version
 
 | Command   | What it does                                      |
 | --------- | ------------------------------------------------- |
+| `new`     | Create a project with a program and tests         |
 | `check`   | Parse and type-check without generating LLVM IR or a binary |
 | `emit-ir` | Print LLVM IR to stdout                           |
 | `build`   | Compile to a native executable                    |
 | `run`     | Compile and execute a temporary native executable |
-| `test`    | Discover and run test functions from `_test.yar`  |
+| `test`    | Run test blocks and `_test.yar` test functions    |
 | `init`    | Create a `yar.toml` manifest                      |
 | `add`     | Add a dependency to `yar.toml`                    |
 | `remove`  | Remove a dependency from `yar.toml`               |
@@ -344,13 +453,17 @@ yar --version
 | `update`  | Re-resolve dependencies and update `yar.lock`     |
 
 Use `yar <command> --help` for command-specific usage. The form
-`yar run <path> -- <arguments...>` forwards every argument after the required
+`yar run [path] -- <arguments...>` forwards every argument after the required
 `--` delimiter unchanged. The executed program remains responsible for its own
 lifetime, and its numeric exit status becomes the `yar run` exit status.
 
 ## Testing
 
-Test files end in `_test.yar`. `yar test` includes them only from the selected
+`test "name" { ... }` blocks work in every file of the entry package and are not
+part of builds. `assert` reports the source and both values of a comparison. A
+block with parameters is a property test with generated inputs.
+
+Test functions are the second form. Test files end in `_test.yar`. `yar test` includes them only from the selected
 entry package; imported packages and dependencies are compiled without their
 test files. Every entry test-file function whose name starts with `test_` must
 take exactly one `*testing.T` parameter, return non-errorable `void`, and have
@@ -377,6 +490,13 @@ PASS: test_add
 
 1 passed, 0 failed
 ```
+
+The next run skips every test that passed and whose code did not change. `yar test --fresh` runs them all.
+
+## Editor support
+
+`yar lsp` is a language server. It gives an editor errors, hover text, go to definition, references, symbols, and
+completion. See [Editor Support](docs/YAR.md#editor-support).
 
 ## Dependencies
 
@@ -535,7 +655,7 @@ coverage for the native `clang` build boundary, the Rust workspace, and Rust
 CLI native builds plus successful fixture execution for every checked-in
 `testdata/**/main.yar` fixture that is expected to exit successfully. Targeted
 Windows jobs exercise subprocess Job Object lifecycle plus native GNU
-taskgroup, channel, and forced-collection behavior. Release packaging is
+taskgroup, channel, and memory-check behavior. Release packaging is
 validated with a GoReleaser snapshot dry run; each artifact carries exactly one
 target-keyed runtime bundle.
 

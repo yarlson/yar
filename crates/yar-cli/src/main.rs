@@ -9,17 +9,20 @@ use std::{
 };
 
 mod invocation;
+mod language_server;
 mod metadata_transaction;
 mod project;
 mod runtime_bundle;
+mod test_cache;
 
 use invocation::Invocation;
 use metadata_transaction::{FileChange, MetadataChanges};
 use project::ProjectPaths;
 use runtime_bundle::RuntimeBundle;
+use test_cache::TestCache;
 
 use yar_compiler::{
-    compile::{CompileOptions, Unit, check_path, compile_path, compile_test_path},
+    compile::{CompileOptions, Unit, check_path_with_tests, compile_path, load_tests},
     diag,
     lock_graph::{
         merge_lock_entries_for_update, reconcile_lock_entries, requires_lock,
@@ -38,6 +41,7 @@ use yar_process_control::{
 
 const RUNTIME_BUNDLE_ENV: &str = "YAR_RUNTIME_BUNDLE";
 const LEGACY_RUNTIME_ARCHIVE_ENV: &str = "YAR_RUNTIME_ARCHIVE";
+const MEMORY_CHECK_ENV: &str = "YAR_MEMORY_CHECK";
 const BUILD_TIMEOUT_ENV: &str = "YAR_BUILD_TIMEOUT_SECS";
 const TEST_TIMEOUT_ENV: &str = "YAR_TEST_TIMEOUT_SECS";
 const GIT_TIMEOUT_ENV: &str = "YAR_GIT_TIMEOUT_SECS";
@@ -88,6 +92,8 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
         "build" => run_build(&command_args, &current_dir, manifest_path.as_deref()),
         "run" => run_run(&command_args, &current_dir, manifest_path.as_deref()),
         "test" => run_test(&command_args, &current_dir, manifest_path.as_deref()),
+        "lsp" => run_lsp(&command_args),
+        "new" => run_new(&command_args, &current_dir, manifest_path.as_deref()),
         "init" => run_init(&command_args, &current_dir, manifest_path.as_deref()),
         "add" => run_add(&command_args, &current_dir, manifest_path.as_deref()),
         "remove" => run_remove(&command_args, &current_dir, manifest_path.as_deref()),
@@ -124,9 +130,9 @@ fn run_check(
     current_dir: &Path,
     manifest_path: Option<&Path>,
 ) -> Result<(), CliError> {
-    let path = parse_single_path(args, "usage: yar check <file|dir>")?;
+    let path = parse_single_path(args, "usage: yar check [file|dir]")?;
     let project = entry_project(current_dir, &path, manifest_path)?;
-    let (checked, diagnostics) = check_path(&path, Some(project.root()))?;
+    let (checked, diagnostics) = check_path_with_tests(&path, Some(project.root()))?;
     if !diagnostics.is_empty() {
         return Err(CliError::Diagnostics {
             path: path_string(&path),
@@ -144,7 +150,7 @@ fn run_emit_ir(
     current_dir: &Path,
     manifest_path: Option<&Path>,
 ) -> Result<(), CliError> {
-    let path = parse_single_path(args, "usage: yar emit-ir <file|dir>")?;
+    let path = parse_single_path(args, "usage: yar emit-ir [file|dir]")?;
     let project = entry_project(current_dir, &path, manifest_path)?;
     let target = Target::resolve()?;
     let options = CompileOptions {
@@ -206,7 +212,11 @@ fn run_test(
     current_dir: &Path,
     manifest_path: Option<&Path>,
 ) -> Result<(), CliError> {
-    let path = parse_single_path(args, "usage: yar test <file|dir>")?;
+    let (fresh, args) = match args.split_first() {
+        Some((first, rest)) if first == "--fresh" => (true, rest),
+        _ => (false, args),
+    };
+    let path = parse_single_path(args, "usage: yar test [--fresh] [file|dir]")?;
     let build_deadline = build_timeout()?.start()?;
     let test_timeout = test_timeout()?;
     let project = entry_project(current_dir, &path, manifest_path)?;
@@ -218,25 +228,169 @@ fn run_test(
         )));
     }
 
-    let options = CompileOptions {
-        target_triple: target.triple.clone(),
-        project_root: Some(project.root().to_path_buf()),
+    let (tests, diagnostics) = load_tests(&path, Some(project.root()))?;
+    let tests = require_checked(tests, diagnostics, &path)?;
+    let tmp_dir = TempDir::new("yar-rust-test")?;
+    let results = tmp_dir.path().join("results");
+    let compile = |cached: &[bool]| {
+        let (unit, diagnostics) = tests.compile(target.triple.as_deref(), cached, &results)?;
+        require_checked(unit, diagnostics, &path)
     };
-    let (unit, diagnostics) = compile_test_path(&path, &options)?;
+    let mut unit = compile(&[])?;
+    let runtime = runtime_bundle(&target, build_deadline)?;
+
+    let fingerprints = tests.fingerprints(&unit);
+    let cache = open_test_cache(&path, &runtime, build_deadline)
+        .inspect_err(|error| eprintln!("yar: cannot use saved test results: {error}"))
+        .ok()
+        .flatten();
+    let cached = fingerprints
+        .iter()
+        .map(|fingerprint| match (&cache, fingerprint) {
+            (Some(cache), Some(fingerprint)) => !fresh && cache.has_passed(fingerprint),
+            _ => false,
+        })
+        .collect::<Vec<_>>();
+
+    let run = if cached.iter().all(|cached| *cached) {
+        for name in tests.names() {
+            println!("PASS: {name} (cached)");
+        }
+        println!("\n{} passed, 0 failed", cached.len());
+        Ok(())
+    } else {
+        if cached.contains(&true) {
+            unit = compile(&cached)?;
+        }
+        let output = tmp_dir.path().join(format!("test{}", target.exe_suffix()));
+        build_unit(unit, &target, &runtime, &output, build_deadline)?;
+        invoke_program(&output, &[], test_timeout.start()?)
+    };
+
+    if let Some(cache) = cache {
+        let ran = fs::read_to_string(&results).unwrap_or_default();
+        let mut ran = ran.chars().map(|result| result == '1');
+        let passed = fingerprints
+            .iter()
+            .zip(&cached)
+            .filter(|(_, cached)| **cached || ran.next().unwrap_or_default())
+            .filter_map(|(fingerprint, _)| fingerprint.as_deref())
+            .collect();
+        if let Err(error) = cache.save(&passed) {
+            eprintln!("yar: cannot save test results: {error}");
+        }
+    }
+    run
+}
+
+fn run_lsp(args: &[OsString]) -> Result<(), CliError> {
+    if !args.is_empty() {
+        return Err(CliError::usage("usage: yar lsp"));
+    }
+    language_server::serve(io::stdin(), io::stdout().lock())?;
+    Ok(())
+}
+
+fn require_checked<T>(
+    value: Option<T>,
+    diagnostics: Vec<diag::Diagnostic>,
+    path: &Path,
+) -> Result<T, CliError> {
     if !diagnostics.is_empty() {
         return Err(CliError::Diagnostics {
-            path: path_string(&path),
+            path: path_string(path),
             diagnostics,
         });
     }
-    let Some(unit) = unit else {
-        return Err(CliError::other("compilation stopped without diagnostics"));
-    };
+    value.ok_or_else(|| CliError::other("compilation stopped without diagnostics"))
+}
 
-    let tmp_dir = TempDir::new("yar-rust-test")?;
-    let output = tmp_dir.path().join(format!("test{}", target.exe_suffix()));
-    build_unit(unit, &target, &output, build_deadline)?;
-    invoke_program(&output, &[], test_timeout.start()?)
+/// Opens the saved results for the runtime, the C compiler, and the target of
+/// this build. A run with the memory check does not use them.
+fn open_test_cache(
+    entry: &Path,
+    runtime: &RuntimeBundle,
+    deadline: Deadline,
+) -> Result<Option<TestCache>, CliError> {
+    if env::var_os(MEMORY_CHECK_ENV).is_some() {
+        return Ok(None);
+    }
+    let cc = c_compiler();
+    let mut command = Command::new(&cc);
+    command.arg("--version");
+    let version = process_output(command, deadline)?;
+    let archive = fs::read(runtime.archive())?;
+    let environment = [cc.as_bytes(), &version.stdout, &archive];
+    Ok(Some(TestCache::open(
+        &cache_dir_from_env()?,
+        entry,
+        &environment,
+    )?))
+}
+
+fn c_compiler() -> String {
+    env::var("CC").unwrap_or_else(|_| "clang".to_string())
+}
+
+const NEW_PROJECT_SOURCE: &str = r#"package main
+
+import "std/strings"
+
+fn greet(name str) str {
+    return "hello, ${name}"
+}
+
+fn main() i32 {
+    print("${greet("world")}\n")
+    return 0
+}
+
+test "greets by name" {
+    assert greet("yar") == "hello, yar"
+}
+
+test "keeps every name intact" (name str) {
+    assert strings.has_suffix(greet(name), name)
+}
+"#;
+
+fn run_new(
+    args: &[OsString],
+    current_dir: &Path,
+    manifest_path: Option<&Path>,
+) -> Result<(), CliError> {
+    const USAGE: &str = "usage: yar new <directory>";
+    if args.is_empty() {
+        return Err(CliError::usage(USAGE));
+    }
+    let directory = parse_single_path(args, USAGE)?;
+    if manifest_path.is_some() {
+        return Err(CliError::usage("yar new does not accept --manifest-path"));
+    }
+    let root = current_dir.join(&directory);
+    if let Some(parent) = root.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::create_dir(&root).map_err(|error| match error.kind() {
+        io::ErrorKind::AlreadyExists => {
+            CliError::other(format!("{} already exists", directory.display()))
+        }
+        _ => error.into(),
+    })?;
+    let manifest = Manifest {
+        package: PackageInfo {
+            name: default_package_name(&root),
+            version: String::new(),
+        },
+        dependencies: Default::default(),
+    };
+    fs::write(root.join("main.yar"), NEW_PROJECT_SOURCE)?;
+    write_manifest_file(&root.join("yar.toml"), &manifest)?;
+    println!(
+        "created {0}\n\n  cd {0}\n  yar test\n  yar run",
+        directory.display()
+    );
+    Ok(())
 }
 
 fn run_init(
@@ -453,25 +607,28 @@ fn build_path(
         return Err(CliError::other("compilation stopped without diagnostics"));
     };
 
-    build_unit(unit, target, output, deadline)
+    let runtime = runtime_bundle(target, deadline)?;
+    build_unit(unit, target, &runtime, output, deadline)
 }
 
 fn build_unit(
     unit: Unit,
     target: &Target,
+    runtime: &RuntimeBundle,
     output: &Path,
     deadline: Deadline,
 ) -> Result<(), CliError> {
-    let runtime = runtime_bundle(target, deadline)?;
-
     let tmp_dir = TempDir::new("yar-rust-build")?;
     let ir_path = tmp_dir.path().join("main.ll");
     fs::write(&ir_path, unit.ir)?;
-    invoke_clang(target, &ir_path, &runtime, output, deadline)?;
+    invoke_clang(target, &ir_path, runtime, output, deadline)?;
     Ok(())
 }
 
 fn parse_single_path(args: &[OsString], usage: &'static str) -> Result<PathBuf, CliError> {
+    if args.is_empty() {
+        return Ok(PathBuf::from("."));
+    }
     if args.len() != 1 {
         return Err(CliError::usage(usage));
     }
@@ -493,7 +650,7 @@ struct RunArgs {
 }
 
 fn parse_run_args(args: &[OsString]) -> Result<RunArgs, CliError> {
-    const USAGE: &str = "usage: yar run <file|dir> [-- <argument>...]";
+    const USAGE: &str = "usage: yar run [file|dir] [-- <argument>...]";
     let delimiter = args.iter().position(|arg| arg == "--");
     let (path_args, program_args) = match delimiter {
         Some(index) => (&args[..index], args[index + 1..].to_vec()),
@@ -513,7 +670,7 @@ fn parse_build_args(args: &[OsString], target: &Target) -> Result<BuildArgs, Cli
         if args[idx] == "-o" {
             idx += 1;
             if idx >= args.len() {
-                return Err(CliError::usage("usage: yar build <file|dir> [-o output]"));
+                return Err(CliError::usage("usage: yar build [file|dir] [-o output]"));
             }
             output = PathBuf::from(&args[idx]);
         } else if args[idx].to_string_lossy().starts_with('-') {
@@ -522,15 +679,15 @@ fn parse_build_args(args: &[OsString], target: &Target) -> Result<BuildArgs, Cli
                 args[idx].to_string_lossy()
             )));
         } else if path.replace(PathBuf::from(&args[idx])).is_some() {
-            return Err(CliError::usage("usage: yar build <file|dir> [-o output]"));
+            return Err(CliError::usage("usage: yar build [file|dir] [-o output]"));
         }
         idx += 1;
     }
 
-    let Some(path) = path else {
-        return Err(CliError::usage("usage: yar build <file|dir> [-o output]"));
-    };
-    Ok(BuildArgs { path, output })
+    Ok(BuildArgs {
+        path: path.unwrap_or_else(|| PathBuf::from(".")),
+        output,
+    })
 }
 
 fn parse_dependency_args(args: &[OsString]) -> Result<Dependency, CliError> {
@@ -940,8 +1097,11 @@ fn invoke_clang(
     output_path: &Path,
     deadline: Deadline,
 ) -> Result<(), CliError> {
-    let cc = env::var("CC").unwrap_or_else(|_| "clang".to_string());
-    let mut args = vec![OsString::from("-Wno-override-module")];
+    let cc = c_compiler();
+    let mut args = vec![
+        OsString::from("-O2"),
+        OsString::from("-Wno-override-module"),
+    ];
     if let Some(triple) = &target.triple {
         args.push(OsString::from(format!("--target={triple}")));
     }
@@ -949,6 +1109,11 @@ fn invoke_clang(
     args.push(runtime.archive().as_os_str().to_owned());
     args.push(OsString::from("-o"));
     args.push(output_path.as_os_str().to_owned());
+    match target.os.as_str() {
+        "darwin" => args.push(OsString::from("-Wl,-dead_strip")),
+        "linux" => args.push(OsString::from("-Wl,--gc-sections")),
+        _ => {}
+    }
     runtime.append_library_args(&mut args);
 
     let mut command = Command::new(&cc);
@@ -969,7 +1134,10 @@ fn invoke_program(path: &Path, args: &[OsString], deadline: Deadline) -> Result<
     command.args(args);
     let status = process_status(command, deadline)?;
     if !status.success() {
-        return Err(CliError::ProcessExit(status.code().unwrap_or(1)));
+        return Err(match status.code() {
+            Some(code) => CliError::ProcessExit(code),
+            None => CliError::other(format!("program stopped by {status}")),
+        });
     }
     Ok(())
 }

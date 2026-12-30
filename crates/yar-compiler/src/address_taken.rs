@@ -2,19 +2,27 @@ use std::collections::BTreeSet;
 
 use crate::{ast::*, token::Kind};
 
-pub(crate) fn collect_address_taken_locals(block: &BlockStmt) -> BTreeSet<String> {
-    let mut locals = BTreeSet::new();
+/// Locals that a statement can change other than by moving them: the function
+/// takes their address or assigns to them.
+#[derive(Debug, Default)]
+pub(crate) struct ChangedLocals {
+    pub address_taken: BTreeSet<String>,
+    pub assigned: BTreeSet<String>,
+}
+
+pub(crate) fn collect_changed_locals(block: &BlockStmt) -> ChangedLocals {
+    let mut locals = ChangedLocals::default();
     collect_from_block(block, &mut locals);
     locals
 }
 
-fn collect_from_block(block: &BlockStmt, locals: &mut BTreeSet<String>) {
+fn collect_from_block(block: &BlockStmt, locals: &mut ChangedLocals) {
     for statement in &block.stmts {
         collect_from_statement(statement, locals);
     }
 }
 
-fn collect_from_statement(statement: &Statement, locals: &mut BTreeSet<String>) {
+fn collect_from_statement(statement: &Statement, locals: &mut ChangedLocals) {
     match statement {
         Statement::Block(block) => collect_from_block(block, locals),
         Statement::Let(statement) => collect_from_expression(&statement.value, locals),
@@ -24,10 +32,16 @@ fn collect_from_statement(statement: &Statement, locals: &mut BTreeSet<String>) 
             }
         }
         Statement::Assign(statement) => {
+            if let Some(name) = address_root_local(&statement.target) {
+                locals.assigned.insert(name.to_string());
+            }
             collect_from_expression(&statement.target, locals);
             collect_from_expression(&statement.value, locals);
         }
         Statement::CompoundAssign(statement) => {
+            if let Some(name) = address_root_local(&statement.target) {
+                locals.assigned.insert(name.to_string());
+            }
             collect_from_expression(&statement.target, locals);
             collect_from_expression(&statement.value, locals);
         }
@@ -70,7 +84,7 @@ fn collect_from_statement(statement: &Statement, locals: &mut BTreeSet<String>) 
     }
 }
 
-fn collect_from_expression(expression: &Expression, locals: &mut BTreeSet<String>) {
+fn collect_from_expression(expression: &Expression, locals: &mut ChangedLocals) {
     match expression {
         Expression::TypeApplication(expression) => {
             collect_from_expression(&expression.inner, locals);
@@ -88,7 +102,7 @@ fn collect_from_expression(expression: &Expression, locals: &mut BTreeSet<String
             if expression.operator == Kind::Amp
                 && let Some(name) = address_root_local(&expression.inner)
             {
-                locals.insert(name.to_string());
+                locals.address_taken.insert(name.to_string());
             }
             collect_from_expression(&expression.inner, locals);
         }

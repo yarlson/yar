@@ -2,6 +2,7 @@ package time
 
 import "std/conv"
 
+pub error Canceled
 pub error InvalidArgument
 pub error InvalidFormat
 pub error Overflow
@@ -204,6 +205,14 @@ fn now_unix_nanoseconds() !i64 {
 
 fn instant_nanoseconds() i64 {
     panic("time.instant_nanoseconds intrinsic")
+}
+
+fn simulated_nanoseconds() i64 {
+    panic("time.simulated_nanoseconds intrinsic")
+}
+
+fn simulated_sleep(nanoseconds i64) !void {
+    panic("time.simulated_sleep intrinsic")
 }
 
 fn sleep_nanoseconds(nanoseconds i64) !void {

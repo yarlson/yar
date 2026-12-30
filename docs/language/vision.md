@@ -5,6 +5,10 @@
 YAR is a small compiled language with a direct feel, a stricter type discipline,
 explicit error handling, and a bias toward simple semantics and fast compilation.
 
+It should also be enjoyable to use. Tests, replaceable services, cancellation,
+and serialization are part of the language because every real program needs them
+and libraries make them heavier than they should be.
+
 It should feel readable and direct, but it should permit a somewhat more refined
 surface where the added refinement pays for itself in clarity and safety.
 
@@ -14,7 +18,7 @@ YAR is not trying to be:
 
 - a kitchen-sink language
 - a research language for type theory experiments
-- a macro-heavy language
+- a macro-heavy language; derives are a fixed set that the compiler owns
 - an implicit or exception-driven language
 - a language where cleverness is preferred over readability
 - a language that grows by accumulating features without a strong interaction story

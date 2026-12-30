@@ -31,7 +31,7 @@ their status does not prove implementation.
 
 | ID | Proposal | Status | Implementation |
 | --- | --- | --- | --- |
-| 0000 | [Minimal Runtime-Managed Memory](proposals/0000-minimal-memory-management.md) | accepted | implemented |
+| 0000 | [Minimal Runtime-Managed Memory](proposals/0000-minimal-memory-management.md) | withdrawn | removed |
 | 0001 | [Boolean Operators](proposals/0001-bool-operators.md) | accepted | implemented |
 | 0002 | [Imports and Multi-File Packages](proposals/0002-imports-and-multi-file-packages.md) | accepted | implemented |
 | 0003 | [Slices](proposals/0003-slices.md) | accepted | implemented |
@@ -48,7 +48,7 @@ their status does not prove implementation.
 | 0014 | [Generics](proposals/0014-generics.md) | accepted | implemented |
 | 0015 | [Closures](proposals/0015-closures.md) | accepted | implemented |
 | 0016 | [Interfaces](proposals/0016-interfaces.md) | accepted | implemented |
-| 0017 | [Garbage Collection](proposals/0017-garbage-collection.md) | accepted | implemented |
+| 0017 | [Garbage Collection](proposals/0017-garbage-collection.md) | withdrawn | removed |
 | 0018 | [Error Comparison and Error Expressions](proposals/0018-error-comparison.md) | accepted | implemented |
 | 0019 | [`to_str` Builtin](proposals/0019-to-str-builtin.md) | accepted | implemented |
 | 0020 | [Testing Framework](proposals/0020-testing-framework.md) | accepted | implemented |
@@ -67,3 +67,16 @@ their status does not prove implementation.
 | 0033 | [URL Encoding and Query Parsing](proposals/0033-url-package.md) | accepted | implemented |
 | 0034 | [HTTP Routing on the Bounded Server](proposals/0034-http-routing.md) | accepted | implemented |
 | 0035 | [JSON Values](proposals/0035-json-package.md) | accepted | implemented |
+| 0036 | [Test Blocks, Services, Race, and Derives](proposals/0036-tests-services-race-derive.md) | accepted | implemented |
+| 0037 | [Ownership](proposals/0037-ownership.md) | accepted | implemented |
+| 0038 | [Saved Test Results](proposals/0038-saved-test-results.md) | accepted | implemented |
+| 0039 | [Language Server](proposals/0039-language-server.md) | accepted | implemented |
+| 0040 | [Model Checking](proposals/0040-model-checking.md) | accepted | implemented |
+| 0041 | [Command-Line Derive](proposals/0041-command-line-derive.md) | accepted | implemented |
+| 0042 | [HTTP Client](proposals/0042-http-client.md) | accepted | implemented |
+| 0043 | [TLS Client](proposals/0043-tls-client.md) | accepted | implemented |
+| 0044 | [Simulated Clock](proposals/0044-simulated-clock.md) | accepted | implemented |
+| 0045 | [SQL Database](proposals/0045-sql.md) | accepted | implemented |
+| 0046 | [TLS Server](proposals/0046-tls-server.md) | accepted | implemented |
+| 0047 | [HTTP Derive](proposals/0047-http-derive.md) | accepted | implemented |
+| 0048 | [Bit Operators](proposals/0048-bit-operators.md) | accepted | implemented |

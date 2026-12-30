@@ -74,13 +74,11 @@ pub fn repeat(s str, n i32) str {
     if n <= 0 {
         return ""
     }
-    result := ""
-    i := 0
-    for i < n {
-        result = result + s
-        i = i + 1
+    result := sb_new()
+    for i := 0; i < n; i += 1 {
+        sb_write(result, s)
     }
-    return result
+    return sb_finish(result)
 }
 
 pub fn replace(s str, old str, new str, n i32) str {
@@ -153,26 +151,31 @@ pub fn from_byte(b i32) str {
     return chr(b)
 }
 
-fn parse_positive(s str, start i32) !i64 {
+// Accumulates a negative value because its range includes the minimum i64.
+fn parse_digits(s str, start i32, negative bool) !i64 {
     if start >= len(s) {
         return error.InvalidInteger
     }
+    minimum := -9223372036854775807 - 1
     result := i32_to_i64(0)
-    i := start
-    for i < len(s) {
+    for i := start; i < len(s); i += 1 {
         b := s[i]
         if b < 48 || b > 57 {
             return error.InvalidInteger
         }
-        d := i32_to_i64(b - 48)
-        prev := result
-        result = result * 10 + d
-        if result < prev {
+        digit := i32_to_i64(b - 48)
+        if result < (minimum + digit) / 10 {
             return error.IntegerOverflow
         }
-        i = i + 1
+        result = result * 10 - digit
     }
-    return result
+    if negative {
+        return result
+    }
+    if result == minimum {
+        return error.IntegerOverflow
+    }
+    return -result
 }
 
 pub fn split(s str, sep str) []str {
@@ -237,11 +240,10 @@ pub fn parse_i64(s str) !i64 {
         return error.InvalidInteger
     }
     if s[0] == 45 {
-        pos := parse_positive(s, 1)?
-        return 0 - pos
+        return parse_digits(s, 1, true)
     }
     if s[0] == 43 {
-        return parse_positive(s, 1)
+        return parse_digits(s, 1, false)
     }
-    return parse_positive(s, 0)
+    return parse_digits(s, 0, false)
 }

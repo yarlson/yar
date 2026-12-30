@@ -53,6 +53,8 @@
   - plain expression statements
 - A call to an errorable function may be returned directly from a function with
   the same errorable result type.
+- A `!T` function may return an expression of type `error` or a first-class `!T`
+  value.
 - First-class `!T` values, such as `taskgroup []!T` elements, may later be
   handled with `?` or `or |err| { ... }`.
 - Postfix `?` is propagation sugar only.
@@ -94,6 +96,7 @@
 - Environment intrinsics map to declarations owned by `env`: `IO`,
   `InvalidArgument`, `NotFound`, and `PermissionDenied`.
 - Networking intrinsics map to declarations owned by `net`: `AddrInUse`,
+  `UntrustedCertificate`, `TLSFailure`, `InvalidCertificate`,
   `ConnectionRefused`, `ConnectionReset`, `IO`, `InvalidArgument`, `NotFound`,
   `PermissionDenied`, and `Timeout`. Closed resources use compiler-owned
   `error.Closed`.

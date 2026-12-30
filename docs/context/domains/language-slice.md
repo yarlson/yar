@@ -22,6 +22,13 @@
 - Top-level `struct` and `fn` declarations may declare explicit type
   parameters.
 - Functions and methods have positional parameters and an explicit return type.
+- A function may list service interfaces after its return type with
+  `needs { ... }`.
+- `test "name" (inputs) { ... }` blocks may appear in any file. Only the entry
+  package's blocks run.
+- `@derive(json)` may precede a struct declaration.
+- `@derive(http)` and `@status` may precede an interface, and `@get`, `@post`,
+  `@put`, `@patch`, and `@delete` its methods. `derive_http.rs` generates them.
 - Return types may be prefixed with `!` to mark the function as errorable.
 - `let` is not supported; local declarations use `:=` or `var`.
 
@@ -65,7 +72,9 @@
 - `continue`
 - `return`
 - `match value { case Enum.Case { ... } ... [else { ... }] }`
-- `spawn call(...)` inside a `taskgroup` body
+- `spawn call(...)` inside a `taskgroup` or `race` body
+- `provide { Service = value } { ... }`
+- `assert condition` inside a `test` block
 - Expression statements
 
 ## Expressions
@@ -77,7 +86,8 @@
 - Integer literals with coercion into `i32` or `i64`; binary expressions on
   untyped literals stay untyped until a concrete type is required
 - Character literals (`'a'`, `'\n'`) producing `i32` values
-- String literals with `\n`, `\t`, `\r`, `\0`, `\\`, and `\"` escapes
+- String literals with `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, and `\$` escapes and
+  `${expr}` interpolation
 - Boolean literals
 - `nil`
 - Package-level `error Name` and `pub error Name` declarations
@@ -94,6 +104,7 @@
 - Function-value calls such as `f(1)`
 - Explicit generic function calls such as `first[i32](values)`
 - `taskgroup []R { ... }`
+- `race T { ... }`
 - Grouping with parentheses
 - Field access
 - Indexing
@@ -103,6 +114,7 @@
 - Postfix error propagation with `expr?`
 - Local error handling with `expr or |err| { ... }`
 - Unary operators: `-`, `!`, `&`, `*`
+- Bit operators: `&`, `|`, `^`, `<<`, `>>`, `>>>`
 - Short-circuit boolean operators: `&&`, `||`
 - Binary arithmetic: `+`, `-`, `*`, `/`, `%`
 - Binary comparison: `<`, `<=`, `>`, `>=`, `==`, `!=`
@@ -217,7 +229,9 @@
   end defaults to `len(s)`.
 - Equality and inequality are supported for integers, `bool`, `str`, `error`,
   same-typed pointers, same-typed channels, and pointer-vs-`nil`.
-- Equality and inequality are not supported for enum values.
+- Equality and inequality work for enums without payloads.
+- `&`, `|`, `^`, `<<`, `>>`, and `>>>` take two operands of one integer type. A
+  shift count outside the width is a runtime failure.
 - `&&` and `||` require `bool` operands and evaluate the right operand only
   when needed.
 - Unary `-` requires an integer operand.
@@ -259,12 +273,8 @@
   function literal; arbitrary function values, builtins, and methods cannot be
   spawned. Direct host intrinsics need task-wrapper support, currently limited
   to `fs.read_file`; an inline literal can wrap other host calls.
-- Spawn arguments and inline-literal captures must be recursively share-safe.
-  Scalars, `str`, `error`, fixed arrays, enums, non-resource structs, `!T`,
-  and `chan[T]` compose when their contained types are share-safe; `!void` is
-  also share-safe. Pointers, slices, maps, interfaces, function values, and file
-  resource structs do not. Typed `net.Conn` and `net.Listener` values are
-  share-safe references.
+- Spawn arguments and inline-literal captures move into the task. Interfaces,
+  function values, and file resource structs cannot cross the boundary.
 - Spawn results do not need to be share-safe because the taskgroup exposes
   them only after joining every task.
 - Taskgroup results preserve spawn order.
@@ -332,7 +342,7 @@ package (`conv.byte_to_str`, `conv.to_i64`, `conv.to_i32`).
 
 - Embedded stdlib packages currently include `strings`, `utf8`, `conv`, `sort`,
   `path`, `fs`, `io`, `process`, `env`, `stdio`, `net`, `http`, `url`,
-  `json`, `time`, and `testing`.
+  `json`, `sql`, `crypto`, `time`, `testing`, `cli`, and `verify`.
 - `sort` currently still provides in-place ascending helpers:
   `strings([]str)`, `i32s([]i32)`, and `i64s([]i64)`.
 - `path` is pure Yar code and provides `clean`, `join`, `dir`, `base`, and

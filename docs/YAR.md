@@ -11,13 +11,15 @@ updated.
 - Multi-file packages
 - Entry `package main` plus imported packages
 - Top-level `struct`, `interface`, `enum`, `error`, and `fn` declarations, with optional `pub`
+- `test` blocks, property tests, services, `race`, `@derive(json)`,
+  `@derive(cli)`, `@derive(http)`, and `@derive(sql)`
 - Explicit generic structs and functions
 - Function types and anonymous function literals
 - Native code generation through LLVM IR plus `clang` (overridable via `CC` environment variable)
 - Cross-compilation via `YAR_OS` and `YAR_ARCH` environment variables
 
 Current implementation note: the shipped CLI is the Rust 2024 `yar` binary from
-`crates/yar-cli`. It supports `check`, `emit-ir`, `build`, host `run`, host
+`crates/yar-cli`. It supports `new`, `check`, `emit-ir`, `build`, host `run`, host
 `test`, `init`, and dependency manifest, lock, fetch, and update commands. The
 Rust compiler path produces a checked program after semantic analysis; `check`
 stops there, while code-producing commands explicitly invoke LLVM emission.
@@ -49,6 +51,7 @@ A valid entry package:
 - contains zero or more top-level `enum` declarations
 - contains zero or more top-level `error` declarations
 - contains zero or more top-level `fn` declarations
+- contains zero or more top-level `test` blocks
 - must define `main`
 
 Imported packages:
@@ -136,16 +139,110 @@ Current restrictions:
 
 ## Memory Management
 
-Heap-backed values use runtime-managed storage.
+Yar has no garbage collector and no `free`. Every value has one owner, and the
+compiler frees the value when its owner ends. The compiler rejects programs
+that would use freed memory.
 
-- user code does not manually free memory
-- there is no `gc()` builtin or `free(...)` operation
-- allocation failure is an unrecoverable runtime failure, not a YAR `error`
-- the Rust runtime may reclaim unreachable managed storage during allocation,
-  at loop iterations, or while other tasks run
-- collection is non-moving; heap objects are traced precisely and stacks are
-  scanned conservatively, so an integer on a stack may keep an object alive
-  longer, and programs cannot observe or depend on collection timing
+### Values that copy and values that move
+
+- `bool`, `i32`, `i64`, and `error` copy.
+- `str` and `chan[T]` share their data. A copy adds an owner, and the last owner
+  frees the data.
+- Slices, maps, pointers, interfaces, and function values move: they have
+  exactly one owner.
+- An array, struct, or enum moves when any part of it moves. Otherwise it
+  copies.
+
+```yar
+names := []str{"ada"}
+team := names            // the slice moves to team
+print(names[0])          // error: "names" was moved on line 2
+```
+
+`clone(value)` makes an independent deep copy of any value.
+
+### Parameters
+
+A parameter borrows its argument: the caller keeps the value. The function can
+read it, and can change what a slice, map, or pointer refers to. It cannot keep
+it. A parameter with `move` takes the value.
+
+```yar
+fn total(values []i32) i32 {              // borrows
+    sum := 0
+    for i := 0; i < len(values); i += 1 {
+        sum += values[i]
+    }
+    return sum
+}
+
+fn new_team(move members []str) Team {    // takes
+    return Team{members: members}
+}
+```
+
+- Receivers accept `move` too: `fn (move t Team) close()`. A call through an
+  interface borrows its receiver, so such a method cannot satisfy an interface.
+- Interface methods accept `move` parameters. A method and the interface method
+  that it satisfies must agree.
+- Function literals and function types always borrow their arguments.
+- A result is always owned by the caller. To return a borrowed value, return
+  `clone(value)` or declare the parameter with `move`.
+- A function cannot assign to a borrowed parameter that moves, or change a
+  field of a struct that it borrows by value, also not through `&param`. Pass a
+  pointer to the owner for that.
+
+### Views
+
+Binding a field, an element, or a part of another value does not move it. The
+new local is a view, and the owner keeps the value.
+
+```yar
+first := team.members[0:1]                 // a view
+team.members = append(team.members, "bob")
+print(first[0])                            // error: "first" views "team", which changed on line 2
+```
+
+- A view is valid until its owner changes, moves, or ends. Only a later use of
+  the view is an error.
+- A view can read a different place on each path: `if long { best = b }`. It
+  becomes invalid when any of them changes.
+- A view cannot be returned, stored, sent, or captured by a function value that
+  outlives it. Use `clone`.
+- An assignment can move the value that it replaces, so
+  `s.items = append(s.items, x)` works through a pointer. This includes map
+  entries: `m[k] = append(m[k]?, x)`. The rest of the new value cannot use the
+  old one.
+- A match payload names memory in the matched value, so `node.left = nil` in an
+  arm changes that value. The payload of a map entry is a view: store a new
+  value in the map to change it.
+- An argument, an index, or a function value cannot change what another part of
+  the same call or expression uses. Store it in a local first.
+
+### Pointers
+
+`&x` borrows `x` when it is an argument or initializes a local. When something
+must own the pointer, such as a result, a field, or an element, `x` moves to the
+heap. `&T{...}` creates an owned heap value.
+
+```yar
+fn new_counter() *Counter {
+    counter := Counter{count: 0}
+    return &counter                        // counter moves to the heap
+}
+```
+
+A pointer owns its target, so a list or a tree frees all its nodes. A structure
+in which two nodes point to the same node needs indexes or keys instead.
+
+### Runtime behavior
+
+- Values are freed at the end of their scope, in reverse order, and also when
+  `return`, `break`, `continue`, or `?` leaves the scope.
+- Assigning to a variable, field, element, or map entry frees the old value.
+- Allocation failure is an unrecoverable runtime failure, not a YAR `error`.
+- `YAR_MEMORY_CHECK=1` makes a program stop with an error on a leak or a double
+  free. It keeps freed memory, so use it only in tests.
 
 ## Generics
 
@@ -204,6 +301,8 @@ Locals:
 - are block-scoped
 - may be reassigned after declaration
 - cannot be redeclared in the same scope
+- may shadow a local of an enclosing block; the outer local is unchanged when
+  the inner block ends
 
 An initializer-free `var name T` is valid only when `T` has an implicit zero
 value accessible in the current package. Implicit zeros are:
@@ -400,7 +499,8 @@ Current enum restrictions:
 - case names must be unique within an enum
 - payload field names must be unique within a case
 - `match` requires exhaustive arms or an `else` wildcard
-- enum values do not currently support `==` or `!=`
+- `==` and `!=` work only when no case of the enum has a payload; use `match` for
+  the others
 - direct recursive enum containment is rejected; use pointers for recursive shapes
 
 ## Arrays
@@ -455,9 +555,10 @@ Supported slice operations:
 - `len(slice)`
 - `append(slice, value)` returning an updated slice
 
-Slices are views over runtime-managed backing storage. Slicing shares storage,
-and `append` may reuse that storage or allocate a new backing buffer. The
-runtime may reclaim backing storage after it becomes unreachable.
+A slice owns its elements. Slicing gives a view that shares them. `append` takes
+its slice and returns it with the new element; it may reuse the storage or
+allocate a larger buffer and free the old one. A view cannot be appended to:
+use `append(clone(view), value)`.
 
 Slice indexing and slicing are bounds-checked at runtime and trap on invalid ranges.
 
@@ -492,8 +593,8 @@ Supported map operations:
 - `keys(m)` returns `[]K`
 - `len(m)` returns `i32`
 
-Map storage is runtime-managed. Unreachable maps and their internal storage may
-be reclaimed by the runtime collector.
+A map owns its keys and values. A lookup gives a view of the value, and
+assignment and `delete` free the old value.
 
 Maps have no implicit zero value. Use an explicit map literal, including
 `map[K]V{}` for an initialized empty map.
@@ -604,6 +705,46 @@ fn main() i32 {
 }
 ```
 
+### Services
+
+A function lists the interfaces that it needs from its caller. The caller binds
+them with `provide`:
+
+```yar
+fn page_size() i64 needs { fs.Files } {
+    text := fs.Files.read_file("page_size.txt") or |err| {
+        return 25
+    }
+    return strings.parse_i64(text) or |err| {
+        return 25
+    }
+}
+
+test "uses the default page size" {
+    provide { fs.Files = fs.memory() } {
+        assert page_size() == 25
+    }
+}
+```
+
+- Every service is an interface. Inside the function, the interface name is the
+  value: `fs.Files.read_file(path)`.
+- `provide { Service = value, ... } { ... }` binds services for its block. Each
+  value is evaluated once. An inner `provide` replaces an outer one for its
+  block.
+- A call to a function with `needs` is valid only where every needed service is
+  bound by `provide` or by the caller's own `needs`. A missing service is a
+  compile-time error that names it.
+- A function with `needs` can be used as a value where its services are bound.
+  The value captures them, so its type is the ordinary function type.
+- `main` and methods cannot declare `needs`. An exported function can need only
+  exported interfaces.
+- `spawn` can start a function with `needs`. The task gets a copy of each service.
+  This works when a copy acts like the original: every type that the program uses
+  as that interface must have only plain values and channels. `time.Clock` does,
+  and `fs.Files` does not, because `fs.memory()` has state.
+- `needs` and `provide` are ordinary identifiers everywhere else.
+
 ## Pointers
 
 Pointers are explicit and typed:
@@ -661,8 +802,13 @@ Implemented statements:
 - `break`
 - `continue`
 - `return`
-- `spawn call(...)` inside a taskgroup body
+- `spawn call(...)` inside a taskgroup or race body
+- `provide { Service = value } { ... }`
+- `assert condition` inside a test block
 - expression statements
+
+A `(` or `[` at the start of a line begins a new statement. It does not continue
+the expression on the previous line.
 
 ## Expressions
 
@@ -680,6 +826,7 @@ Implemented expressions:
 - slice literals
 - function calls
 - `taskgroup []R { ... }`
+- `race T { ... }`
 - parenthesized expressions
 - field access
 - indexing
@@ -689,10 +836,15 @@ Implemented expressions:
 - unary `&`
 - unary `*`
 - short-circuit boolean operators: `&&`, `||`
-- binary arithmetic: `+`, `-`, `*`, `/`, `%`
+- unary `-`, and binary arithmetic: `+`, `-`, `*`, `/`, `%`
+- binary bit operators: `&`, `|`, `^`, `<<`, `>>`, `>>>`
 - binary comparison: `<`, `<=`, `>`, `>=`, `==`, `!=`
 - postfix error propagation: `expr?`
 - local error handling: `expr or |err| { ... }`
+
+A line that starts with `(`, `[`, or `*` starts a new statement, such as
+`*pointer = 1`. To continue a multiplication on the next line, put the `*` at the
+end of the first line.
 
 ## Concurrency
 
@@ -730,12 +882,13 @@ Taskgroup rules:
   only `fs.read_file` has one, and other host calls must be wrapped in an
   inline function literal
 - the spawned call must return the taskgroup element type exactly
-- spawn arguments and inline-literal captures must be share-safe: scalars,
-  `str`, `error`, fixed arrays, enums, non-resource structs, typed `net.Conn`
-  and `net.Listener` references, `!T`, and `chan[T]` compose only from other
-  share-safe types; `!void` is also share-safe
-- pointers, slices, maps, interfaces, function values, file resource structs,
-  and values that contain them cannot cross the spawn boundary
+- a task owns its arguments and captures: values that move are moved into the
+  task, so two tasks never share a slice, map, or pointer. Use `clone` to give
+  each task a copy
+- function values and file resource structs cannot cross the spawn boundary, and
+  neither can values that contain them
+- an interface can cross when every type that the program uses as that interface
+  has only plain values and channels, directly or in structs, enums, and arrays
 - the share-safety restriction does not apply to results because the parent
   observes them only after the taskgroup joins
 - `spawn` is only valid inside the taskgroup body
@@ -750,16 +903,46 @@ Taskgroup rules:
 - `taskgroup []void` is valid for side-effecting tasks
 - `taskgroup []!T` is valid and yields first-class errorable values
 
-Arguments and captures cross the task boundary through shallow value copies,
-not deep copies. The transitive share-safety rule prevents those copies from
-carrying mutable aliases into another thread. Channels are the synchronized
-exception. Bare `i64` values are scalars, so the checker cannot distinguish an
-ordinary integer from a raw runtime or OS handle represented as `i64`.
+Strings and channels are the only values that tasks share. Both count their
+owners atomically, and a channel synchronizes its contents. Sending a value on a
+channel moves it. Bare `i64` values are scalars, so the checker cannot
+distinguish an ordinary integer from a raw runtime or OS handle represented as
+`i64`.
 Runtime-backed handles are kind-checked registry IDs with synchronized state,
 so invalid or concurrently used IDs do not become unchecked pointer
 dereferences. This runtime validation does not add nominal handle types or
 compile-time provenance, and raw handles remain outside the intended
 share-safe source model.
+
+### Race
+
+`race T { ... }` spawns tasks and yields the result of the first task that
+finishes:
+
+```yar
+fn limit(milliseconds i64) !str {
+    time.sleep(time.milliseconds(milliseconds)?)?
+    return error.Timeout
+}
+
+page := race !str {
+    spawn fetch("primary")
+    spawn fetch("replica")
+    spawn limit(500)
+}?
+```
+
+- The body follows the taskgroup rules. `T` is the task result type, not a
+  slice, and cannot be `void`. Use `!void` for tasks without a value.
+- The first task to finish wins, even when it finishes with an error.
+- The other tasks are canceled, and `race` joins them before it yields. No task
+  outlives the expression.
+- Cancellation is cooperative. A canceled task's sleep returns `time.Canceled`,
+  blocked channel and socket operations return `error.Closed`, and child
+  processes stop. Tasks started by a canceled task are canceled too. A task that
+  only computes runs to its end.
+- A race that spawns no task is a runtime failure.
+- `race` is an ordinary identifier everywhere else.
 
 ### Channels
 
@@ -787,8 +970,7 @@ Channel rules:
 - the implicit zero channel is closed: send and receive return `error.Closed`,
   and close is a no-op
 - the native-thread runtime supports Linux, macOS, and Windows GNU
-- unreachable channel tokens finalize their synchronized external state;
-  buffered values remain collector roots only while the channel is live
+- the last owner of a channel frees it and the values that are still buffered
 - each taskgroup join consumes its internal handle, and task accounting rejects
   overflow or underflow
 - concurrent runtime output is atomic per call; fatal paths omit diagnostics
@@ -835,6 +1017,18 @@ Supported escapes:
 - `\0` — null byte
 - `\\` — backslash
 - `\"` — double quote
+- `\$` — dollar sign
+
+`${expr}` inside a string literal inserts the text of an expression:
+
+```yar
+print("rows=${count + 1} name=${user.name}\n")
+```
+
+The expression must have a type that `to_str` accepts. The literal is equivalent
+to `"rows=" + to_str(count + 1) + ...`. Interpolations may contain nested string
+literals. A `$` that no `{` follows is an ordinary character, and `\${` writes a
+literal `${`.
 
 ### Character Literals
 
@@ -848,6 +1042,21 @@ z := '\''      // 39
 ```
 
 Supported escapes in character literals: `\n`, `\t`, `\r`, `\0`, `\\`, `\'`.
+
+### Hexadecimal Literals
+
+`0xff` is an integer literal. Its largest value is `0x7fffffffffffffff`.
+
+### Bit Operators
+
+- `a & b`, `a | b`, and `a ^ b` combine the bits of two `i32` or two `i64` values
+- `a << n` moves the bits to the left. `a >> n` moves them to the right and keeps
+  the sign. `a >>> n` moves them to the right and fills with zeros.
+- `n` has the type of `a`. A value outside 0 to 31, or 0 to 63 for `i64`, is a
+  runtime failure.
+- `&`, `<<`, `>>`, and `>>>` bind like `*`. `|` and `^` bind like `+`. So
+  `flags & mask == 0` needs no parentheses.
+- `&=`, `|=`, `^=`, `<<=`, `>>=`, and `>>>=` assign the result
 
 ### Boolean Operators
 
@@ -912,6 +1121,19 @@ fn fail() !i32 {
 
 fn main() !i32 {
     return fail()
+}
+```
+
+A `!T` function may also return a value of type `error`, which returns that
+error, and a first-class `!T` value:
+
+```yar
+fn load() !str {
+    text := fs.read_file("a") or |err| {
+        print("cannot load: ${err}\n")
+        return err
+    }
+    return text
 }
 ```
 
@@ -1186,6 +1408,8 @@ Available functions:
 - `fs.temp_dir(prefix str) !str`
 - `fs.open_read(path str) !fs.File`
 - `fs.open_write(path str) !fs.File`
+- `fs.open_shared(path str) !fs.SharedFile`
+- `fs.rename(from str, to str) !void` — replaces a file at the new path
 
 Methods on `fs.File`:
 
@@ -1193,6 +1417,24 @@ Methods on `fs.File`:
   EOF
 - `write(data str) !i32` — write data and return bytes written
 - `close() !void` — close the host file handle
+
+`fs.SharedFile` is an open file for reading and writing that tasks can share. The
+file is created if it does not exist.
+
+- `read_at(offset i64, max_bytes i32) !str` — fewer bytes than `max_bytes` mean
+  the end of the file
+- `append(data str) !void` — write all bytes at the end
+- `truncate(size i64) !void`
+- `sync() !void` — return when the data is on the disk
+- `try_lock() !bool` and `unlock() !void` — a lock against other open files of
+  the same path, also in other processes. It works only if all of them ask for it.
+- `close() !void`
+
+The `fs.Files` interface has `read_file`, `write_file`, and `remove_all`. Use it
+as a [service](#services) so that tests can replace the disk:
+
+- `fs.disk() fs.Files` — the host filesystem
+- `fs.memory() fs.Files` — an empty in-memory filesystem
 
 Filesystem errors surface through package-owned public errors:
 
@@ -1336,18 +1578,29 @@ Available functions:
 - `net.listen_stream(host str, port i32) !net.Listener` — bind and listen on a
   TCP address; empty host means the IPv4 wildcard address
 - `net.connect_stream(host str, port i32) !net.Conn` — resolve and connect
+- `net.connect_stream_within(host str, port i32, timeout_millis i32) !net.Conn` —
+  the same, or `net.Timeout` after the limit
 - `net.resolve(host str, port i32) !net.Addr` — DNS resolution; returns first
   IPv4 or IPv6 result
 
 Methods on `net.Listener`:
 
 - `accept() !net.Conn`
+- `use_certificate(certificate str, key str) !void` — make the connections that
+  `accept` returns from now on use TLS 1.3. Both values are PEM text: the
+  certificate chain, with the certificate of the server first, and its private
+  key. The handshake runs in the first `read` or `write` of the connection, under
+  its deadlines. Call it again to replace the certificate. If the two do not
+  belong together, the result is `net.InvalidCertificate`, and nothing changes.
 - `addr() !net.Addr`
 - `close() !void`
-- `shutdown_write() !void` — send EOF after queued writes while keeping reads open
 
 Methods on `net.Conn`:
 
+- `shutdown_write() !void` — send EOF after queued writes while keeping reads open
+- `start_tls(server_name str) !net.Conn` — return the encrypted form of a client
+  connection. Use only the result from then on. The server must speak TLS 1.3 and
+  have a valid certificate for the name. The read and write deadlines limit it.
 - `read(max_bytes i32) !str`
 - `write(data str) !i32` — perform one host write and return its exact byte
   count, which may be shorter than `len(data)`
@@ -1366,7 +1619,9 @@ instead store one fixed deadline measured from the setter call and shared by
 later operations in that direction. When both forms are active, the earlier
 deadline wins. Changing a deadline is not promised to interrupt a syscall that
 is already running. DNS resolution and connection creation are synchronous host
-calls and cannot be interrupted before a connection handle exists. A sibling
+calls. Only cancellation by a race, or the limit of
+`connect_stream_within`, ends them early: a canceled task gets `net.Closed`
+and the abandoned host call ends in the background. A sibling
 task can end blocked accept, read, or write by closing the typed listener or
 connection.
 `shutdown_write` serializes after earlier writes, disables further output on
@@ -1375,6 +1630,9 @@ that socket, and leaves the read half available until `close`.
 Networking errors surface through package-owned public errors:
 
 - `net.ConnectionRefused`
+- `net.InvalidCertificate`
+- `net.UntrustedCertificate`
+- `net.TLSFailure`
 - `net.Timeout`
 - `net.AddrInUse`
 - `net.ConnectionReset`
@@ -1390,7 +1648,7 @@ Networking errors surface through package-owned public errors:
 import "std/http"
 ```
 
-`http` provides bounded HTTP/1.1 server connections over `std/net`.
+`http` provides a bounded HTTP/1.1 server and client over `std/net`.
 
 Public request types:
 
@@ -1417,8 +1675,8 @@ Construction:
 - `http.text(status i32, body str) !http.Response`
 - `http.json(status i32, body str) !http.Response` — sets
   `content-type: application/json`
-- `http.route(method str, pattern str, handler fn(http.Request) !http.Response) !http.Route`
-- `http.router(routes []http.Route) !http.Router`
+- `http.route(method str, pattern str, move handler fn(http.Request) !http.Response) !http.Route`
+- `http.router(move routes []http.Route) !http.Router`
 
 Methods:
 
@@ -1434,10 +1692,12 @@ Methods:
 - `Response.status() i32`, `Response.body() str`, and
   `Response.header(name str) !str` read a response, which makes handlers
   testable without sockets
-- `Response.with_header(name str, value str) !Response` replaces existing
-  instances in an independently backed response
-- `Response.add_header(name str, value str) !Response` appends a repeated field
+- `Response.with_header(name str, value str) !Response` takes the response and
+  returns it with every existing instance of the field replaced
+- `Response.add_header(name str, value str) !Response` takes the response and
+  returns it with one more field
 - `Server.accept() !Connection`, `addr() !net.Addr`, and `close() !void`
+- `Server.use_certificate(certificate str, key str) !void` serves `https`
 - `Connection.serve(handler fn(Request) !Response) !void`, `local_addr() !net.Addr`,
   `remote_addr() !net.Addr`, and `close() !void`
 - `Router.serve(req Request) !Response` dispatches a request and has the
@@ -1502,6 +1762,22 @@ For `HEAD`, the handler is responsible for returning the metadata and body
 length that the corresponding `GET` would have produced; the serializer omits
 the body bytes.
 
+HTTPS:
+
+```yar
+server := http.listen(net.Addr{host: "", port: 443}, http.default_limits())?
+server.use_certificate(fs.read_file("chain.pem")?, fs.read_file("key.pem")?)?
+```
+
+- Call `use_certificate` before the first `accept`. A server without it speaks
+  plain HTTP.
+- To renew the certificate, call it again while the server runs. Open connections
+  continue.
+- The handshake runs in `Connection.serve`, so a slow client does not block
+  `accept`. The read timeout limits the handshake and the request together.
+- A failed handshake is `net.TLSFailure`. A client that speaks plain HTTP to the
+  server also gets this result.
+
 Routing:
 
 ```yar
@@ -1535,16 +1811,107 @@ other path receives a bodyless `404`. The handler receives the request with
 `path_values` filled in. `Router` holds function values, so it is not
 share-safe; build one router per worker task.
 
-The package does not provide an HTTP client, TLS, keep-alive, pipelining,
-upgrades, compression, middleware, or streaming body APIs.
+Client:
+
+```yar
+response := http.get("https://example.com/todos/1")?
+print("${response.status()} ${response.body()}\n")
+
+request := http.client_request("PUT", "http://localhost:8080/todos/1", body)?
+request = request.with_header("content-type", "application/json")?
+updated := request.send(http.limits(32768, 1048576, 10000, 2000)?)?
+```
+
+- `http.get(url str) !Response` and
+  `http.post(url str, content_type str, body str) !Response` use
+  `http.default_limits()`.
+- `http.client_request(method str, url str, body str) !http.ClientRequest`
+  checks the method and the URL. `ClientRequest.with_header(name, value)` takes
+  the request and returns it with the field replaced.
+  `ClientRequest.send(limits http.Limits) !Response` sends it.
+- The URL starts with `https://` or `http://`. Another scheme is
+  `http.UnsupportedScheme`. A fragment is not sent.
+- `https` uses TLS 1.3. The certificate must be valid for the host in the
+  URL, or the result is `net.UntrustedCertificate`. No option turns this off.
+  The trusted roots are the ones that Homebrew or the operating system has. To trust other roots,
+  set `SSL_CERT_FILE` to a PEM file, which replaces them.
+- The write timeout limits the connection, and then the TLS handshake and the
+  sending of the request.
+  The read timeout limits the wait for the complete response. A late step is
+  `net.Timeout`.
+- A status such as 404 is a response, not an error. The client does not follow
+  redirects or retry.
+- A malformed or incomplete response is `http.InvalidResponse`. A body above the
+  limit is `http.BodyTooLarge`.
+- A received response keeps its framing fields, so build a new response to pass
+  it on from a handler.
+
+The package does not provide keep-alive, pipelining, HTTP/2, upgrades, compression, middleware, or streaming body APIs.
 
 HTTP-owned errors are `http.BadRequest`, `http.BodyTooLarge`,
 `http.ExpectationFailed`, `http.HeaderNotFound`, `http.HeaderTooLarge`,
 `http.HTTPVersionNotSupported`, `http.InvalidArgument`,
 `http.InvalidResponse`, `http.PathValueNotFound`, `http.RouteConflict`,
-`http.URITooLong`, `http.UnsupportedMethod`, and
+`http.URITooLong`, `http.UnsupportedMethod`, `http.UnsupportedScheme`, and
 `http.UnsupportedTransferEncoding`. Network and handler failures preserve their
 original error identities.
+
+### HTTP APIs from an interface
+
+`@derive(http)` before an interface generates the server and the client of an
+HTTP API. The file must import `std/http` and `std/json`.
+
+```yar
+error NotFound
+
+@derive(http)
+@status(404, error.NotFound)
+interface Todos {
+    @get("/todos")
+    list(done *bool, limit i32) ![]Todo
+
+    @post("/todos")
+    create(draft Draft) !Todo
+
+    @get("/todos/{id}")
+    find(id i64) !Todo
+
+    @delete("/todos/{id}")
+    remove(id i64) !void
+}
+```
+
+- `todos_serve(api Todos, request http.Request) !http.Response` calls the method
+  that fits the request. `api` is any value with these methods.
+- `todos_client(client http.Client) TodosClient` makes a value with the same
+  methods that sends requests. It satisfies `Todos` too, so a test can use the
+  service with or without the network. `http.Client` has `with_header(name, value)`
+  and `with_limits(limits)`.
+
+```yar
+connection.serve(fn(request http.Request) !http.Response {
+    return todos_serve(store, request)
+})?
+
+api := todos_client(http.client("http://127.0.0.1:8080")?)
+todo := api.find(7)?
+```
+
+Each method has one of `@get`, `@post`, `@put`, `@patch`, and `@delete` with a
+path, and returns an errorable result.
+
+- A parameter with the name of a path part, such as `{id}`, comes from the path.
+  It is `str`, `i32`, or `i64`. `{name...}` takes the rest of the path as `str`.
+- Another `str`, `bool`, `i32`, or `i64`, or a pointer to one, comes from the
+  query. A pointer is optional.
+- One parameter of another type is the JSON body. It needs `@derive(json)` or a
+  type that JSON supports. `@get` and `@delete` have no body.
+- A result is JSON with status 200. A `void` result is status 204.
+
+`@status(code, error.Name)` connects an error with a status. The server sends the
+status, and the client returns the same error. Another error of the service is
+status 500, and its name does not go to the client. A request that does not fit
+gets 400, 404, 405, or 415.
 
 ### `url`
 
@@ -1599,9 +1966,11 @@ Functions:
 - `json.int(value i64) json.Value`
 - `json.number(text str) !json.Value` — validates JSON number text
 - `json.get(value json.Value, name str) !json.Value`
+- `json.get_optional(value json.Value, name str) !json.Value` — returns `Null` for
+  a missing member
 - `json.is_null(value json.Value) bool`
 - `json.as_bool`, `json.as_str`, `json.as_i64`, `json.as_i32`,
-  `json.as_array`, and `json.as_object` return the typed payload
+  `json.as_array`, and `json.as_object` return a copy of the typed payload
 
 Example:
 
@@ -1633,6 +2002,32 @@ names return `json.DuplicateName`, and nesting deeper than 128 returns
 `get` returns `json.NotFound` for a missing member. Accessors return
 `json.TypeMismatch` when the value has a different kind.
 
+`@derive(json)` before a struct generates its encoder and decoder. The file must
+import `std/json`:
+
+```yar
+@derive(json)
+pub struct Todo {
+    pub id i64
+    pub title str
+    pub tags []str
+    pub parent *Todo
+}
+
+todo := todo_from_json(json.parse(body)?)?
+text := json.encode(todo.to_json())?
+```
+
+- The generated functions are `(value Todo) to_json() json.Value` and
+  `todo_from_json(input json.Value) !Todo`. The decoder name is the struct name
+  in snake case. Both are exported when the struct is.
+- Field types are `bool`, `i32`, `i64`, `str`, `[]T`, `map[str]T`, `*T`, and
+  structs that have the same two functions, derived or handwritten. Other field
+  types and generic structs are rejected.
+- Members use the field names. The decoder ignores unknown members. A missing
+  member is `json.NotFound`, except that a missing or `null` pointer field
+  is `nil`.
+
 ### `time`
 
 ```
@@ -1655,7 +2050,8 @@ Clocks and sleep:
 - `time.now() !time.Timestamp`
 - `time.instant() time.Instant`
 - `time.sleep(duration time.Duration) !void` — blocks the calling native task
-  thread for at least the span; negative spans return `time.InvalidArgument`
+  thread for at least the span; negative spans return `time.InvalidArgument`, and
+  a sleep in a canceled task returns `time.Canceled`
 
 Durations:
 
@@ -1698,8 +2094,44 @@ elapsed := time.instant_difference(time.instant(), start)?
 print(created + " in " + to_str(time.duration_nanoseconds(elapsed)) + "ns\n")
 ```
 
-Local and named timezones, timers, tickers, and cancellable sleep are not
-provided.
+The `time.Clock` interface has `now` and `sleep`. Use it as a
+[service](#services) so that tests control the time:
+
+- `time.system_clock() time.Clock` — the host clock
+- `time.simulated_clock(start time.Timestamp) time.Clock` — a clock for tests
+
+Simulated time stands still while a task can run. When all tasks are blocked in a
+channel, a `taskgroup`, a `race`, or a simulated sleep, it moves to the earliest
+sleep and wakes that one task. Equal wake times follow the order of the spawns.
+So a test of a one-hour timeout takes no real time and gives the same result
+every time:
+
+```yar
+fn fetch() !str needs { time.Clock } {
+    return race !str {
+        spawn download()
+        spawn give_up(time.hours(1))
+    }
+}
+
+test "gives up after an hour" {
+    provide { time.Clock = time.simulated_clock(start) } {
+        fetch() or |err| {
+            assert err == error.TooSlow
+            return
+        }
+        assert false
+    }
+}
+```
+
+- Real work, such as file or network I/O and `time.sleep`, counts as running, so
+  simulated time waits for it.
+- Tasks that do not sleep still run in parallel, in any order.
+- All simulated clocks in a process share the flow of time. Each one starts at
+  its own `start`.
+
+Local and named timezones, timers, and tickers are not provided.
 
 ### `testing`
 
@@ -1739,9 +2171,332 @@ Explicit failure:
 
 - `testing.fail(t *testing.T, msg str) void`
 
+Generated inputs for [property tests](#property-tests), on `*testing.Gen`:
+
+- `range_i32(name, low, high)` and `range_i64(name, low, high)` — both bounds are
+  included
+- `any_i32(name)`, `any_i64(name)`, `any_bool(name)`, `any_str(name)`,
+  `any_i32s(name)`, `any_i64s(name)`, and `any_strs(name)`
+
+`name` labels the value in a failure report.
+`testing.falsify(property fn(*testing.Gen) !str) str` is the entry point that the
+generated runner uses.
+
+### `cli`
+
+```
+import "std/cli"
+```
+
+`@derive(cli)` before a struct generates a command-line parser for it. The
+comments above the struct and its fields become the help text.
+
+```yar
+import "std/cli"
+
+// Prints a greeting.
+@derive(cli)
+struct Greet {
+    // Who to greet.
+    name str
+    // How many times.
+    count *i32
+    loud bool
+    others []str
+}
+
+fn main() i32 {
+    args := cli.args()
+    options := greet_from_args(args) or |err| {
+        return args.report()
+    }
+    print("hello ${options.name}\n")
+    return 0
+}
+```
+
+```
+$ greet --help
+Prints a greeting.
+
+usage: greet [options] <name> [others...]
+
+arguments:
+  <name>          Who to greet.
+  [others...]
+
+options:
+  --count NUMBER  How many times.
+  --loud
+  --help          Show this help.
+```
+
+| Field type          | On the command line                               |
+| ------------------- | ------------------------------------------------- |
+| `str`, `i32`, `i64` | a required argument, in the order of the fields   |
+| `*str`, `*i32`, `*i64` | `--name VALUE` or `--name=VALUE`; `nil` if absent |
+| `bool`              | `--name`; `false` if absent                       |
+| `[]str`, `[]i32`, `[]i64` | all arguments that are left; must come last |
+
+- The generated function is `greet_from_args(args *cli.Args) !Greet`. Its name is
+  the struct name in snake case, and it is exported when the struct is.
+- `cli.args() *cli.Args` reads the arguments of the program.
+  `cli.from(move argv []str) *cli.Args` takes a program name and arguments, for
+  tests.
+- The parser returns `cli.Help` for `--help` or `-h`, and `cli.Usage` for wrong
+  arguments. `args.report() i32` prints the help and returns 0, or prints what is
+  wrong to stderr and returns 2.
+- An underscore in a name becomes a dash: `dry_run` is `--dry-run`. `--` ends the
+  options. A word such as `-5` is a value.
+- `args.help()` and `args.usage()` return the text.
+
+Without the derive, call `describe`, `argument`, `option`, `flag`, and `rest` on
+`*cli.Args`, then `parse`, and read values with `has`, `count`, `as_str`,
+`as_i32`, and `as_i64`.
+
+### `crypto`
+
+```
+import "std/crypto"
+```
+
+The cryptography that `std/net` uses for TLS, written in Yar. No expert has
+audited it. Values are byte strings.
+
+- `random(count i32) !str` — secret random bytes from the operating system
+- `equal(a, b str) bool` — a comparison whose time does not depend on the content
+- `sha256`, `sha384`, `sha512`, `hmac_sha256(key, data)`, `hkdf_extract`, and
+  `hkdf_expand`. The results are bytes and not hexadecimal text.
+- `seal(cipher, key, nonce, extra, data) !str` and `open(...) !str` — encrypt and
+  decrypt with `Cipher.ChaCha20Poly1305` or `Cipher.AES128GCM`. Never use a nonce
+  twice with one key.
+- `x25519(secret, point) !str` and `x25519_public(secret) !str`
+- `sign_ecdsa`, `verify_ecdsa`, and `ecdsa_public` for the curves `P256` and
+  `P384`
+- `rsa_key(modulus, exponent) !RSAKey` with `verify_pkcs1` and `verify_pss`
+- `certificates_from_pem`, `private_key_from_pem`, and
+  `verify_server(chain, roots, name, now) !void`
+
+A wrong signature or changed data is `crypto.InvalidSignature`. `random` works on
+systems with `/dev/urandom` and returns `crypto.RandomUnavailable` elsewhere.
+
+### `sql`
+
+```
+import "std/sql"
+```
+
+An embedded SQL database in one file, written in Yar.
+
+```yar
+import "std/sql"
+
+@derive(sql)
+struct Todo {
+    id i64
+    title str
+    done bool
+    priority *i32
+}
+
+fn main() !i32 {
+    db := sql.open("todos.db")?
+    db.script("create table if not exists todos (id integer primary key, title text not null, done boolean not null default false, priority integer)")?
+    db.execute("insert into todos (title) values (?)", []sql.Value{sql.text("ship it")})?
+    rows := db.query("select * from todos where done = ?", []sql.Value{sql.boolean(false)})?
+    for i := 0; i < len(rows); i += 1 {
+        todo := todo_from_row(rows[i])?
+        print("${todo.id} ${todo.title}\n")
+    }
+    db.close()?
+    return 0
+}
+```
+
+- `sql.open(path str) !sql.Database` creates the file if it does not exist. The
+  path `:memory:` gives an empty database without a file.
+- `db.execute(sql str, params []sql.Value) !i64` runs one statement and returns
+  the number of rows that it changed.
+- `db.query(sql str, params []sql.Value) ![]sql.Row` runs one statement and
+  returns all rows. A result can have at most 64 MiB; more is `LimitExceeded`.
+- `db.query_one(sql str, params []sql.Value) !sql.Row` returns the first row, or
+  `sql.NoRows`.
+- `db.script(sql str) !void` runs any number of statements without parameters. If
+  one fails, none of them has an effect.
+- `db.transaction(body fn(sql.Database) !void) !void` gives `body` a database to
+  use inside the transaction. It keeps the changes when `body` succeeds. When
+  `body` returns an error, or the task is canceled, it undoes them.
+- `db.message() str` explains the last error, for example
+  `not unique: todos (title)`.
+- `db.close() !void` closes the database.
+
+```yar
+db.transaction(fn(tx sql.Database) !void {
+    tx.execute("update accounts set total = total - 5 where id = 1", []sql.Value{})?
+    tx.execute("update accounts set total = total + 5 where id = 2", []sql.Value{})?
+})?
+```
+
+Always pass values as parameters, not inside the SQL text. The number of
+parameters must match the SQL. `sql.text`, `sql.integer`, `sql.boolean`, and
+`sql.decimal` make them, and the variants of `sql.Value` are `Null`, `Integer`,
+`Decimal`, `Text`, `Boolean`, and `Blob`.
+
+A row has `get`, `is_null`, `as_str`, `as_i64`, `as_i32`, `as_bool`, and
+`columns`. The typed reads do not convert: a wrong type is `sql.TypeMismatch`,
+and an unknown column is `sql.NotFound`.
+
+`@derive(sql)` generates `todo_from_row(row sql.Row) !Todo`. Each field reads the
+column with its name. Fields are `str`, `i32`, `i64`, or `bool`, or a pointer to
+one of these, which is `nil` for NULL.
+
+Tasks can share a `Database`. Their statements run one after the other. While a
+transaction is open, statements that do not use its database wait. After about 5
+seconds they return `sql.Busy`. More than one process can open the same file.
+
+**Statements**
+
+- `select` with `distinct`, `join`, `left join`, `cross join`, `where`,
+  `group by`, `having`, `order by`, `limit`, `offset`, `union`, `union all`,
+  `with`, and `with recursive`.
+- `insert` with rows or a query, `on conflict (columns) do nothing` or
+  `do update set`, where `excluded` is the new row. `update` and `delete`. All
+  three can have `returning`.
+- `create table`, `drop table`, `create index`, `create unique index`,
+  `drop index`, and `alter table` with `add column` or `drop column`.
+
+**Columns** have the type `integer`, `decimal`, `text`, `boolean`, or `blob`. The
+rules are `primary key`, `unique`, `not null`, `default`, `check`, and
+`references` with `on delete restrict`, `cascade`, or `set null`. An `integer`
+primary key without a value gets the next number.
+
+**Expressions** have `and`, `or`, `not`, comparisons, `is null`,
+`is distinct from`, `in`, `between`, `like`, `exists`, `case`, `cast`, `||`,
+arithmetic, and queries in parentheses. The functions are `abs`, `coalesce`,
+`instr`, `length`, `lower`, `max`, `min`, `now`, `nullif`, `replace`, `round`,
+`substr`, `trim`, `typeof`, and `upper`. The aggregates are `avg`, `count`,
+`max`, `min`, `string_agg`, and `sum`. `like` and names in SQL do not depend on
+the case of ASCII letters. A name in double quotes keeps its case.
+
+**Values are strict.** A comparison between two types, or a value of the wrong
+type for a column, is `sql.TypeMismatch`. A condition must be a boolean. Decimals
+are exact and have at most 18 digits. `1 / 3.0` keeps 17 digits. An arithmetic
+result that does not fit is `sql.OutOfRange`.
+
+All rows are in memory, so a database must fit into it. A statement that changes
+rows returns when they are on the disk. A crash loses only a transaction that had
+not returned. A file with damage is `sql.Corrupt`.
+
+The other errors are `CannotOpen`, `Constraint`, `InvalidArgument`,
+`InvalidSQL`, and `IO`. A closed database gives `error.Closed`, and so does a
+query in a canceled task.
+
+### `verify`
+
+```
+import "std/verify"
+```
+
+Checks every state that a small model of a system can reach. A property test
+tries some inputs; a model check leaves out none.
+
+```yar
+import "std/verify"
+
+fn is_exclusive(lock Lock) bool {
+    return lock.at[0] != 2 || lock.at[1] != 2
+}
+
+test "only one worker is inside" {
+    assert verify.always[Lock](verify.Model[Lock]{
+        start: []Lock{Lock{at: []i32{0, 0}}},
+        next: lock_steps,
+        key: fn(lock Lock) str { return "${lock.at[0]}${lock.at[1]}" },
+    }, is_exclusive) == ""
+}
+```
+
+```
+left:  the condition is false after:
+  start: 00
+  0 waits: 10
+  0 enters: 20
+  1 waits: 21
+  1 enters: 22
+```
+
+- `verify.Model[S]` has `start []S`, `next fn(S) []verify.Step[S]`,
+  `key fn(S) str`, and `max_states i32`. Equal keys must mean equal states.
+- `verify.Step[S]` has `action str` and `state S`.
+- `verify.always[S](model, holds fn(S) bool) str` — the condition holds in every
+  state.
+- `verify.never_stuck[S](model, is_end fn(S) bool) str` — every state has a next
+  step or is a wanted end.
+- `verify.can_reach[S](model, goal fn(S) bool) str` — some steps lead to the goal
+  from every state.
+- `verify.eventually[S](model, goal fn(S) bool) str` — every sequence of steps
+  leads to the goal. A step that stays possible can be put off for ever, so a
+  model without fairness often fails this.
+
+Each function returns an empty string when the property holds, and otherwise a
+report with the shortest steps to the state. A search stops at `max_states`,
+which is 100000 when it is 0 or omitted. A search that stopped without a
+counterexample returns a report too, because the result is unknown.
+
+The model is separate code. A pass says nothing about a program that does not
+follow it. `testdata/verify` has a complete example.
+
 ## Testing
 
-The `yar test` command discovers, compiles, and runs test functions.
+The `yar test` command discovers, compiles, and runs test blocks and test
+functions.
+
+### Test Blocks
+
+A `test` block sits in any file of the entry package, next to the code that it
+tests:
+
+```yar
+test "greets by name" {
+    assert greet("yar") == "hello, yar"
+}
+```
+
+- `yar test` runs test blocks. `yar check` type-checks them, including those in
+  `*_test.yar` files. `build`, `run`, and `emit-ir` omit them.
+- Test names must be unique in the package. Test blocks in imported packages
+  are ignored.
+- `assert condition` ends the test when the condition is false. The report shows
+  the file, the line, the source of the condition, and the values of both sides
+  of a comparison. Each operand is evaluated once.
+- `?` works in a test block. An error that reaches the end of the block fails
+  the test.
+- A bare `return` passes the test. `return value` is rejected.
+- `test` and `assert` are ordinary identifiers everywhere else. A function
+  literal inside a test block cannot use `assert`.
+
+### Property Tests
+
+A test block with parameters runs against generated inputs:
+
+```yar
+test "sorted" (items []i32) {
+    assert is_sorted(items)
+}
+```
+
+```
+FAIL: sorted
+    failed on case 3, shrunk to:
+      items = [0, -1]
+    main.yar:12: assertion failed: is_sorted(items)
+```
+
+- Input types are `bool`, `i32`, `i64`, `str`, `[]i32`, `[]i64`, `[]str`, and
+  `*testing.Gen`. Use `*testing.Gen` to choose ranges in the block.
+- Each test runs 200 cases. A failing input is shrunk to a smaller input that
+  still fails, and the report shows it as Yar values.
+- Inputs are deterministic, so the same program fails on the same case.
 
 ### Test Files
 
@@ -1789,7 +2544,7 @@ fn test_divide_by_zero(t *testing.T) void {
 ### Running Tests
 
 ```
-yar test <path>
+yar test [--fresh] [path]
 ```
 
 Output:
@@ -1805,6 +2560,24 @@ PASS: test_greeting
 
 Exit code is `0` when all tests pass, `1` when any test fails.
 
+### Saved Results
+
+`yar test` skips a test that passed before when no code that it can reach has
+changed. The report shows it as `PASS: name (cached)`.
+
+- An edit reruns only the tests that can reach the edited code. Moving code to
+  another line reruns nothing.
+- A failed test always runs again.
+- A test always runs when it can reach output, files, the network, the clock,
+  the environment, a process, a taskgroup, a `race`, or a channel operation. A
+  test that replaces such a service with an in-memory one can be skipped.
+- A new compiler runtime, C compiler, or target reruns every test.
+- `--fresh` runs every test. A run with `YAR_MEMORY_CHECK` set does the same and
+  saves nothing.
+
+Results are in the `tests` directory of the [cache](#cache). Deleting them is
+safe.
+
 ## Compiler CLI
 
 `yar --help` and `yar --version` report root information, and
@@ -1814,8 +2587,17 @@ project, target, or external tool.
 The host execution form is:
 
 ```bash
-yar run <file-or-directory> [-- <argument>...]
+yar run [file-or-directory] [-- <argument>...]
 ```
+
+`check`, `emit-ir`, `build`, `run`, and `test` use the current directory when no
+path is given.
+
+`yar new <directory>` creates a directory with `yar.toml` and a `main.yar` that
+has a program and two tests. It refuses a directory that already exists.
+
+`yar lsp` serves an editor through the Language Server Protocol on stdin and
+stdout. See [Editor Support](#editor-support).
 
 When arguments are present, the `--` delimiter is required. Every value after
 it is forwarded unchanged after the temporary executable's argv element zero.
@@ -1835,6 +2617,30 @@ containment boundary.
 These settings belong to the Rust CLI. Source-level `std/process` timeouts,
 capture caps, and cancellation are explicit function arguments and are not
 configured or overridden by the CLI environment variables.
+
+## Editor Support
+
+An editor starts `yar lsp` for `.yar` files. No option is needed. For example,
+in Neovim 0.11 or later, which otherwise takes `.yar` files for YARA rules:
+
+```lua
+vim.filetype.add({ extension = { yar = "yar" } })
+vim.lsp.config.yar = { cmd = { "yar", "lsp" }, filetypes = { "yar" } }
+vim.lsp.enable("yar")
+```
+
+The server provides:
+
+- the errors of `yar check`, for unsaved text, in every package with an open file
+- hover text with the declaration and the comment above it
+- go to definition and find references across the loaded packages
+- document symbols
+- completion of names, types, and members
+
+All of this works while the code has errors, but a type can be unknown until the
+error is fixed. The server does not format or rename. It cannot open the source
+of the standard library. It finds references only in the packages that the
+current package loads, not in packages that import it.
 
 ## Dependencies
 
@@ -1986,6 +2792,7 @@ the command rather than among command arguments.
 
 | Command                            | Description                      |
 | ---------------------------------- | -------------------------------- |
+| `yar new <directory>`              | Create a project with tests      |
 | `yar init`                         | Create `yar.toml`                |
 | `yar add <alias> <url> --tag=v1.0` | Add dependency                   |
 | `yar remove <alias>`               | Remove dependency                |
@@ -2042,7 +2849,8 @@ consult project or dependency sources.
 
 Dependencies are cached globally under `$HOME/Library/Caches/yar/deps/` on
 macOS and `$HOME/.cache/yar/deps/` on other supported hosts. Override the root
-with `YAR_CACHE`.
+with `YAR_CACHE`. The `tests` directory under this root holds saved test
+results.
 
 `yar fetch` verifies existing entries before reporting success. For a missing
 entry it fetches the locked commit directly, checks the checkout's HEAD, lock

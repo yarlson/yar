@@ -29,10 +29,14 @@ These are possible directions, not commitments:
   smaller data-modeling feature cannot solve the same programs;
 - richer data modeling only when concrete programs expose a gap not solved by
   current structs, enums, interfaces, and generics;
-- HTTP clients, TLS, keep-alive, or streaming bodies only through separate
+- keep-alive or streaming bodies only through separate
   proposals grounded in the bounded server connection API;
 - additional standard-library capabilities driven by real compiler or tooling
   pressure;
+- shared ownership for graphs, if programs show that indexes are not enough;
+- a WebAssembly target;
+- formatting and renaming in the language server;
+- more derives, such as command-line arguments;
 - carefully scoped diagnostics and developer-experience improvements.
 
 ## Deferred by default

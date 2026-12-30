@@ -143,6 +143,9 @@ Functions:
 - `temp_dir(prefix str) !str`
 - `open_read(path str) !File`
 - `open_write(path str) !File`
+- `open_shared(path str) !SharedFile` — not a resource type, because each call
+  names its position, so tasks can share it
+- `rename(from str, to str) !void`
 
 Methods on `File`:
 
@@ -276,6 +279,8 @@ Functions:
   the IPv4 wildcard address
 - `connect_stream(host str, port i32) !Conn` — synchronous DNS resolution and TCP
   connection creation
+- `connect_stream_within(host str, port i32, timeout_millis i32) !Conn` — the same
+  with a time limit
 - `resolve(host str, port i32) !Addr` — return the first IPv4 or IPv6 result
 
 Methods on `Listener`:
@@ -283,10 +288,13 @@ Methods on `Listener`:
 - `accept() !Conn`
 - `addr() !Addr`
 - `close() !void`
-- `shutdown_write() !void` — finish output while preserving reads
+- `use_certificate(certificate str, key str) !void` — use TLS for later accepted
+  connections
 
 Methods on `Conn`:
 
+- `start_tls(server_name str) !Conn` — run a verified TLS client handshake
+- `shutdown_write() !void` — finish output while preserving reads
 - `read(max_bytes i32) !str`
 - `write(data str) !i32` — one host write returning its exact, possibly short,
   byte count
@@ -301,6 +309,9 @@ Methods on `Conn`:
 Errors:
 
 - `net.ConnectionRefused`
+- `net.UntrustedCertificate`
+- `net.TLSFailure`
+- `net.InvalidCertificate`
 - `net.Timeout`
 - `net.AddrInUse`
 - `net.ConnectionReset`
@@ -321,12 +332,13 @@ disables a timeout; changing it is not promised to interrupt a syscall already
 in progress. The `*_deadline_after` variants instead anchor one fixed deadline
 at the setter call, shared by all later operations in that direction; zero
 disables it. When both are set, the earlier per-operation or fixed deadline
-wins. Synchronous DNS and connect cannot be interrupted before a handle exists.
+wins. Only race cancellation ends synchronous DNS and connect before a handle
+exists; the abandoned host call then finishes on its own thread.
 Resolver failure is `net.NotFound`.
 
 ### `http`
 
-Pure-Yar bounded HTTP/1.1 server handling over `net`.
+Pure-Yar bounded HTTP/1.1 server and client over `net`.
 
 Public types:
 
@@ -347,8 +359,8 @@ Functions:
 - `response(status i32, body str) !Response`
 - `text(status i32, body str) !Response`
 - `json(status i32, body str) !Response`
-- `route(method str, pattern str, handler fn(Request) !Response) !Route`
-- `router(routes []Route) !Router`
+- `route(method str, pattern str, move handler fn(Request) !Response) !Route`
+- `router(move routes []Route) !Router`
 
 Methods:
 
@@ -381,7 +393,25 @@ rejects routes with the same method and segment shape. Routers hold function
 values and are not share-safe.
 
 The caller owns the accept loop, concurrency, cancellation, logging, and error
-policy. HTTP clients, TLS, keep-alive, upgrades, compression, middleware, and
+policy.
+
+`client.yar` sends one request per connection. It shares the head, chunk, and
+header parsers with the server, maps their `BadRequest` to `InvalidResponse`,
+and rejects a response with ambiguous framing. When a write fails, it still
+reads, because a server can answer before it reads the whole request. For
+`https`, it calls `Conn.start_tls` before the request.
+
+`Server.use_certificate` keeps the certificate in the listener, and `accept` gives
+each connection a session. The handshake runs in the first read or write.
+
+`net/tls.yar` is a TLS 1.3 client and server over `Conn`. The state for reading
+and the state for writing move through two channels, so one task can read while
+another writes. The runtime knows nothing about TLS. The trusted roots are the
+first readable file of a fixed list in `trusted_roots`.
+
+`api.yar` has the parts that `@derive(http)` calls.
+
+Keep-alive, HTTP/2, upgrades, compression, middleware, and
 streaming body APIs are not part of the package.
 
 ### `url`
@@ -433,11 +463,60 @@ Functions:
 
 - `new(name str) *T` — construct the private test state used by the generated
   runner
+- `save_results(path str, results str) void` — used by the generated runner to
+  tell `yar test` which tests passed
 - `equal[V](t *T, got V, want V) void` — equality assertion with "got X, want Y" message via `to_str`
 - `not_equal[V](t *T, got V, want V) void` — inequality assertion
 - `is_true(t *T, value bool) void`
 - `is_false(t *T, value bool) void`
 - `fail(t *T, msg str) void` — explicit failure with message
+
+### `cli`
+
+Command-line parsing, written in Yar over `process.args` and `stdio.eprint`.
+
+- `derive.rs` generates source that describes the fields, calls `parse`, and
+  reads the values. The parser takes help text from the source file, because
+  tokens carry no comments.
+- `parse` checks numbers, so the readers do not fail after it.
+- `Args` keeps the message for `report`, because an error value has no payload.
+
+### `crypto`
+
+Pure Yar. `aes.yar` uses bit slicing and no tables, and `bignum.yar` uses
+Montgomery multiplication without branches on secret values. `x509.yar` checks
+chains, names, name constraints, dates, key usage, and path lengths.
+
+### `sql`
+
+Pure Yar over `fs.SharedFile`.
+
+- `token.yar` and `parser.yar` make a `Statement`. `select.yar` resolves names and
+  runs queries, `eval.yar` runs expressions, and `write.yar` runs the statements
+  that change data or tables.
+- `store.yar` keeps rows in an arena. An index is a list of blocks with the places
+  of rows. Index 0 orders the rows by id.
+- Every change has an `Undo`. A failed statement goes back to its mark, and a
+  failed transaction goes back to the start.
+- `log.yar` is the file: one record with a checksum for each transaction. The
+  format is at the top of the file. Opening a database replays the log. A bad last
+  record is a crash and is cut off. A bad record before a good one is `Corrupt`.
+- When most of the log is old, `compact` writes a new file and renames it. A
+  record in the old file tells other processes to open the new one.
+- `database.yar` moves the one `State` through a channel, so tasks take turns.
+- `derive.rs` generates the row decoders.
+
+### `verify`
+
+Explicit-state model checking, written in Yar without host access.
+
+- `explore` walks the states breadth-first, so each parent link is part of a
+  shortest path. `key` identifies a state.
+- `always` and `eventually` stop at a state that decides the result.
+  `can_reach` walks the edges backwards from the goal, and `eventually` removes
+  the states whose steps all lead to the goal.
+- A search that reaches `max_states` without a counterexample returns a report,
+  never an empty string.
 
 ## Constraints
 
@@ -448,7 +527,7 @@ Functions:
   filesystem and environment behavior, `std::net` for TCP, and the shared
   `yar-process-control` crate for child execution. Platform-specific code owns
   only the contracts that differ: Unix path bytes, process groups and signals,
-  Windows path conversion and Job Objects, and GC stack discovery. Runtime
+  and Windows path conversion and Job Objects. Runtime
   bundles carry the complete ordered native-library contract for each Rust
   static library target, including `ws2_32` on Windows.
 - The `net` package exposes typed share-safe references backed by kind-checked,
