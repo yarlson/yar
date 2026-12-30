@@ -25,6 +25,7 @@ use std::os::unix::{
     process::{CommandExt, ExitStatusExt},
 };
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const FIRST_POLL_INTERVAL: Duration = Duration::from_micros(100);
 const CAPTURE_CLEANUP_GRACE: Duration = Duration::from_secs(5);
 #[cfg(unix)]
 const TERMINATION_GRACE: Duration = Duration::from_secs(5);
@@ -967,6 +968,7 @@ fn wait(
 
     #[cfg(unix)]
     let mut interruption: Option<(i32, Instant)> = None;
+    let started = Instant::now();
     loop {
         let now = Instant::now();
 
@@ -1061,8 +1063,14 @@ fn wait(
         let sleep_for = interruption.map_or(sleep_for, |(_, expires_at)| {
             sleep_for.min(expires_at.saturating_duration_since(now))
         });
-        thread::sleep(sleep_for.min(POLL_INTERVAL));
+        thread::sleep(sleep_for.min(poll_interval(started)));
     }
+}
+
+/// Grows with the time so far, so that a short program does not wait long for
+/// the notice of its end, and a long one does not cost much.
+fn poll_interval(started: Instant) -> Duration {
+    (started.elapsed() / 10).clamp(FIRST_POLL_INTERVAL, POLL_INTERVAL)
 }
 
 fn spawn_reader<R>(
@@ -1082,7 +1090,29 @@ where
             source,
         })?;
     }
+    #[cfg(unix)]
+    let pipe = pipe.map(PollingReader);
     spawn_reader_inner(pipe, stream, limit, events, program)
+}
+
+/// Waits for data in a nonblocking pipe, but not longer than one interval, so
+/// that the reader can stop.
+#[cfg(unix)]
+struct PollingReader<R>(R);
+
+#[cfg(unix)]
+impl<R: Read + AsRawFd> Read for PollingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let mut request = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let interval = i32::try_from(POLL_INTERVAL.as_millis()).expect("short interval");
+        // SAFETY: the request is one live element, and the pipe is open.
+        unsafe { libc::poll(&raw mut request, 1, interval) };
+        self.0.read(buffer)
+    }
 }
 
 fn spawn_reader_inner<R>(
@@ -1104,7 +1134,7 @@ where
         .name(format!("yar-{stream}-reader"))
         .spawn(move || {
             let mut output = Vec::new();
-            let mut buffer = [0_u8; 8192];
+            let mut buffer = [0_u8; 65536];
             let mut limit_reported = false;
             loop {
                 if reader_stop.load(Ordering::Acquire) {
@@ -1113,10 +1143,6 @@ where
                 let count = match pipe.read(&mut buffer) {
                     Ok(count) => count,
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        if reader_stop.load(Ordering::Acquire) {
-                            return Ok(output);
-                        }
-                        thread::sleep(POLL_INTERVAL);
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -1149,6 +1175,12 @@ struct ReaderHandle {
     stop: Arc<AtomicBool>,
 }
 
+#[cfg(unix)]
+trait CapturePipe: Read + AsRawFd + Send + 'static {
+    fn configure(&self) -> io::Result<()>;
+}
+
+#[cfg(windows)]
 trait CapturePipe: Read + Send + 'static {
     fn configure(&self) -> io::Result<()>;
 }
@@ -1204,6 +1236,7 @@ fn join_readers(
 ) -> Result<(Vec<u8>, Vec<u8>), ProcessError> {
     #[cfg(windows)]
     let _ = child;
+    let started = Instant::now();
     while stdout
         .as_ref()
         .is_some_and(|reader| !reader.join.is_finished())
@@ -1259,7 +1292,7 @@ fn join_readers(
             deadline
                 .remaining(now)
                 .unwrap_or(POLL_INTERVAL)
-                .min(POLL_INTERVAL),
+                .min(poll_interval(started)),
         );
     }
     let stdout = join_finished_reader(stdout, "stdout", program)?;
@@ -2027,6 +2060,21 @@ mod tests {
             .status()
             .unwrap();
         assert!(!status.success(), "descendant {pid} survived parent exit");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_output_does_not_wait_for_the_poll_interval() {
+        let mut command = Command::new("head");
+        command.args(["-c", "33554432", "/dev/zero"]);
+        let deadline = Deadline::after(Duration::from_secs(20)).unwrap();
+        let limits = CaptureLimits::new(usize::MAX, usize::MAX);
+        let started = Instant::now();
+        let output = output_with_control(command, deadline, limits, false, || false).unwrap();
+        // One pipe of 64 KiB for each interval would take 5 seconds.
+        let elapsed = started.elapsed();
+        assert_eq!(output.stdout.len(), 33_554_432);
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
     }
 
     #[cfg(unix)]
