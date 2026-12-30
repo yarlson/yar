@@ -86,13 +86,36 @@ test can reach has changed, and shows `PASS: name (cached)`.
 text, definitions, references, symbols, and completion. It does not format or
 rename, and it does not open the source of the standard library.
 
-Any editor that supports language servers can start it. In Neovim 0.11 or later:
+Any editor that supports language servers can start it.
+
+### Neovim
+
+In Neovim 0.11 or later:
 
 ```lua
 vim.filetype.add({ extension = { yar = "yar" } })
 vim.lsp.config.yar = { cmd = { "yar", "lsp" }, filetypes = { "yar" } }
 vim.lsp.enable("yar")
 ```
+
+For highlighting, folding, and indentation, add the
+[Tree-sitter grammar](https://github.com/yarlson/tree-sitter-yar). Its README has
+the setup for `lazy.nvim`.
+
+### JetBrains
+
+The [JetBrains plugin](https://github.com/yarlson/yar-plugin) works in IntelliJ
+IDEA 2024.3 or later. It is not in the Marketplace yet. Build it with JDK 25:
+
+```bash
+git clone https://github.com/yarlson/yar-plugin.git
+cd yar-plugin
+./gradlew buildPlugin
+```
+
+Then open Settings > Plugins, choose Install Plugin from Disk, and select the
+file in `build/distributions`. The plugin finds errors with `yar check`, so `yar`
+must be on your `PATH`, or `YAR_PATH` must point to it.
 
 ## Projects and dependencies
 
