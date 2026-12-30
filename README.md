@@ -100,7 +100,7 @@ Then download Yar. This is for a Mac with Apple silicon:
 
 ```bash
 mkdir -p ~/.yar
-curl -fsSL https://github.com/yarlson/yar/releases/download/v0.1.1/yar_0.1.1_darwin_arm64.tar.gz | tar xz -C ~/.yar
+curl -fsSL https://github.com/yarlson/yar/releases/download/v0.1.2/yar_0.1.2_darwin_arm64.tar.gz | tar xz -C ~/.yar
 export PATH="$HOME/.yar:$PATH"
 ```
 
@@ -133,11 +133,6 @@ No model learned Yar in its training, so Yar teaches it. The docs are inside the
 yar docs                              # a guide, with the mistakes that agents make
 yar docs errors ownership std/http    # the reference for these topics
 ```
-
-> [!NOTE]
-> `yar docs` and the files for agents are newer than version 0.1.1. Until the next
-> release, [build from source](docs/cli.md#install), or let your agent read
-> [`llms.txt`](docs/llms.txt).
 
 `yar new` adds an `AGENTS.md` and a skill that send your agent there first. They
 work with Claude Code, Codex, and other agents. For a project that you already
