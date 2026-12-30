@@ -1810,8 +1810,9 @@ test "both" { assert double(triple(1)) == 6 }
         fs::write(project.join("main.yar"), source).unwrap();
         let output = run_yar(&project, &cache, args);
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(output.status.code(), Some(code), "{stdout}");
-        assert!(output.stderr.is_empty(), "{:?}", output.stderr);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(code), "{stdout}{stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
         assert!(stdout.contains(summary), "{stdout}");
         ["double", "triple", "disk", "both"]
             .into_iter()
