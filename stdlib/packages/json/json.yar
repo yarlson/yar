@@ -71,7 +71,7 @@ pub fn get(value Value, name str) !Value {
     case Value.Object(object) {
         for i := 0; i < len(object.members); i += 1 {
             if object.members[i].name == name {
-                return object.members[i].value
+                return clone(object.members[i].value)
             }
         }
         return error.NotFound
@@ -80,6 +80,17 @@ pub fn get(value Value, name str) !Value {
         return error.TypeMismatch
     }
     }
+}
+
+// Like get, but returns Null for a missing name.
+pub fn get_optional(value Value, name str) !Value {
+    member := get(value, name) or |err| {
+        if err == error.NotFound {
+            return Value.Null
+        }
+        return err
+    }
+    return member
 }
 
 pub fn is_null(value Value) bool {
@@ -143,7 +154,7 @@ pub fn as_i32(value Value) !i32 {
 pub fn as_array(value Value) ![]Value {
     match value {
     case Value.Array(a) {
-        return a.items
+        return clone(a.items)
     }
     else {
         return error.TypeMismatch
@@ -154,7 +165,7 @@ pub fn as_array(value Value) ![]Value {
 pub fn as_object(value Value) ![]Member {
     match value {
     case Value.Object(o) {
-        return o.members
+        return clone(o.members)
     }
     else {
         return error.TypeMismatch

@@ -7,33 +7,45 @@ pub const ROOT_USAGE: &str =
 
 const COMMANDS: &[CommandInfo] = &[
     CommandInfo {
+        name: "new",
+        usage: "usage: yar new <directory>",
+        description: "Create a project with a program and tests",
+        options: &[],
+    },
+    CommandInfo {
         name: "check",
-        usage: "usage: yar check <file|dir>",
+        usage: "usage: yar check [file|dir]",
         description: "Parse and type-check without generating LLVM IR or a binary",
         options: &[],
     },
     CommandInfo {
         name: "emit-ir",
-        usage: "usage: yar emit-ir <file|dir>",
+        usage: "usage: yar emit-ir [file|dir]",
         description: "Print LLVM IR to stdout",
         options: &[],
     },
     CommandInfo {
         name: "build",
-        usage: "usage: yar build <file|dir> [-o <output>]",
+        usage: "usage: yar build [file|dir] [-o <output>]",
         description: "Compile to a native executable",
         options: &["  -o <output>  Write the executable to this path"],
     },
     CommandInfo {
         name: "run",
-        usage: "usage: yar run <file|dir> [-- <argument>...]",
+        usage: "usage: yar run [file|dir] [-- <argument>...]",
         description: "Compile and execute a temporary native executable",
         options: &[],
     },
     CommandInfo {
         name: "test",
-        usage: "usage: yar test <file|dir>",
-        description: "Discover and run test functions from _test.yar files",
+        usage: "usage: yar test [--fresh] [file|dir]",
+        description: "Run tests, except those that passed and have not changed",
+        options: &["  --fresh     Run every test"],
+    },
+    CommandInfo {
+        name: "lsp",
+        usage: "usage: yar lsp",
+        description: "Serve an editor over stdin and stdout",
         options: &[],
     },
     CommandInfo {

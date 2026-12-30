@@ -21,11 +21,12 @@
   package-graph compilation.
 - `crates/yar-compiler/src/compile.rs` is the orchestration boundary. It
   exposes `check_path`, the full-pipeline `compile_path` and
-  `compile_test_path` wrappers, entry-only test discovery, test declaration
+  `TestProgram` wrappers, entry-only test discovery, test declaration
   validation, and test runner generation.
 - `crates/yar-compiler/src/lexer.rs` tokenizes source text, including control-flow, aggregate,
   pointer, and punctuation tokens, handles `//` comments and string escapes,
-  and produces lexical diagnostics.
+  and produces lexical diagnostics. It rewrites string interpolation to
+  parenthesized concatenation tokens, so no later stage knows about it.
 - `crates/yar-compiler/src/parser.rs` builds file ASTs, including top-level `struct`,
   `interface`, `enum`, `error`, `fn`, and receiver-style method declarations, optional
   `pub` export markers, explicit generic type parameter and type argument
@@ -34,6 +35,11 @@
   constructors, pointer types, `nil`, index and slice postfix forms,
   generalized lvalue forms such as `(*ptr).field`, method-call selector
   syntax, qualified call syntax, and sugar nodes for `?` and `or |err| { ... }`.
+  It also desugars `test`/`assert`, `provide`, and `race`. `test`, `assert`,
+  `needs`, `provide`, and `race` are contextual words, not keywords.
+- `crates/yar-compiler/src/derive.rs` generates Yar source for `@derive(json)`.
+  The parser parses that source and gives each generated token the position of
+  the attribute, so diagnostics in derived code point to it.
 - `crates/yar-compiler/src/package.rs` resolves the package graph by explicit
   `PackageId` values made from a source origin and source-relative subpath. It
   preserves the entry directory beneath a separately selected project root,
@@ -51,7 +57,9 @@
   `Program` by following resolved package identities and rewriting declarations
   to origin-safe canonical names. It preserves struct-field visibility, permits
   private fields to use private local types, and validates hidden-type exposure
-  only through public fields and other exported signatures.
+  only through public fields and other exported signatures. It resolves
+  `needs` and `provide` against lexical scope and lowers services to trailing
+  interface parameters and arguments, so later stages see ordinary functions.
 - `crates/yar-compiler/src/symbol.rs` owns those internal names and removes
   their reserved origin prefix from diagnostics before they leave the compiler.
 - `crates/yar-compiler/src/mono.rs` monomorphizes explicit generic struct and
@@ -82,24 +90,35 @@
   pointers to LLVM `ptr` values, lowering slices to runtime descriptors plus
   allocation/copy helpers, lowering maps to opaque runtime-managed hash tables
   with typed key/value access and key-snapshot extraction, generating the
-  native `main` wrapper around `yar.main`, registering its outer stack boundary
-  for conservative stack scanning, emitting one pointer-layout descriptor per
-  distinct allocated layout, placing every stack slot in the entry block,
-  polling the collector safepoint flag at each function entry and loop
-  condition, and declaring
+  native `main` wrapper around `yar.main`, emitting one drop and one clone
+  function per type that owns memory, dropping owned slots at every scope exit,
+  placing every stack slot in the entry block, and declaring
   the shared runtime allocation helpers used by heap-backed features.
 - `stdlib/packages` contains the standard library written in Yar. The Rust
   package loader embeds those files behind the reserved `std/...` namespace.
 
 ## Stage Contracts
 
+- `check_path_with_tests` backs `yar check`: it checks the program together with
+  the entry package's test blocks. `load_tests` turns each test block
+  into a function that returns `!str`, where an empty string is a pass.
+- `TestProgram::compile` generates the runner and compiles it.
+  `TestProgram::fingerprints` hashes the IR that each test reaches, without
+  global names and without the text of a failing `assert`. A test that reaches a
+  runtime function outside the list in `fingerprint.rs` has no fingerprint, so a
+  new runtime function is never skipped by mistake.
 - `check_path` loads, lowers, monomorphizes, and checks a package graph. It
   returns a `CheckedProgram` only when those frontend stages have no
   diagnostics and never invokes LLVM generation.
 - `CheckedProgram` owns a monomorphized `Program` and the matching
   `checker::Info`. Its private pairing is the input to
   `CheckedProgram::emit_llvm`; a generated `Unit` contains LLVM IR only.
-- `compile_path` and `compile_test_path` are full-pipeline wrappers that compose
+- `analysis::analyze` serves `yar lsp`. It runs every frontend stage even after an
+  error, reports the diagnostics of the first stage that failed, and resolves
+  names on the original syntax tree. The checker adds only the types of
+  receivers and of locals (`NameTypes`). Unsaved text enters through the
+  loader's `Sources`.
+- `compile_path` and `TestProgram::compile` are full-pipeline wrappers that compose
   the checked-program stage with explicit LLVM generation.
 - Parse and semantic failures are returned as Yar diagnostics. Package-loading
   failures are `LoadError` values, and failures after the checked-program
@@ -152,14 +171,16 @@
   before semantic analysis while preserving every field's visibility.
 - Heap allocation support is modeled as runtime helper calls and trap behavior
   rather than as part of the explicit source-level `error` system.
-- The generated native `main` wrapper passes a stack-top pointer to
-  `yar_gc_init_stack_top` before user `yar.main()` executes, which registers
-  the main thread with the collector.
+- `ownership.rs` runs after type checking and before code generation. It reports
+  moves of borrowed values, uses after a move, and uses of stale views.
+- `codegen/ownership.rs` gives each value an origin: a statement slot, a place,
+  or a lazy borrow. `consume` takes a value and zeroes its source, so drop code
+  runs unconditionally. It rejects a move that the ownership check missed.
+- The generated native `main` wrapper calls `yar_main_exit` after `yar.main()`.
 - Codegen hoists every `alloca` into the function entry block, so loop
   iterations reuse fixed stack slots instead of growing the stack.
-- Pointer-taking of locals and parameters is implemented conservatively by
-  storing local slots in runtime-managed storage so returned or retained
-  addresses stay valid without a separate escape-analysis pass.
+- `&x` gives the address of the stack slot. When something must own the pointer,
+  the value moves into a new heap box.
 - Native linking happens after IR generation by writing `main.ll`, validating a
   target runtime bundle, and invoking `clang` with its archive and ordered
   system-library metadata.

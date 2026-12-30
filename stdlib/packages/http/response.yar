@@ -50,7 +50,7 @@ pub fn (r Response) header(name str) !str {
     return error.HeaderNotFound
 }
 
-pub fn (r Response) with_header(name str, value str) !Response {
+pub fn (move r Response) with_header(name str, value str) !Response {
     header := response_header(name, value)?
     headers := []Header{}
     replaced := false
@@ -71,14 +71,9 @@ pub fn (r Response) with_header(name str, value str) !Response {
     return r
 }
 
-pub fn (r Response) add_header(name str, value str) !Response {
+pub fn (move r Response) add_header(name str, value str) !Response {
     header := response_header(name, value)?
-    headers := []Header{}
-    for i := 0; i < len(r.headers); i += 1 {
-        headers = append(headers, r.headers[i])
-    }
-    headers = append(headers, header)
-    r.headers = headers
+    r.headers = append(r.headers, header)
     return r
 }
 

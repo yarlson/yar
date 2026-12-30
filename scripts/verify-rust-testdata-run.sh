@@ -57,6 +57,9 @@ sleep 1
 EOF
 chmod +x "$capture_script" "$inherit_script" "$timeout_script" "$limit_script" "$cancel_script"
 
+# A leak or a use of freed memory fails the fixture.
+export YAR_MEMORY_CHECK=1
+
 find testdata -name main.yar | sort >"$fixtures"
 
 count=0
@@ -87,8 +90,8 @@ while IFS= read -r fixture; do
   esac
 
   output="$(mktemp "$tmp_dir/yar-rust-fixture.XXXXXX")"
-  if [ "$fixture" = "testdata/garbage_collection/main.yar" ]; then
-    ir="$tmp_dir/garbage-collection.ll"
+  if [ "$fixture" = "testdata/memory/main.yar" ]; then
+    ir="$tmp_dir/memory.ll"
     "$yar_bin" emit-ir "$fixture" >"$ir"
     system_libraries="$(
       sed -n 's/^system_libraries = \[\(.*\)\]$/\1/p' "$runtime_bundle/yar-runtime.toml" |
@@ -117,27 +120,10 @@ while IFS= read -r fixture; do
     fi
     continue
   elif [ "$fixture" = "testdata/stdlib_process_env/main.yar" ]; then
-    if ! YAR_GC_HEAP_TARGET_BYTES=1024 YAR_PROCESS_ENV_TEST="env ok" \
+    if ! YAR_PROCESS_ENV_TEST="env ok" \
       "$output" "$capture_script" "$inherit_script" \
       "$timeout_script" "$limit_script" "$cancel_script" >"$stdout" 2>"$stderr"; then
       echo "fixture failed: $fixture" >&2
-      echo "stdout:" >&2
-      cat "$stdout" >&2
-      echo "stderr:" >&2
-      cat "$stderr" >&2
-      exit 1
-    fi
-  elif [ "$fixture" = "testdata/garbage_collection/main.yar" ] \
-    || [ "$fixture" = "testdata/garbage_collection_tasks/main.yar" ] \
-    || [ "$fixture" = "testdata/concurrency_basic/main.yar" ] \
-    || [ "$fixture" = "testdata/concurrency_channels/main.yar" ] \
-    || [ "$fixture" = "testdata/concurrency_collection/main.yar" ] \
-    || [ "$fixture" = "testdata/concurrency_errors/main.yar" ] \
-    || [ "$fixture" = "testdata/concurrency_fs/main.yar" ] \
-    || [ "$fixture" = "testdata/concurrency_lifecycle/main.yar" ] \
-    || [ "$fixture" = "testdata/concurrency_share_safe/main.yar" ]; then
-    if ! YAR_GC_HEAP_TARGET_BYTES=1024 "$output" >"$stdout" 2>"$stderr"; then
-      echo "fixture failed under forced garbage collection: $fixture" >&2
       echo "stdout:" >&2
       cat "$stdout" >&2
       echo "stderr:" >&2

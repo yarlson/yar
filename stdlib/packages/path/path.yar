@@ -51,7 +51,7 @@ pub fn clean(p str) str {
             if part == "." {
             } else if part == ".." {
                 if len(parts) > 0 && parts[len(parts) - 1] != ".." {
-                    parts = parts[0:len(parts) - 1]
+                    parts = clone(parts[0:len(parts) - 1])
                 } else if start == 0 {
                     parts = append(parts, part)
                 }

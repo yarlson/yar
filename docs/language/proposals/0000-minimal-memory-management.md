@@ -1,7 +1,9 @@
 # Proposal: Minimal Runtime-Managed Memory
 
-Status: accepted
-Implementation: implemented
+Status: withdrawn
+Implementation: removed
+
+> Replaced by [Ownership](0037-ownership.md).
 
 ## 1. Summary
 

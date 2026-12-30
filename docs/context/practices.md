@@ -129,7 +129,7 @@
   a taskgroup body. `return` and same-function `?` propagation are rejected in
   taskgroup bodies so every accepted path reaches the join.
 - Spawn targets are named functions or immediately called inline literals.
-  Their arguments and captures must be recursively share-safe; task results
+  Their arguments and captures move into the task; task results
   are observed only after the group joins and have no such restriction. Direct
   host intrinsics additionally need task-wrapper support; currently only
   `fs.read_file` has it.
@@ -150,7 +150,7 @@
   origin-safe canonical package identity, and mapped to deterministic
   program-local integer codes for generated IR and the native `main` wrapper.
 - Builtins are compiler-owned contracts, not user-overridable functions,
-  including collection helpers such as `len`, `append`, `has`, `delete`, and
+  including container helpers such as `len`, `append`, `has`, `delete`, and
   `keys`.
 - Three builtins (`chr`, `i32_to_i64`, `i64_to_i32`) are internal to the
   standard library and rejected in user code by the package lowerer. User code
@@ -159,12 +159,10 @@
   key is absent. `keys(map)` returns a snapshot slice of the current keys.
 - Native builds link `crates/yar-runtime` through a validated target bundle;
   bundle metadata owns the archive name and ordered native-library contract.
-- Runtime-managed allocation helpers back slices, maps, pointer-supporting
-  storage, and other heap-backed features. The Rust runtime reclaims unreachable
-  blocks with a non-moving collector that traces the heap precisely from
-  per-allocation pointer layouts, scans thread stacks conservatively, and runs
-  while tasks are active. Allocation failure remains
-  an unrecoverable runtime failure rather than a YAR `error`.
+- Every heap value has one owner, except that strings and channels count their
+  owners. Generated drop code frees values; the runtime never searches for
+  unused memory. Allocation failure remains an unrecoverable runtime failure
+  rather than a YAR `error`.
 - String-builder and streaming-file handles plus compiler-internal network IDs
   are positive process-local opaque `i64` tokens, never native addresses. The
   registry validates slot generation and resource kind. Vacant slots may be
@@ -205,7 +203,8 @@
 - The `yar test` command generates a synthetic test runner `main()` that
   replaces the user `main()`, creates package-owned `testing.T` state through
   `testing.new`, reads results through methods, compiles the result, and executes
-  it.
+  it. The runner saves which tests passed through `testing.save_results`, and
+  `yar-cli/src/test_cache.rs` keeps the fingerprints of those tests.
 - Packages declare errors with `error Name` or `pub error Name`. Local
   `error.Name` and imported public `pkg.Name` expressions are valid both in
   return statements and as general values. Unknown spellings are rejected.

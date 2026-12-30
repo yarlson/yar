@@ -29,15 +29,21 @@ struct RouteChoice {
     values []url.Param
 }
 
-pub fn route(method str, pattern str, handler fn(Request) !Response) !Route {
+struct Choice {
+    index i32
+    values []url.Param
+    // The answer when no route matches.
+    response Response
+}
+
+pub fn route(method str, pattern str, move handler fn(Request) !Response) !Route {
     if !valid_token(method) {
         return error.InvalidArgument
     }
     return Route{method: method, segments: parse_pattern(pattern)?, handler: handler}
 }
 
-pub fn router(routes []Route) !Router {
-    owned := []Route{}
+pub fn router(move routes []Route) !Router {
     for i := 0; i < len(routes); i += 1 {
         for j := 0; j < i; j += 1 {
             if routes[i].method == routes[j].method &&
@@ -45,41 +51,52 @@ pub fn router(routes []Route) !Router {
                 return error.RouteConflict
             }
         }
-        owned = append(owned, routes[i])
     }
-    return Router{routes: owned}
+    return Router{routes: routes}
 }
 
 pub fn (r Router) serve(req Request) !Response {
+    choice := choose(r.routes, req)?
+    if choice.index < 0 {
+        return choice.response
+    }
+    routed := clone(req)
+    routed.path_values = choice.values
+    handler := r.routes[choice.index].handler
+    return handler(routed)
+}
+
+fn no_route(answer Response) Choice {
+    return Choice{index: -1, values: []url.Param{}, response: clone(answer)}
+}
+
+fn choose(routes []Route, req Request) !Choice {
     path := req.path()
     if len(path) == 0 || path[0] != '/' {
-        return response(404, "")
+        return no_route(response(404, "")?)
     }
     raw := strings.split(path[1:], "/")
     decoded := []str{}
     for i := 0; i < len(raw); i += 1 {
         segment := url.percent_decode(raw[i]) or |err| {
-            return response(400, "")
+            return no_route(response(400, "")?)
         }
         decoded = append(decoded, segment)
     }
 
-    choice := best_route(r.routes, req.method, raw, decoded)
+    choice := best_route(routes, req.method, raw, decoded)
     if choice.index < 0 && req.method == "HEAD" {
-        choice = best_route(r.routes, "GET", raw, decoded)
+        choice = best_route(routes, "GET", raw, decoded)
     }
     if choice.index >= 0 {
-        routed := req
-        routed.path_values = choice.values
-        handler := r.routes[choice.index].handler
-        return handler(routed)
+        return Choice{index: choice.index, values: choice.values, response: response(200, "")?}
     }
 
-    allowed := allowed_methods(r.routes, raw, decoded)
+    allowed := allowed_methods(routes, raw, decoded)
     if len(allowed) == 0 {
-        return response(404, "")
+        return no_route(response(404, "")?)
     }
-    return response(405, "")?.with_header("Allow", strings.join(allowed, ", "))
+    return no_route(response(405, "")?.with_header("Allow", strings.join(allowed, ", "))?)
 }
 
 pub fn (r Request) path_value(name str) !str {
@@ -122,7 +139,7 @@ fn allowed_methods(routes []Route, raw []str, decoded []str) []str {
     return allowed
 }
 
-fn append_method(methods []str, method str) []str {
+fn append_method(move methods []str, method str) []str {
     for i := 0; i < len(methods); i += 1 {
         if methods[i] == method {
             return methods

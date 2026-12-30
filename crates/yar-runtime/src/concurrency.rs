@@ -1,12 +1,15 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ptr;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use crate::YarSlice;
-use crate::memory::{self, Descriptor};
+use crate::memory::{self, DropFn};
+use crate::simulation;
 
 type TaskEntry = extern "C" fn(*mut u8, *mut u8);
 
@@ -17,13 +20,141 @@ struct TaskgroupHandle {
 #[cfg(test)]
 impl Drop for TaskgroupHandle {
     fn drop(&mut self) {
-        TASKGROUP_DROPS.fetch_add(1, Ordering::SeqCst);
+        TASKGROUP_DROPS.set(TASKGROUP_DROPS.get() + 1);
+    }
+}
+
+/// Cancellation and completion state shared by the tasks of one group. A scope
+/// is also canceled when the task that opened it is canceled.
+pub(crate) struct Scope {
+    canceled: AtomicBool,
+    first_finished: Mutex<Option<usize>>,
+    finished: Condvar,
+    finished_count: AtomicUsize,
+    parent: Option<Arc<Scope>>,
+}
+
+impl Scope {
+    fn nested() -> Arc<Self> {
+        Arc::new(Self {
+            canceled: AtomicBool::new(false),
+            first_finished: Mutex::new(None),
+            finished: Condvar::new(),
+            finished_count: AtomicUsize::new(0),
+            parent: current_scope(),
+        })
+    }
+
+    pub(crate) fn is_canceled(&self) -> bool {
+        let mut scope = Some(self);
+        while let Some(current) = scope {
+            if current.canceled.load(Ordering::SeqCst) {
+                return true;
+            }
+            scope = current.parent.as_deref();
+        }
+        false
+    }
+
+    fn has_finished(&self) -> bool {
+        self.first_finished
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .is_some()
+    }
+
+    fn finish(&self, index: usize) {
+        self.finished_count.fetch_add(1, Ordering::SeqCst);
+        let mut first = self
+            .first_finished
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if first.is_none() {
+            *first = Some(index);
+            self.finished.notify_all();
+        }
+    }
+
+    fn wait_for_first(&self) -> usize {
+        let mut first = self
+            .first_finished
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        loop {
+            if let Some(index) = *first {
+                return index;
+            }
+            first = self
+                .finished
+                .wait(first)
+                .unwrap_or_else(|err| err.into_inner());
+        }
+    }
+
+    /// Sets the flag, then wakes every sleeper and channel waiter. Waiters check
+    /// the flag under the lock taken here, so none can miss the wakeup.
+    fn cancel(&self) {
+        self.canceled.store(true, Ordering::SeqCst);
+        drop(SLEEP_LOCK.lock().unwrap_or_else(|err| err.into_inner()));
+        SLEEP_WAKEUP.notify_all();
+        simulation::wake_canceled();
+        let waiting = channels()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for channel in waiting {
+            drop(channel.state.lock().unwrap_or_else(|err| err.into_inner()));
+            channel.can_send.notify_all();
+            channel.can_recv.notify_all();
+        }
+    }
+}
+
+thread_local! {
+    static CURRENT_SCOPE: RefCell<Option<Arc<Scope>>> = const { RefCell::new(None) };
+}
+static SLEEP_LOCK: Mutex<()> = Mutex::new(());
+static SLEEP_WAKEUP: Condvar = Condvar::new();
+
+pub(crate) fn current_scope() -> Option<Arc<Scope>> {
+    CURRENT_SCOPE.with_borrow(Clone::clone)
+}
+
+pub(crate) fn task_canceled() -> bool {
+    CURRENT_SCOPE.with_borrow(|scope| scope.as_ref().is_some_and(|scope| scope.is_canceled()))
+}
+
+/// Sleeps for the span and returns false if the task was canceled first.
+pub(crate) fn sleep(span: Duration) -> bool {
+    let Some(scope) = current_scope() else {
+        thread::sleep(span);
+        return true;
+    };
+    let start = Instant::now();
+    {
+        let mut guard = SLEEP_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        loop {
+            if scope.is_canceled() {
+                return false;
+            }
+            let remaining = span.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return true;
+            }
+            guard = SLEEP_WAKEUP
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|err| err.into_inner())
+                .0;
+        }
     }
 }
 
 struct TaskgroupState {
+    scope: Arc<Scope>,
     elem_size: usize,
-    descriptor: usize,
+    drop_result: DropFn,
     tasks: Vec<Task>,
 }
 
@@ -47,6 +178,7 @@ struct ChannelState {
     tail: usize,
     closed: bool,
     buffer: usize,
+    drop_value: DropFn,
 }
 
 impl ChannelState {
@@ -58,45 +190,48 @@ impl ChannelState {
 static UNJOINED_TASKS: AtomicUsize = AtomicUsize::new(0);
 static CHANNELS: OnceLock<Mutex<BTreeMap<usize, Arc<ChannelHandle>>>> = OnceLock::new();
 #[cfg(test)]
-static TASKGROUP_DROPS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static TASKGROUP_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
-pub(crate) fn taskgroup_new(elem_size: i64, descriptor: *const Descriptor) -> *mut u8 {
+pub(crate) fn taskgroup_new(elem_size: i64, drop_result: DropFn) -> *mut u8 {
     if elem_size < 0 {
         super::runtime_fail(b"runtime failure: invalid taskgroup element size\n");
     }
 
     let handle = Box::new(TaskgroupHandle {
         state: Mutex::new(Some(TaskgroupState {
+            scope: Scope::nested(),
             elem_size: usize::try_from(elem_size).unwrap_or_else(|_| {
                 super::runtime_fail(b"runtime failure: invalid taskgroup element size\n")
             }),
-            descriptor: descriptor as usize,
+            drop_result,
             tasks: Vec::new(),
         })),
     });
     Box::into_raw(handle).cast::<u8>()
 }
 
+/// Starts a task. The entry function consumes the values in `ctx`; the
+/// taskgroup frees the `ctx` block after the task ends.
 pub(crate) fn taskgroup_spawn(group: *mut u8, entry: *mut u8, ctx: *mut u8) {
     if group.is_null() || entry.is_null() {
         super::runtime_fail(b"runtime failure: invalid taskgroup spawn\n");
     }
 
     let handle = taskgroup_from_ptr(group);
-    let (elem_size, descriptor) = {
+    let elem_size = {
         let state = handle.state.lock().unwrap_or_else(|err| err.into_inner());
         let Some(state) = state.as_ref() else {
             super::runtime_fail(b"runtime failure: invalid taskgroup spawn\n");
         };
-        (state.elem_size, state.descriptor)
+        state.elem_size
     };
     let result = if elem_size == 0 {
         ptr::null_mut()
     } else {
-        memory::alloc(elem_size as i64, descriptor as *const Descriptor)
+        memory::alloc(elem_size)
     };
-    memory::add_root(ctx);
-    memory::add_root(result);
 
     // SAFETY: codegen passes a function pointer with the yar_task_entry ABI as
     // an opaque ptr, matching the generated-code runtime ABI boundary.
@@ -114,12 +249,16 @@ pub(crate) fn taskgroup_spawn(group: *mut u8, entry: *mut u8, ctx: *mut u8) {
     if !add_unjoined_tasks(&UNJOINED_TASKS, 1) {
         super::runtime_fail(b"runtime failure: task accounting exhausted\n");
     }
+    let scope = Arc::clone(&state.scope);
+    let index = state.tasks.len();
+    let task = simulation::add_task();
     let thread = thread::Builder::new()
         .spawn(move || {
-            let mut stack_top = 0_u8;
-            let _registration =
-                memory::register_current_thread(std::hint::black_box(&mut stack_top));
+            simulation::enter_task(task);
+            CURRENT_SCOPE.set(Some(Arc::clone(&scope)));
             entry(context as *mut u8, result_address as *mut u8);
+            scope.finish(index);
+            simulation::end_task();
         })
         .unwrap_or_else(|_| {
             if !remove_unjoined_tasks(&UNJOINED_TASKS, 1) {
@@ -135,24 +274,62 @@ pub(crate) fn taskgroup_spawn(group: *mut u8, entry: *mut u8, ctx: *mut u8) {
 }
 
 pub(crate) fn taskgroup_wait(group: *mut u8) -> YarSlice {
+    match take_taskgroup(group) {
+        Some(state) => collect_results(state),
+        None => empty_slice(),
+    }
+}
+
+/// Waits for the first task to finish, cancels the others, joins all of them,
+/// and returns the first result as a one-element slice. It drops the results
+/// of the other tasks.
+pub(crate) fn race_wait(group: *mut u8) -> YarSlice {
+    let Some(mut state) = take_taskgroup(group).filter(|state| !state.tasks.is_empty()) else {
+        super::runtime_fail(b"runtime failure: race has no tasks\n");
+    };
+    let scope = Arc::clone(&state.scope);
+    let winner = simulation::blocking(
+        move || scope.has_finished(),
+        || state.scope.wait_for_first(),
+    );
+    state.scope.cancel();
+    let results = join_tasks(&mut state);
+    for (index, &result) in results.iter().enumerate() {
+        if index == winner {
+            continue;
+        }
+        // SAFETY: the joined task initialized its result, and only this group
+        // owns the block.
+        unsafe {
+            if let Some(drop_result) = state.drop_result {
+                drop_result(result);
+            }
+            memory::free(result);
+        }
+    }
+    YarSlice {
+        ptr: results[winner],
+        len: 1,
+        cap: 1,
+    }
+}
+
+fn take_taskgroup(group: *mut u8) -> Option<TaskgroupState> {
     if group.is_null() {
-        return empty_slice();
+        return None;
     }
 
     // SAFETY: taskgroup handles are compiler-internal, allocated by
     // taskgroup_new, and consumed exactly once by generated taskgroup code.
     let handle = unsafe { Box::from_raw(group.cast::<TaskgroupHandle>()) };
     let mut guard = handle.state.lock().unwrap_or_else(|err| err.into_inner());
-    let Some(state) = guard.take() else {
-        return empty_slice();
-    };
+    let state = guard.take();
     drop(guard);
     drop(handle);
-
-    finish_taskgroup(state)
+    state
 }
 
-pub(crate) fn chan_new(elem_size: i64, capacity: i32, descriptor: *const Descriptor) -> *mut u8 {
+pub(crate) fn chan_new(elem_size: i64, capacity: i32, drop_value: DropFn) -> *mut u8 {
     if elem_size < 0 {
         super::runtime_fail(b"runtime failure: invalid channel element size\n");
     }
@@ -168,24 +345,7 @@ pub(crate) fn chan_new(elem_size: i64, capacity: i32, descriptor: *const Descrip
         super::runtime_fail(b"runtime failure: invalid channel capacity\n");
     };
 
-    let buffer = if buffer_size == 0 {
-        ptr::null_mut()
-    } else {
-        memory::alloc(
-            i64::try_from(buffer_size).unwrap_or_else(|_| {
-                super::runtime_fail(b"runtime failure: invalid channel capacity\n")
-            }),
-            descriptor,
-        )
-    };
-    let handle = memory::alloc_finalized(
-        size_of::<usize>(),
-        memory::EVERY_WORD.as_descriptor(),
-        finalize_channel,
-    );
-    // SAFETY: handle points to one writable managed word; storing the buffer
-    // there keeps the buffer reachable exactly as long as the channel token.
-    unsafe { handle.cast::<usize>().write(buffer as usize) };
+    let handle = memory::alloc(size_of::<usize>());
     let channel = Arc::new(ChannelHandle {
         state: Mutex::new(ChannelState {
             elem_size,
@@ -194,16 +354,16 @@ pub(crate) fn chan_new(elem_size: i64, capacity: i32, descriptor: *const Descrip
             head: 0,
             tail: 0,
             closed: false,
-            buffer: buffer as usize,
+            buffer: memory::alloc(buffer_size) as usize,
+            drop_value,
         }),
         can_send: Condvar::new(),
         can_recv: Condvar::new(),
     });
-    let address = handle as usize;
     if channels()
         .lock()
         .unwrap_or_else(|err| err.into_inner())
-        .insert(address, channel)
+        .insert(handle as usize, channel)
         .is_some()
     {
         super::runtime_fail(b"runtime failure: channel registry corrupted\n");
@@ -211,6 +371,72 @@ pub(crate) fn chan_new(elem_size: i64, capacity: i32, descriptor: *const Descrip
     handle
 }
 
+/// Removes one owner. The last one drops the buffered values and frees the
+/// channel.
+///
+/// # Safety
+///
+/// `handle` must be null or a channel that the caller owns a count of.
+pub(crate) unsafe fn chan_release(handle: *mut u8) {
+    if !unsafe { memory::release(handle) } {
+        return;
+    }
+    let channel = channels()
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remove(&(handle as usize));
+    let Some(channel) = channel else {
+        super::runtime_fail(b"runtime failure: channel registry corrupted\n");
+    };
+    let mut state = channel.state.lock().unwrap_or_else(|err| err.into_inner());
+    // SAFETY: no owner remains, and the first count slots from head hold
+    // initialized values.
+    unsafe {
+        if let Some(drop_value) = state.drop_value {
+            for offset in 0..state.count {
+                drop_value(state.slot((state.head + offset) % state.capacity));
+            }
+        }
+        memory::free(state.buffer as *mut u8);
+        memory::free(handle);
+    }
+    state.count = 0;
+    state.closed = true;
+}
+
+/// Locks the channel when it is ready or the task is canceled.
+fn lock_when<'a>(
+    channel: &'a Arc<ChannelHandle>,
+    changed: &Condvar,
+    is_ready: fn(&ChannelState) -> bool,
+) -> MutexGuard<'a, ChannelState> {
+    loop {
+        let state = channel.state.lock().unwrap_or_else(|err| err.into_inner());
+        if is_ready(&state) || task_canceled() {
+            return state;
+        }
+        drop(state);
+
+        // The task counts as running again before it takes a value. Otherwise
+        // simulated time could move while the task holds the only value.
+        let (observed, scope) = (Arc::clone(channel), current_scope());
+        simulation::blocking(
+            move || {
+                scope.as_ref().is_some_and(|scope| scope.is_canceled())
+                    || is_ready(&observed.state.lock().unwrap_or_else(|err| err.into_inner()))
+            },
+            || {
+                let mut state = channel.state.lock().unwrap_or_else(|err| err.into_inner());
+                while !is_ready(&state) && !task_canceled() {
+                    state = changed.wait(state).unwrap_or_else(|err| err.into_inner());
+                }
+            },
+        );
+    }
+}
+
+/// Moves the value into the channel. The caller keeps ownership when the
+/// status is not zero.
 pub(crate) fn chan_send(handle: *mut u8, value: *const u8) -> i32 {
     if handle.is_null() {
         return 1;
@@ -219,11 +445,10 @@ pub(crate) fn chan_send(handle: *mut u8, value: *const u8) -> i32 {
     let Some(channel) = channel_from_ptr(handle) else {
         return 1;
     };
-    let mut state = channel.state.lock().unwrap_or_else(|err| err.into_inner());
-    while !state.closed && state.count == state.capacity {
-        state = memory::wait(&channel.can_send, &channel.state, state);
-    }
-    if state.closed {
+    let mut state = lock_when(&channel, &channel.can_send, |state| {
+        state.closed || state.count < state.capacity
+    });
+    if state.closed || state.count == state.capacity {
         return 1;
     }
 
@@ -232,7 +457,7 @@ pub(crate) fn chan_send(handle: *mut u8, value: *const u8) -> i32 {
             return 1;
         }
         // SAFETY: the generated caller provides elem_size initialized bytes
-        // and the tail slot lies inside the managed channel buffer.
+        // and the tail slot lies inside the channel buffer.
         unsafe {
             ptr::copy_nonoverlapping(value, state.slot(state.tail), state.elem_size);
         }
@@ -251,11 +476,10 @@ pub(crate) fn chan_recv(handle: *mut u8, out: *mut u8) -> i32 {
     let Some(channel) = channel_from_ptr(handle) else {
         return 1;
     };
-    let mut state = channel.state.lock().unwrap_or_else(|err| err.into_inner());
-    while state.count == 0 && !state.closed {
-        state = memory::wait(&channel.can_recv, &channel.state, state);
-    }
-    if state.count == 0 && state.closed {
+    let mut state = lock_when(&channel, &channel.can_recv, |state| {
+        state.closed || state.count > 0
+    });
+    if state.count == 0 {
         return 1;
     }
 
@@ -265,7 +489,7 @@ pub(crate) fn chan_recv(handle: *mut u8, out: *mut u8) -> i32 {
         }
         let slot = state.slot(state.head);
         // SAFETY: out points to elem_size writable bytes by compiler/runtime ABI
-        // and the head slot lies inside the managed channel buffer.
+        // and the head slot lies inside the channel buffer.
         unsafe {
             ptr::copy_nonoverlapping(slot, out, state.elem_size);
             ptr::write_bytes(slot, 0, state.elem_size);
@@ -322,66 +546,60 @@ fn channel_from_ptr(handle: *mut u8) -> Option<Arc<ChannelHandle>> {
         .cloned()
 }
 
-fn finalize_channel(handle: *mut u8) {
-    channels()
-        .lock()
-        .unwrap_or_else(|err| err.into_inner())
-        .remove(&(handle as usize));
-}
-
-fn finish_taskgroup(mut state: TaskgroupState) -> YarSlice {
+/// Joins every task, frees the contexts, and returns the result blocks in
+/// spawn order.
+fn join_tasks(state: &mut TaskgroupState) -> Vec<*mut u8> {
     let count = state.tasks.len();
-    let len = i32::try_from(count)
-        .unwrap_or_else(|_| super::runtime_fail(b"runtime failure: invalid taskgroup size\n"));
-
     let tasks = std::mem::take(&mut state.tasks);
-    let tasks = memory::blocking(|| {
-        tasks
-            .into_iter()
-            .map(|task| {
-                task.thread
-                    .join()
-                    .unwrap_or_else(|_| super::runtime_fail(b"runtime failure: task panicked\n"));
-                (task.context, task.result)
-            })
-            .collect::<Vec<_>>()
-    });
-
-    let output = if state.elem_size == 0 || count == 0 {
-        YarSlice {
-            ptr: ptr::null_mut(),
-            len,
-            cap: len,
-        }
-    } else {
-        let total_size = state
-            .elem_size
-            .checked_mul(count)
-            .and_then(|size| i64::try_from(size).ok())
-            .unwrap_or_else(|| super::runtime_fail(b"runtime failure: invalid taskgroup size\n"));
-        let ptr = memory::alloc(total_size, state.descriptor as *const Descriptor);
-        for (idx, &(_, result)) in tasks.iter().enumerate() {
-            // SAFETY: ptr points to total_size writable bytes and each rooted
-            // task result holds exactly elem_size bytes.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    result as *const u8,
-                    ptr.add(idx * state.elem_size),
-                    state.elem_size,
-                );
-            }
-        }
-        YarSlice { ptr, len, cap: len }
-    };
-
-    for (context, result) in tasks {
-        memory::remove_root(context as *mut u8);
-        memory::remove_root(result as *mut u8);
-    }
+    let scope = Arc::clone(&state.scope);
+    let results = simulation::blocking(
+        move || scope.finished_count.load(Ordering::SeqCst) == count,
+        || join_all(tasks),
+    );
     if !remove_unjoined_tasks(&UNJOINED_TASKS, count) {
         super::runtime_fail(b"runtime failure: task accounting corrupted\n");
     }
-    output
+    results
+}
+
+fn join_all(tasks: Vec<Task>) -> Vec<*mut u8> {
+    tasks
+        .into_iter()
+        .map(|task| {
+            task.thread
+                .join()
+                .unwrap_or_else(|_| super::runtime_fail(b"runtime failure: task panicked\n"));
+            // SAFETY: the task consumed the context values and has ended.
+            unsafe { memory::free(task.context as *mut u8) };
+            task.result as *mut u8
+        })
+        .collect()
+}
+
+fn collect_results(mut state: TaskgroupState) -> YarSlice {
+    let results = join_tasks(&mut state);
+    let len = i32::try_from(results.len())
+        .unwrap_or_else(|_| super::runtime_fail(b"runtime failure: invalid taskgroup size\n"));
+    if state.elem_size == 0 || results.is_empty() {
+        return YarSlice {
+            ptr: ptr::null_mut(),
+            len,
+            cap: len,
+        };
+    }
+    let Some(total_size) = state.elem_size.checked_mul(results.len()) else {
+        super::runtime_fail(b"runtime failure: invalid taskgroup size\n");
+    };
+    let ptr = memory::alloc(total_size);
+    for (index, result) in results.into_iter().enumerate() {
+        // SAFETY: ptr holds one element per task. The bits move out of the
+        // result block, which is then freed.
+        unsafe {
+            ptr::copy_nonoverlapping(result, ptr.add(index * state.elem_size), state.elem_size);
+            memory::free(result);
+        }
+    }
+    YarSlice { ptr, len, cap: len }
 }
 
 fn empty_slice() -> YarSlice {
@@ -422,11 +640,11 @@ mod tests {
 
     #[test]
     fn taskgroup_wait_consumes_and_reclaims_the_handle() {
-        let drops_before = TASKGROUP_DROPS.load(Ordering::SeqCst);
-        let handle = taskgroup_new(0, ptr::null());
+        let drops_before = TASKGROUP_DROPS.get();
+        let handle = taskgroup_new(0, None);
 
         assert_eq!(taskgroup_wait(handle), empty_slice());
-        assert_eq!(TASKGROUP_DROPS.load(Ordering::SeqCst), drops_before + 1);
+        assert_eq!(TASKGROUP_DROPS.get(), drops_before + 1);
     }
 
     #[test]
@@ -441,13 +659,18 @@ mod tests {
     }
 
     #[test]
-    fn channel_finalization_removes_external_state() {
-        let handle = chan_new(size_of::<usize>() as i64, 1, ptr::null());
-        assert!(channel_from_ptr(handle).is_some());
+    fn releasing_the_last_owner_removes_the_channel() {
+        let handle = chan_new(size_of::<usize>() as i64, 1, None);
+        let channel = Arc::downgrade(&channel_from_ptr(handle).unwrap());
 
-        finalize_channel(handle);
+        // SAFETY: the test owns the only count.
+        unsafe { chan_release(handle) };
 
-        assert!(channel_from_ptr(handle).is_none());
+        // A parallel test can get a new channel at the same address.
+        assert!(
+            channel_from_ptr(handle)
+                .is_none_or(|current| !std::ptr::eq(Arc::as_ptr(&current), channel.as_ptr()))
+        );
     }
 
     #[test]
@@ -455,7 +678,7 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        let handle = chan_new(size_of::<i32>() as i64, 1, ptr::null());
+        let handle = chan_new(size_of::<i32>() as i64, 1, None);
         let first = 17_i32;
         assert_eq!(chan_send(handle, (&first as *const i32).cast()), 0);
 
@@ -478,9 +701,72 @@ mod tests {
         sender.join().unwrap();
     }
 
+    static BLOCKED_CHANNEL: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn finish_with_seven(_context: *mut u8, result: *mut u8) {
+        // SAFETY: the race below stores i32 results.
+        unsafe { result.cast::<i32>().write(7) };
+    }
+
+    extern "C" fn sleep_for_a_minute(_context: *mut u8, result: *mut u8) {
+        let completed = sleep(Duration::from_secs(60));
+        // SAFETY: the race below stores i32 results.
+        unsafe { result.cast::<i32>().write(i32::from(completed)) };
+    }
+
+    extern "C" fn receive_forever(_context: *mut u8, result: *mut u8) {
+        let mut received = 0_i32;
+        let status = chan_recv(
+            BLOCKED_CHANNEL.load(Ordering::SeqCst) as *mut u8,
+            (&mut received as *mut i32).cast(),
+        );
+        // SAFETY: the race below stores i32 results.
+        unsafe { result.cast::<i32>().write(status) };
+    }
+
+    #[test]
+    fn race_returns_the_first_result_and_releases_blocked_losers() {
+        let channel = chan_new(size_of::<i32>() as i64, 1, None);
+        BLOCKED_CHANNEL.store(channel as usize, Ordering::SeqCst);
+        let group = taskgroup_new(size_of::<i32>() as i64, None);
+        for entry in [
+            sleep_for_a_minute as TaskEntry,
+            receive_forever,
+            finish_with_seven,
+        ] {
+            taskgroup_spawn(group, entry as *mut u8, ptr::null_mut());
+        }
+
+        let start = Instant::now();
+        let winner = race_wait(group);
+
+        assert!(start.elapsed() < Duration::from_secs(30));
+        assert_eq!(winner.len, 1);
+        // SAFETY: the winner slice holds one i32 result.
+        assert_eq!(unsafe { winner.ptr.cast::<i32>().read() }, 7);
+        assert!(!task_canceled());
+    }
+
+    #[test]
+    fn cancellation_reaches_nested_scopes_only() {
+        let outer = Scope::nested();
+        CURRENT_SCOPE.set(Some(Arc::clone(&outer)));
+        let inner = Scope::nested();
+        CURRENT_SCOPE.set(None);
+
+        inner.cancel();
+        assert!(inner.is_canceled() && !outer.is_canceled());
+
+        CURRENT_SCOPE.set(Some(Arc::clone(&outer)));
+        let sibling = Scope::nested();
+        CURRENT_SCOPE.set(None);
+        outer.cancel();
+        assert!(sibling.is_canceled());
+    }
+
     #[test]
     fn cancellation_probe_validates_and_does_not_consume_the_channel() {
-        let handle = chan_new(size_of::<bool>() as i64, 1, ptr::null());
+        let handle = chan_new(size_of::<bool>() as i64, 1, None);
         assert_eq!(cancellation_requested(handle), Some(false));
 
         let signal = true;
@@ -501,16 +787,17 @@ mod tests {
         assert_eq!(cancellation_requested(handle), Some(true));
         assert_eq!(cancellation_requested(ptr::null_mut()), None);
 
-        let wrong_element_type = chan_new(size_of::<i64>() as i64, 1, ptr::null());
+        let wrong_element_type = chan_new(size_of::<i64>() as i64, 1, None);
         assert_eq!(cancellation_requested(wrong_element_type), None);
 
-        finalize_channel(handle);
+        // SAFETY: the test owns the only count.
+        unsafe { chan_release(handle) };
         assert_eq!(cancellation_requested(handle), None);
     }
 
     #[test]
     fn receiving_clears_the_consumed_slot_in_the_managed_buffer() {
-        let handle = chan_new(size_of::<usize>() as i64, 2, ptr::null());
+        let handle = chan_new(size_of::<usize>() as i64, 2, None);
         let first = 0x1234_5678_usize;
         let second = 0x2345_6789_usize;
         assert_eq!(chan_send(handle, first.to_ne_bytes().as_ptr()), 0);

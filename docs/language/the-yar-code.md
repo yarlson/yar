@@ -65,7 +65,10 @@ of `if`; enum values do not support `==` or `!=`.
 ```
 enum Shape {
     Circle { radius i32 }
-    Rect { w i32, h i32 }
+    Rect {
+        w i32
+        h i32
+    }
 }
 
 match shape {
@@ -81,7 +84,8 @@ case Shape.Rect(r) {
 **VI. Use pointers for mutation and recursion, not convenience.**
 Yar passes structs by value. If a method needs to mutate the receiver, use a
 pointer receiver. If a data structure is recursive, use `*T` to break the cycle.
-There is no implicit dereference — write `(*ptr).field`, not `ptr.field`.
+A pointer owns its target. Pass `&value` to lend a value, and return `&value` to
+give it away.
 
 ```
 fn (u *User) rename(name str) void {
@@ -95,9 +99,9 @@ struct Node {
 ```
 
 **VII. Prefer slices over arrays for dynamic data.**
-Arrays are fixed-size and stack-friendly. Slices are dynamic views over
-runtime-managed storage. Use `append` to grow a slice and reassign the result —
-`append` may allocate a new backing buffer.
+Arrays are fixed-size and stack-friendly. A slice owns its elements and grows.
+`append` takes the slice and returns it, so reassign the result. Slicing gives a
+view of the same elements.
 
 ```
 items := []str{}
@@ -196,4 +200,27 @@ or use `nil` in a context that already expects a specific pointer.
 ```
 var next *Node = nil
 node := Node{value: 1, next: nil}
+```
+
+**XIV. Say what a function needs.**
+A function that reads files or the clock lists those services with `needs`. The
+program binds the real ones once with `provide`, and each test binds its own.
+
+```
+fn page_size() i64 needs { fs.Files } { ... }
+
+provide { fs.Files = fs.memory() } {
+    assert page_size() == 25
+}
+```
+
+**XV. State the property, then the example.**
+When a rule holds for every input, write a test block with parameters. The
+compiler finds a small input that breaks it. Use a plain test block for a case
+that a reader should see.
+
+```
+test "encoding round-trips" (text str) {
+    assert decode(encode(text))? == text
+}
 ```

@@ -1,12 +1,11 @@
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::memory::StaticDescriptor;
 use crate::{YarDirEntry, YarSlice, YarStr, handle_registry};
 
 const FS_OK: i32 = 0;
@@ -23,8 +22,6 @@ const KIND_DIRECTORY: i32 = 1;
 const KIND_OTHER: i32 = 2;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-static DIR_ENTRY_DESCRIPTOR: StaticDescriptor<1> =
-    StaticDescriptor::new(size_of::<YarDirEntry>(), [0]);
 
 pub(crate) fn read_file(path: YarStr, out: *mut YarStr) -> i32 {
     write_out_str(out, empty_str());
@@ -32,7 +29,7 @@ pub(crate) fn read_file(path: YarStr, out: *mut YarStr) -> i32 {
         return FS_INVALID_PATH;
     };
 
-    match super::memory::blocking(|| fs::read(path)) {
+    match fs::read(path) {
         Ok(bytes) => {
             write_out_str(out, string_from_bytes(&bytes));
             FS_OK
@@ -49,7 +46,7 @@ pub(crate) fn write_file(path: YarStr, data: YarStr) -> i32 {
         return FS_INVALID_ARGUMENT;
     };
 
-    match super::memory::blocking(|| fs::write(path, data)) {
+    match fs::write(path, data) {
         Ok(()) => FS_OK,
         Err(err) => status_from_io(err),
     }
@@ -61,7 +58,7 @@ pub(crate) fn read_dir(path: YarStr, out: *mut YarSlice) -> i32 {
         return FS_INVALID_PATH;
     };
 
-    let listed = match super::memory::blocking(|| list_dir(path)) {
+    let listed = match list_dir(path) {
         Ok(listed) => listed,
         Err(err) => return status_from_io(err),
     };
@@ -77,8 +74,7 @@ pub(crate) fn read_dir(path: YarStr, out: *mut YarSlice) -> i32 {
         .checked_mul(size_of::<YarDirEntry>())
         .and_then(|size| i64::try_from(size).ok())
         .unwrap_or_else(|| super::runtime_fail(b"runtime failure: invalid directory size\n"));
-    let ptr =
-        super::memory::alloc(total, DIR_ENTRY_DESCRIPTOR.as_descriptor()).cast::<YarDirEntry>();
+    let ptr = super::memory::alloc(total as usize).cast::<YarDirEntry>();
     for (idx, (name, is_dir)) in listed.iter().enumerate() {
         let name = string_from_bytes(name);
         // SAFETY: ptr points to listed.len() YarDirEntry slots allocated above
@@ -110,7 +106,7 @@ pub(crate) fn stat(path: YarStr, kind_out: *mut i32) -> i32 {
         return FS_INVALID_PATH;
     };
 
-    match super::memory::blocking(|| fs::metadata(path)) {
+    match fs::metadata(path) {
         Ok(metadata) => {
             let kind = if metadata.is_file() {
                 KIND_FILE
@@ -134,7 +130,7 @@ pub(crate) fn mkdir_all(path: YarStr) -> i32 {
         return FS_INVALID_PATH;
     }
 
-    match super::memory::blocking(|| fs::create_dir_all(path)) {
+    match fs::create_dir_all(path) {
         Ok(()) => FS_OK,
         Err(err) => status_from_io(err),
     }
@@ -145,7 +141,7 @@ pub(crate) fn remove_all(path: YarStr) -> i32 {
         return FS_INVALID_PATH;
     };
 
-    match super::memory::blocking(|| remove_path(path)) {
+    match remove_path(path) {
         Ok(()) => FS_OK,
         Err(err) if err.kind() == io::ErrorKind::NotFound => FS_OK,
         Err(err) => status_from_io(err),
@@ -184,7 +180,7 @@ pub(crate) fn temp_dir(prefix: YarStr, out: *mut YarStr) -> i32 {
         let mut name = os_string_from_bytes(prefix.to_vec());
         name.push(format!("{pid}-{nanos}-{counter}"));
         let path = base.join(name);
-        match super::memory::blocking(|| fs::create_dir(&path)) {
+        match fs::create_dir(&path) {
             Ok(()) => {
                 write_out_str(out, string_from_path(path));
                 return FS_OK;
@@ -214,10 +210,10 @@ pub(crate) fn read_handle(raw_handle: i64, max_bytes: i32, out: *mut YarStr) -> 
         return FS_INVALID_ARGUMENT;
     }
     let mut buffer = vec![0; max_bytes as usize];
-    let read = super::memory::blocking(|| {
+    let read = {
         let mut state = handle.lock().unwrap_or_else(|err| err.into_inner());
         state.as_mut().map(|file| file.read(&mut buffer))
-    });
+    };
     match read {
         None => FS_CLOSED,
         Some(Ok(bytes_read)) => {
@@ -240,10 +236,10 @@ pub(crate) fn write_handle(raw_handle: i64, data: YarStr, out: *mut i32) -> i32 
         return FS_INVALID_ARGUMENT;
     }
 
-    let written = super::memory::blocking(|| {
+    let written = {
         let mut state = handle.lock().unwrap_or_else(|err| err.into_inner());
         state.as_mut().map(|file| file.write(data))
-    });
+    };
     let Some(written) = written else {
         return FS_CLOSED;
     };
@@ -265,17 +261,95 @@ pub(crate) fn close_handle(raw_handle: i64) -> i32 {
     let Some(handle) = handle_registry::remove_file(raw_handle) else {
         return FS_CLOSED;
     };
-    let file =
-        super::memory::blocking(|| handle.lock().unwrap_or_else(|err| err.into_inner()).take());
+    let file = handle.lock().unwrap_or_else(|err| err.into_inner()).take();
     if file.is_none() {
         return FS_CLOSED;
     }
     FS_OK
 }
 
+/// Opens a file for the positioned operations below and creates it if needed.
+pub(crate) fn open_shared(path: YarStr, out: *mut i64) -> i32 {
+    open(path, out, OpenMode::Shared)
+}
+
+fn with_file<T>(
+    raw_handle: i64,
+    operation: impl FnOnce(&mut File) -> io::Result<T>,
+) -> Result<T, i32> {
+    let handle = handle_registry::file(raw_handle).ok_or(FS_CLOSED)?;
+    let mut state = handle.lock().unwrap_or_else(|err| err.into_inner());
+    let file = state.as_mut().ok_or(FS_CLOSED)?;
+    operation(file).map_err(status_from_io)
+}
+
+fn status_of(result: Result<(), i32>) -> i32 {
+    result.err().unwrap_or(FS_OK)
+}
+
+/// Returns fewer than `max_bytes` only at the end of the file.
+pub(crate) fn read_at(raw_handle: i64, offset: i64, max_bytes: i32, out: *mut YarStr) -> i32 {
+    write_out_str(out, empty_str());
+    let (Ok(offset), Ok(max_bytes)) = (u64::try_from(offset), u64::try_from(max_bytes)) else {
+        return FS_INVALID_ARGUMENT;
+    };
+    status_of(
+        with_file(raw_handle, |file| {
+            file.seek(SeekFrom::Start(offset))?;
+            let mut bytes = Vec::new();
+            file.take(max_bytes).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+        .map(|bytes| write_out_str(out, string_from_bytes(&bytes))),
+    )
+}
+
+pub(crate) fn append(raw_handle: i64, data: &[u8]) -> i32 {
+    status_of(with_file(raw_handle, |file| {
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(data)
+    }))
+}
+
+pub(crate) fn truncate(raw_handle: i64, size: i64) -> i32 {
+    let Ok(size) = u64::try_from(size) else {
+        return FS_INVALID_ARGUMENT;
+    };
+    status_of(with_file(raw_handle, |file| file.set_len(size)))
+}
+
+/// Returns when the data is on the disk.
+pub(crate) fn sync(raw_handle: i64) -> i32 {
+    status_of(with_file(raw_handle, |file| file.sync_all()))
+}
+
+/// Writes 1 if this handle now has the lock, and 0 if another one has it.
+pub(crate) fn try_lock(raw_handle: i64, out: *mut i32) -> i32 {
+    status_of(
+        with_file(raw_handle, |file| match file.try_lock() {
+            Ok(()) => Ok(1),
+            Err(TryLockError::WouldBlock) => Ok(0),
+            Err(TryLockError::Error(err)) => Err(err),
+        })
+        .map(|locked| write_out_i32(out, locked)),
+    )
+}
+
+pub(crate) fn unlock(raw_handle: i64) -> i32 {
+    status_of(with_file(raw_handle, |file| file.unlock()))
+}
+
+pub(crate) fn rename(from: YarStr, to: YarStr) -> i32 {
+    let (Ok(from), Ok(to)) = (path_from_yar(from), path_from_yar(to)) else {
+        return FS_INVALID_PATH;
+    };
+    fs::rename(from, to).map_or_else(status_from_io, |()| FS_OK)
+}
+
 enum OpenMode {
     Read,
     Write,
+    Shared,
 }
 
 fn open(path: YarStr, out: *mut i64, mode: OpenMode) -> i32 {
@@ -284,14 +358,20 @@ fn open(path: YarStr, out: *mut i64, mode: OpenMode) -> i32 {
         return FS_INVALID_PATH;
     };
 
-    let file = super::memory::blocking(|| match mode {
+    let file = match mode {
         OpenMode::Read => File::open(path),
         OpenMode::Write => OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(path),
-    });
+        OpenMode::Shared => OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path),
+    };
 
     match file {
         Ok(file) => {
@@ -344,7 +424,7 @@ fn string_from_bytes(value: &[u8]) -> YarStr {
         return empty_str();
     }
 
-    let ptr = super::memory::alloc_bytes(value.len());
+    let ptr = super::memory::alloc(value.len());
     // SAFETY: ptr points to value.len() writable bytes allocated above.
     unsafe {
         ptr::copy_nonoverlapping(value.as_ptr(), ptr, value.len());

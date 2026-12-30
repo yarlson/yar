@@ -12,6 +12,7 @@ pub struct Program {
     pub enums: Vec<EnumDecl>,
     pub errors: Vec<ErrorDecl>,
     pub functions: Vec<FunctionDecl>,
+    pub tests: Vec<TestDecl>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -216,6 +217,7 @@ pub struct StructDecl {
     pub name_pos: Position,
     pub type_params: Vec<TypeParam>,
     pub fields: Vec<StructField>,
+    pub derives_json: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -230,6 +232,7 @@ pub struct StructField {
 pub struct InterfaceDecl {
     pub interface_pos: Position,
     pub exported: bool,
+    pub derives_http: bool,
     pub name: String,
     pub name_pos: Position,
     pub methods: Vec<InterfaceMethodDecl>,
@@ -271,11 +274,25 @@ pub struct FunctionDecl {
     pub params: Vec<Param>,
     pub return_type: TypeRef,
     pub return_is_bang: bool,
+    /// Service interfaces from `needs { ... }`. Lowering turns them into
+    /// trailing parameters.
+    pub needs: Vec<TypeRef>,
     pub body: BlockStmt,
+}
+
+/// A `test "name" { ... }` block. Its function returns `!str`: an empty string
+/// means the test passed, any other string describes the failure.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TestDecl {
+    pub name: String,
+    pub name_pos: Position,
+    pub function: FunctionDecl,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Param {
+    /// `move name T`: the callee owns the argument.
+    pub moved: bool,
     pub name: String,
     pub name_pos: Position,
     pub type_ref: TypeRef,
@@ -283,6 +300,7 @@ pub struct Param {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReceiverDecl {
+    pub moved: bool,
     pub name: String,
     pub name_pos: Position,
     pub type_ref: TypeRef,
@@ -326,6 +344,8 @@ pub struct VarStmt {
     pub name_pos: Position,
     pub type_ref: TypeRef,
     pub value: Option<Expression>,
+    /// True for a `provide` binding, which has no source name.
+    pub provides: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -486,6 +506,8 @@ pub struct CharLiteral {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StringLiteral {
     pub value: String,
+    /// The value is only used by a failing `assert`.
+    pub is_failure_text: bool,
     pub lit_pos: Position,
 }
 
@@ -532,6 +554,8 @@ pub struct FunctionLiteralExpr {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskgroupExpr {
     pub taskgroup_pos: Position,
+    /// True for `race`: the result slice holds only the first finished result.
+    pub race: bool,
     pub result_type: TypeRef,
     pub body: BlockStmt,
 }

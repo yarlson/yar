@@ -77,7 +77,7 @@ pub fn (r Request) query() !url.Query {
 }
 
 fn read_request(conn net.Conn, limits Limits) !Request {
-    read := read_head(conn, limits.max_head_bytes)?
+    read := read_head(conn, "", limits.max_head_bytes)?
     parsed := parse_head(read.head, limits.max_body_bytes)?
     if parsed.expect_continue && (parsed.chunked || parsed.content_length > 0) {
         conn.set_write_deadline_after(limits.write_timeout_millis)?
@@ -99,7 +99,8 @@ fn read_request(conn net.Conn, limits Limits) !Request {
     }
 }
 
-fn read_head(conn net.Conn, max_bytes i32) !HeadRead {
+fn read_head(conn net.Conn, buffered str, max_bytes i32) !HeadRead {
+    unread := buffered
     parts := []str{}
     total := 0
     tail := ""
@@ -114,7 +115,11 @@ fn read_head(conn net.Conn, max_bytes i32) !HeadRead {
         if remaining < read_size {
             read_size = remaining
         }
-        chunk := conn.read(read_size)?
+        chunk := unread
+        unread = ""
+        if len(chunk) == 0 {
+            chunk = conn.read(read_size)?
+        }
         if len(chunk) == 0 {
             return error.BadRequest
         }
@@ -123,8 +128,11 @@ fn read_head(conn net.Conn, max_bytes i32) !HeadRead {
         parts = append(parts, chunk)
         if relative_end >= 0 {
             head_end := total - len(tail) + relative_end + 4
-            buffered := join_parts(parts)
-            return HeadRead{head: buffered[0:head_end], rest: buffered[head_end:]}
+            if head_end > max_bytes {
+                return error.HeaderTooLarge
+            }
+            all := join_parts(parts)
+            return HeadRead{head: all[0:head_end], rest: all[head_end:]}
         }
         total += len(chunk)
         tail = suffix(combined, 3)

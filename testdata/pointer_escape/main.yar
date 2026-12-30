@@ -18,12 +18,14 @@ fn parameter_pointer(value i32) *i32 {
 
 fn field_pointer() *i32 {
 	record := Record{value: 43}
-	return &record.value
+	value := record.value
+	return &value
 }
 
 fn element_pointer() *i32 {
 	values := [2]i32{44, 45}
-	return &values[1]
+	value := values[1]
+	return &value
 }
 
 fn closure_pointer() *i32 {

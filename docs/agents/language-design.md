@@ -18,7 +18,7 @@ Preserve these identity points:
 - stdlib APIs written in YAR where policy can be expressed in YAR
 - native execution through LLVM IR and the Rust runtime
 
-Do not add exception-like behavior, hidden control flow, macro systems,
+Do not add exception-like behavior, hidden control flow, user-defined macros,
 implicit conversions, framework-style stdlib layers, or clever syntax without
 strong evidence.
 
@@ -70,7 +70,7 @@ Keep public stdlib APIs small and explicit.
 
 Use this split:
 
-- Runtime owns raw allocation, GC, maps, channel/taskgroup internals, string
+- Runtime owns raw allocation, maps, channel/taskgroup internals, string
   layout, OS handles, syscalls, blocking primitives, ABI shims, and platform
   status translation.
 - Compiler/codegen owns lowering from checked YAR declarations to runtime ABI
@@ -82,7 +82,7 @@ Do not move behavior into stdlib merely to shrink the runtime if the behavior
 needs raw memory, compiler-owned layout, OS handles, or ABI details.
 
 Good candidates for stdlib are deterministic policy and composition. Poor
-candidates are raw syscalls, allocator behavior, GC, maps, channels,
+candidates are raw syscalls, allocator behavior, maps, channels,
 taskgroups, and platform ABI differences.
 
 ## Truth Sync

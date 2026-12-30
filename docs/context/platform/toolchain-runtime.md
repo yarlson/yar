@@ -25,10 +25,15 @@
   lookup/assignment, `len`, `has`, `delete`, `keys`, function literals,
   function values, closure calls, concrete method calls, interface calls,
   taskgroups/spawn wrappers for named functions and immediate inline literals,
-  channel builtin runtime calls, direct `fs`, `process`, `env`, `stdio`, and
-  `net` host-intrinsic runtime calls, captured closure environments, pointer
+  channel builtin runtime calls, direct `fs`, `process`, `env`, `stdio`,
+  and `net` host-intrinsic runtime calls, captured closure environments, pointer
   operations, enum match lowering with payload constructors, and
   stdlib-internal builtins.
+- Every native build uses `-O2`, so tests run the code that ships.
+- macOS and Linux links remove unused code. TLS, cryptography, and SQL are Yar
+  packages, so only programs that import them contain them.
+- Bounds, nil, and division checks are `yar_inline.*` functions in the generated
+  module. They call the runtime check only to report a failure.
 - `CC` overrides `clang`; shared process control preserves missing command names
   and applies one `YAR_BUILD_TIMEOUT_SECS` deadline to Cargo and clang.
 - Tests use `YAR_TEST_TIMEOUT_SECS`; `yar run` programs remain unbounded after
@@ -75,10 +80,8 @@
 - `crates/yar-runtime` is the Rust 2024 runtime crate. It builds as an `rlib`
   for tests and as a `staticlib` for the native link boundary.
 - Cargo compiles a small target-native C shim with the runtime archive. The shim
-  spills callee-saved registers into the current frame before a thread stops
-  for collection, reports the thread's outer stack boundary, and enumerates
-  readable stack subranges; allocation, marking, sweeping, and runtime policy
-  remain in Rust.
+  terminates the process without running shutdown handlers; everything else is
+  in Rust.
 - The Rust crate exports C ABI symbols with the existing `yar_*` names for the
   helpers it has ported. The ported surface currently includes low-level I/O,
   trap, allocation, bounds-checking, string conversion / concatenation, map,
@@ -97,7 +100,7 @@
 - The runtime uses portable Rust standard-library filesystem, environment, and
   TCP APIs where their contracts match Yar. Platform-specific Rust branches are
   limited to behavior that actually differs, including path byte conversion,
-  GC stack discovery, Unix process groups and signals, and Windows Job Objects.
+  Unix process groups and signals, and Windows Job Objects.
 - Source-level child execution uses explicit argument-owned deadlines and
   cancellation. Captured runs drain both pipes under independent byte caps.
   Timeout, cancellation, or a cap breach synchronously terminates ordinary
@@ -113,7 +116,7 @@
 
 ## Runtime Surface
 
-- Runtime ABI 5 passes every aggregate input and output through explicit
+- Runtime ABI 7 passes every aggregate input and output through explicit
   caller-owned pointers. Generated LLVM therefore does not depend on
   target-specific aggregate argument or return conventions at the Rust/C
   boundary. Runtime calls read input slots during the call and initialize
@@ -128,68 +131,36 @@
   immediately exits with status `1`.
 - `yar_eprint(const char *data, long long len)` writes string data to stderr
   when the length is positive and flushes stderr.
-- The generated native `main` wrapper accepts `argc` / `argv`, records a
-  stack-top pointer through `yar_gc_init_stack_top(void *stack_top)`, forwards
-  arguments to `yar_set_args(int32_t argc, char **argv)`, and then calls user
-  `yar.main()`.
+- The generated native `main` wrapper accepts `argc` / `argv`, forwards
+  arguments to `yar_set_args(int32_t argc, char **argv)`, calls user
+  `yar.main()`, and then calls `yar_main_exit(void)`, which flushes stdout and
+  finishes the memory check.
 - The generated unhandled-error path uses `yar_print`, so unhandled `main`
   errors currently surface on stdout rather than stderr.
 
 ### Allocation
 
-- `yar_gc_init_stack_top(void *stack_top)` registers the main thread as a
-  collector mutator with that outer stack boundary.
-- `yar_alloc(long long size, const YarGcDescriptor *descriptor)` returns zeroed
-  collector-managed storage, may first stop at a safepoint or run a collection,
-  and traps on invalid size or allocation failure. A null descriptor marks the
-  object pointer-free; its contents are never scanned.
-- A descriptor is `{ i64 stride, i64 count, [count x i64] offsets }`. The
-  collector repeats the element layout across the whole object and treats each
-  listed word offset as a candidate pointer. Codegen emits one private constant
-  per distinct layout; the runtime keeps its own static descriptors for maps,
-  channel tokens, string arrays, and directory entries, and uses a one-word
-  layout that visits every aligned word when it does not know a layout.
-- `yar_gc_safepoint_requested` is an exported 32-bit flag. Generated functions
-  load it on entry and once per loop iteration, and call
-  `yar_gc_safepoint(void)` when it is non-zero.
-- `yar_gc_collect(void)` runs a full stop-the-world collection from a
-  registered thread.
+- `yar_alloc(int64_t size)` returns zeroed, 16-byte aligned storage and traps on
+  an invalid size or allocation failure. A 16-byte header in front of the
+  returned pointer holds an owner count and the size.
+- `yar_free(void *data)` frees an allocation with one owner. `yar_retain` and
+  `yar_str_release` change the count of string data. A count of -1 marks a
+  string literal, which is static and never freed.
+- `yar_box_drop(data, count, size, drop)` and `yar_box_clone(data, count, size,
+  clone)` drop and copy the values in a box or a slice through a generated
+  function. Nested calls queue their work, so a long chain needs no recursion.
+- An interface table and a closure environment start with the drop function, the
+  clone function, and the size of the data.
+- `yar_map_new` receives the drop and clone functions of the value type.
+  `yar_map_set` takes the key and the value. `yar_map_clone` and `yar_map_free` work on the
+  whole map.
+- `yar_str_slice(const char *data, int64_t len, YarStr *out)` copies a part of a
+  string into a new string.
 - `yar_trap_oom(void)` terminates with `runtime failure: out of memory` on
   stderr and exit status `1`.
-- `YAR_GC_HEAP_TARGET_BYTES` overrides the minimum allocation budget between
-  collections; invalid or empty values use the 4 MiB default. After each
-  collection the budget becomes the larger of that minimum and the surviving
-  live bytes, so the heap may grow to about twice its live size.
-
-### Collector
-
-- The heap consists of 64 KiB pages. Objects up to 32 KiB use 50 size classes;
-  larger objects get dedicated page-aligned spans. A two-level page map
-  resolves any address, including interior pointers, to its object in constant
-  time. Pages record live and mark bits and one layout descriptor per slot
-  outside the object memory.
-- Each thread allocates from its own current page per size class without
-  locking. Pages are taken from or returned to shared lists under one heap
-  lock, and allocation pacing is counted per page rather than per object.
-- Every thread that runs Yar code is a registered mutator. A collection sets the
-  safepoint flag and waits until every mutator is stopped: at an allocation,
-  at a function-entry or loop safepoint, or inside a blocking runtime operation
-  such as a channel wait, task join, socket wait, file or process I/O, or
-  contended resource-lock acquisition. Stopped threads publish the low end of their spilled frame.
-- Roots are the aligned words of every stopped thread's stack, including
-  spilled registers, plus explicit runtime roots for spawned task contexts and
-  pending task results. Heap objects are traced precisely from their
-  descriptors. Marking is parallel when the previous live heap was at least
-  8 MiB.
-- Sweeping copies mark bits into live bits per page during the pause. Empty
-  pages return to the allocator (a bounded number stay cached for reuse), and
-  freed slots are zeroed when they are reused. Finalizers run for unreachable
-  runtime objects such as channel tokens before sweeping.
-- The collector is non-moving. Conservative stack words may delay reclamation,
-  and collection timing is not user-visible.
-- Runtime code never waits for a collection to finish while holding a lock that
-  a running mutator could block on, and allocates managed memory only after
-  releasing locks that other mutators acquire outside a blocking region.
+- `YAR_MEMORY_CHECK=1` fills freed blocks with `0xdd` and keeps them. A double
+  free or a use of a freed count stops the program, and `yar_main_exit` stops it
+  when allocations are still live.
 
 ### Integer Arithmetic Runtime
 
@@ -208,21 +179,23 @@
 
 ### Concurrency Runtime
 
-- `yar_taskgroup_new(int64_t elem_size, const YarGcDescriptor *descriptor)`
-  allocates a taskgroup handle; the descriptor describes one result element.
-- Each spawn allocates a managed result slot and roots it together with the
-  task context until the taskgroup is joined. Spawned threads register as
-  collector mutators for their lifetime.
+- `yar_taskgroup_new(int64_t elem_size, void (*drop)(void *))` allocates a
+  taskgroup handle. `drop` frees a result that a race discards.
+- The task entry consumes the values in its context, and the taskgroup frees the
+  context block and moves each result into the result slice.
 - `yar_taskgroup_spawn(void *group, void *entry, void *ctx)` records one task
   and starts it on a native OS thread immediately.
 - `yar_taskgroup_wait(void *group, YarSlice *out)` joins all started tasks and
-  writes a runtime-managed result slice whose element order matches spawn order.
-- `yar_chan_new(int64_t elem_size, int32_t capacity, const YarGcDescriptor
-  *descriptor)` allocates a bounded FIFO channel whose buffer is a managed
-  object referenced by the channel token, so buffered values are traced as
-  ordinary heap contents.
+  writes an owned result slice whose element order matches spawn order.
+- `yar_race_wait(void *group, YarSlice *out)` waits for the first task, cancels
+  and joins the others, and writes a one-element slice with the first result. A
+  group without tasks is a runtime failure.
+- `yar_chan_new(int64_t elem_size, int32_t capacity, void (*drop)(void *))`
+  allocates a bounded FIFO channel. `yar_retain` adds an owner, and
+  `yar_chan_release` removes one and frees the channel after the last.
 - `yar_chan_send(void *handle, const void *value_ptr)` blocks while the channel
-  buffer is full and returns a non-zero status when the channel is closed.
+  buffer is full and returns a non-zero status when the channel is closed. The
+  caller then still owns the value.
 - `yar_chan_recv(void *handle, void *out_ptr)` blocks while the channel is
   empty and open, and returns a non-zero status when the channel is closed and
   drained.
@@ -262,7 +235,7 @@ long long b_len, YarStr *out)` allocates and writes a new string containing the
   `Listener` values.
 - A token uses a fixed high marker plus a nonzero 31-bit generation and a
   one-based 31-bit slot number. The marker keeps handle-shaped integers outside
-  ordinary managed-address ranges used by conservative collection. Removing an
+  ordinary address ranges. Removing an
   entry advances its generation before placing the slot on the free list, so
   reuse changes the full token and stale generations cannot resolve to a newer
   resource. A slot is retired after its maximum generation is removed rather
@@ -315,6 +288,11 @@ long long b_len, YarStr *out)` allocates and writes a new string containing the
 - `yar_fs_write_handle(int64_t handle, const yar_str *data, int32_t *out)` writes data
   to an open file handle and returns bytes written.
 - `yar_fs_close_handle(int64_t handle)` closes an open file handle.
+- `yar_fs_open_shared(const yar_str *path, int64_t *out)` opens or creates a file
+  for the functions `yar_fs_read_at`, `yar_fs_append`, `yar_fs_truncate`,
+  `yar_fs_sync`, `yar_fs_try_lock`, and `yar_fs_unlock`. They take the handle first.
+  `yar_fs_try_lock` writes 1 if this handle has the lock now.
+- `yar_fs_rename(const yar_str *from, const yar_str *to)` replaces the file at `to`.
 - Runtime filesystem status codes map in code generation to package-owned `fs`
   declarations (`NotFound`, `PermissionDenied`, `AlreadyExists`, `InvalidPath`,
   `InvalidArgument`, and `IO`) plus compiler-owned `error.Closed`. Runtime
@@ -358,7 +336,8 @@ long long b_len, YarStr *out)` allocates and writes a new string containing the
 - `yar_net_listener_addr(int64_t listener, yar_net_addr *out)` returns the
   bound address of a listener socket.
 - `yar_net_close_listener(int64_t listener)` closes a listener socket.
-- `yar_net_connect(const yar_str *host, int32_t port, int64_t *out)` performs TCP
+- `yar_net_connect(const yar_str *host, int32_t port, int32_t timeout_millis,
+  int64_t *out)`, where a timeout of 0 means no limit, performs TCP
   connect with DNS resolution and returns a connection registry ID.
 - `yar_net_read(int64_t conn, int32_t max_bytes, yar_str *out)` reads up to
   `max_bytes` from a connection. Returns empty string on EOF.
@@ -375,6 +354,9 @@ long long b_len, YarStr *out)` allocates and writes a new string containing the
   timeout captured by the next read operation. Zero disables the timeout.
 - `yar_net_set_write_deadline(int64_t conn, int32_t millis)` sets the relative
   timeout captured by the next write operation. Zero disables the timeout.
+- `yar_time_simulated_nanoseconds()` returns simulated time, and
+  `yar_time_simulated_sleep(int64_t nanoseconds)` waits for it. The sleep uses the
+  statuses of `yar_time_sleep_nanoseconds`.
 - `yar_net_set_read_deadline_after(int64_t conn, int32_t millis)` stores one
   fixed deadline measured from the call and shared by later reads. Zero
   disables it.
@@ -399,8 +381,7 @@ long long b_len, YarStr *out)` allocates and writes a new string containing the
   running. DNS and connection creation are synchronous host calls and cannot be
   interrupted before a handle exists.
 - All networking functions return unchanged `i32` status codes that map in code
-  generation to package-owned `net` declarations (`ConnectionRefused`,
-  `Timeout`, `AddrInUse`, `ConnectionReset`, `NotFound`, `PermissionDenied`,
+  generation to package-owned `net` declarations (`ConnectionRefused`, `Timeout`, `AddrInUse`, `ConnectionReset`, `NotFound`, `PermissionDenied`,
   `InvalidArgument`, and `IO`) plus compiler-owned `error.Closed`.
 - Networking is implemented with Rust `std::net`. Listener and connection
   sockets are nonblocking internally; the runtime provides the blocking Yar
@@ -429,9 +410,8 @@ long long b_len, YarStr *out)` allocates and writes a new string containing the
   allocates a new open-addressed hash map with initial capacity `8`.
 - `yar_map_set(void *map_ptr, const void *key, const void *value)` inserts or
   replaces an entry, growing the table at 75% load.
-- `yar_map_get(void *map_ptr, const void *key, void *value_out)` looks up a
-  key, copies the value into `value_out`, and returns `1` if found or `0`
-  otherwise.
+- `yar_map_find(void *map_ptr, const void *key)` returns the memory of the value,
+  or null for a missing key. The map keeps ownership.
 - `yar_map_has(void *map_ptr, const void *key)` returns `1` if the key exists,
   `0` otherwise.
 - `yar_map_delete(void *map_ptr, const void *key)` removes the entry for a key
@@ -452,10 +432,8 @@ long long b_len, YarStr *out)` allocates and writes a new string containing the
 - Slice literals, `append`, pointer composite literals, map allocations, and
   local or parameter storage used by address-taking all reuse that same
   allocation boundary.
-- The Rust runtime reclaims unreachable managed allocations. Conservative stack
-  words may delay reclamation, and collection timing is not user-visible.
-- Every allocation site passes the pointer layout of the allocated type, so
-  pointer-free data such as strings and scalar slices is never scanned.
+- Generated drop code frees every allocation. The runtime only frees what it is
+  told to free.
 - Pointer composite literals lower by allocating storage for the pointed-to
   value and storing the literal into that storage.
 - Map creation, growth, string concatenation results, host-returned strings,
@@ -475,6 +453,6 @@ long long b_len, YarStr *out)` allocates and writes a new string containing the
   operations (including indexing, slicing, and concatenation
   edge cases), stdlib imports, host filesystem/path behavior, host
   process/environment behavior, CC override behavior, internal builtin
-  rejection, the embedded allocation/helper surface, a tight-heap
-  garbage-collection churn fixture, and the `yar test` command with passing and
+  rejection, the embedded allocation/helper surface, allocation churn under the
+  memory check, and the `yar test` command with passing and
   failing test fixtures through the same `clang` boundary used by the CLI.

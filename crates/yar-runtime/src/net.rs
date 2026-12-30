@@ -2,6 +2,8 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::ptr;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Mutex, MutexGuard, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,8 +52,9 @@ pub(crate) fn accept(raw_listener: i64, out: *mut i64) -> i32 {
     let Some(handle) = handle_registry::listener(raw_listener) else {
         return NET_CLOSED;
     };
-    let _accept =
-        super::memory::blocking(|| handle.accept.lock().unwrap_or_else(|err| err.into_inner()));
+    let Some(_accept) = lock_operation(&handle.accept) else {
+        return NET_CLOSED;
+    };
     if handle.closed.load(Ordering::Acquire) {
         return NET_CLOSED;
     }
@@ -70,7 +73,7 @@ pub(crate) fn accept(raw_listener: i64, out: *mut i64) -> i32 {
                 return NET_OK;
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                if handle.closed.load(Ordering::Acquire) {
+                if handle.closed.load(Ordering::Acquire) || super::concurrency::task_canceled() {
                     return NET_CLOSED;
                 }
                 sleep_for_socket(None, &mut poll_delay);
@@ -113,7 +116,8 @@ pub(crate) fn close_listener(raw_listener: i64) -> i32 {
     NET_OK
 }
 
-pub(crate) fn connect(host: YarStr, port: i32, out: *mut i64) -> i32 {
+/// A `timeout_millis` of 0 leaves the limit to the operating system.
+pub(crate) fn connect(host: YarStr, port: i32, timeout_millis: i32, out: *mut i64) -> i32 {
     write_out_i64(out, 0);
 
     let Some(host) = host_string(host, false) else {
@@ -123,15 +127,22 @@ pub(crate) fn connect(host: YarStr, port: i32, out: *mut i64) -> i32 {
         return NET_INVALID_ARG;
     };
 
-    match super::memory::blocking(|| TcpStream::connect((host.as_str(), port))) {
-        Ok(stream) => {
+    let Ok(timeout_millis) = u64::try_from(timeout_millis) else {
+        return NET_INVALID_ARG;
+    };
+    let deadline =
+        (timeout_millis > 0).then(|| Instant::now() + Duration::from_millis(timeout_millis));
+
+    match interruptible(deadline, move || TcpStream::connect((host.as_str(), port))) {
+        Some(Ok(stream)) => {
             if let Err(err) = stream.set_nonblocking(true) {
                 return status_from_io(err);
             }
             write_out_i64(out, handle_registry::register_connection(stream));
             NET_OK
         }
-        Err(err) => status_from_io(err),
+        Some(Err(err)) => status_from_io(err),
+        None => NET_CLOSED,
     }
 }
 
@@ -143,14 +154,14 @@ pub(crate) fn read(raw_conn: i64, max_bytes: i32, out: *mut YarStr) -> i32 {
     if !valid_read_size(max_bytes) {
         return NET_INVALID_ARG;
     }
-    let _read =
-        super::memory::blocking(|| handle.read.lock().unwrap_or_else(|err| err.into_inner()));
+    let Some(_read) = lock_operation(&handle.read) else {
+        return NET_CLOSED;
+    };
     if handle.closed.load(Ordering::Acquire) {
         return NET_CLOSED;
     }
 
     let mut buffer = vec![0; max_bytes as usize];
-    let mut stream = &handle.stream;
     let deadline = operation_deadline(
         handle.read_timeout_millis.load(Ordering::Acquire),
         fixed_deadline(&handle.read_fixed_deadline),
@@ -160,7 +171,7 @@ pub(crate) fn read(raw_conn: i64, max_bytes: i32, out: *mut YarStr) -> i32 {
         if let Some(status) = socket_status(&handle, deadline) {
             return status;
         }
-        match stream.read(&mut buffer) {
+        match (&handle.stream).read(&mut buffer) {
             Ok(bytes_read) => {
                 if handle.closed.load(Ordering::Acquire) {
                     return NET_CLOSED;
@@ -188,8 +199,9 @@ pub(crate) fn write(raw_conn: i64, data: YarStr, out: *mut i32) -> i32 {
         return NET_INVALID_ARG;
     }
 
-    let _write =
-        super::memory::blocking(|| handle.write.lock().unwrap_or_else(|err| err.into_inner()));
+    let Some(_write) = lock_operation(&handle.write) else {
+        return NET_CLOSED;
+    };
     if handle.closed.load(Ordering::Acquire) {
         return NET_CLOSED;
     }
@@ -197,7 +209,6 @@ pub(crate) fn write(raw_conn: i64, data: YarStr, out: *mut i32) -> i32 {
         return NET_OK;
     }
 
-    let mut stream = &handle.stream;
     let deadline = operation_deadline(
         handle.write_timeout_millis.load(Ordering::Acquire),
         fixed_deadline(&handle.write_fixed_deadline),
@@ -207,7 +218,7 @@ pub(crate) fn write(raw_conn: i64, data: YarStr, out: *mut i32) -> i32 {
         if let Some(status) = socket_status(&handle, deadline) {
             return status;
         }
-        match write_once(&mut stream, data) {
+        match write_once(&mut &handle.stream, data) {
             Ok(bytes_written) => {
                 if handle.closed.load(Ordering::Acquire) {
                     return NET_CLOSED;
@@ -244,8 +255,9 @@ pub(crate) fn shutdown_write(raw_conn: i64) -> i32 {
     let Some(handle) = handle_registry::connection(raw_conn) else {
         return NET_CLOSED;
     };
-    let _write =
-        super::memory::blocking(|| handle.write.lock().unwrap_or_else(|err| err.into_inner()));
+    let Some(_write) = lock_operation(&handle.write) else {
+        return NET_CLOSED;
+    };
     if handle.closed.load(Ordering::Acquire) {
         return NET_CLOSED;
     }
@@ -289,15 +301,16 @@ pub(crate) fn resolve(host: YarStr, port: i32, out: *mut YarNetAddr) -> i32 {
         return NET_INVALID_ARG;
     };
 
-    match super::memory::blocking(|| (host.as_str(), port).to_socket_addrs()) {
-        Ok(mut addrs) => match addrs.next() {
+    match interruptible(None, move || (host.as_str(), port).to_socket_addrs()) {
+        Some(Ok(mut addrs)) => match addrs.next() {
             Some(addr) => {
                 write_out_addr(out, addr_from_socket_addr(addr));
                 NET_OK
             }
             None => NET_NOT_FOUND,
         },
-        Err(_) => NET_NOT_FOUND,
+        Some(Err(_)) => NET_NOT_FOUND,
+        None => NET_CLOSED,
     }
 }
 
@@ -393,7 +406,7 @@ fn socket_status(
     handle: &handle_registry::ConnectionLease,
     deadline: Option<Instant>,
 ) -> Option<i32> {
-    if handle.closed.load(Ordering::Acquire) {
+    if handle.closed.load(Ordering::Acquire) || super::concurrency::task_canceled() {
         return Some(NET_CLOSED);
     }
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -402,12 +415,67 @@ fn socket_status(
     None
 }
 
+/// Takes an operation lock, or returns `None` if the task is canceled first.
+fn lock_operation(lock: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
+    if super::concurrency::current_scope().is_none() {
+        return Some(lock.lock().unwrap_or_else(|err| err.into_inner()));
+    }
+    let mut poll_delay = SOCKET_POLL_INITIAL;
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(err)) => return Some(err.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if super::concurrency::task_canceled() {
+            return None;
+        }
+        sleep_for_socket(None, &mut poll_delay);
+    }
+}
+
+/// Runs a system call that cannot be interrupted, or returns `None` if the task
+/// is canceled first. At the deadline, the result is `TimedOut`. An abandoned
+/// call ends on its own thread, and its result is dropped.
+fn interruptible<T: Send + 'static>(
+    deadline: Option<Instant>,
+    operation: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Option<io::Result<T>> {
+    if deadline.is_none() && super::concurrency::current_scope().is_none() {
+        return Some(operation());
+    }
+    let (sender, receiver) = mpsc::sync_channel(1);
+    let worker = thread::Builder::new().spawn(move || {
+        let _ = sender.send(operation());
+    });
+    if let Err(err) = worker {
+        return Some(Err(err));
+    }
+    let mut poll_delay = SOCKET_POLL_INITIAL;
+    loop {
+        match receiver.recv_timeout(poll_delay) {
+            Ok(result) => return Some(result),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Some(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        if super::concurrency::task_canceled() {
+            return None;
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Some(Err(io::ErrorKind::TimedOut.into()));
+        }
+        poll_delay = poll_delay.saturating_mul(2).min(SOCKET_POLL_MAX);
+    }
+}
+
 fn sleep_for_socket(deadline: Option<Instant>, poll_delay: &mut Duration) {
     let delay = deadline.map_or(*poll_delay, |deadline| {
         (*poll_delay).min(deadline.saturating_duration_since(Instant::now()))
     });
     if !delay.is_zero() {
-        super::memory::blocking(|| thread::sleep(delay));
+        thread::sleep(delay);
     }
     *poll_delay = poll_delay.saturating_mul(2).min(SOCKET_POLL_MAX);
 }
@@ -468,7 +536,7 @@ fn string_from_bytes(value: &[u8]) -> YarStr {
         return empty_str();
     }
 
-    let ptr = super::memory::alloc_bytes(value.len());
+    let ptr = super::memory::alloc(value.len());
     // SAFETY: ptr points to value.len() writable bytes allocated above.
     unsafe {
         ptr::copy_nonoverlapping(value.as_ptr(), ptr, value.len());
@@ -570,6 +638,39 @@ mod tests {
     #[test]
     fn networking_write_once_reports_partial_progress() {
         assert_eq!(write_once(&mut PartialWriter, b"abcdef").unwrap(), 3);
+    }
+
+    extern "C" fn finish_now(_ctx: *mut u8, _result: *mut u8) {}
+
+    extern "C" fn blocked_call(_ctx: *mut u8, _result: *mut u8) {
+        let result = interruptible(None, || {
+            thread::sleep(Duration::from_secs(30));
+            Ok(())
+        });
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn race_cancellation_ends_an_uninterruptible_call() {
+        use crate::concurrency::{race_wait, taskgroup_new, taskgroup_spawn};
+
+        let start = Instant::now();
+        let group = taskgroup_new(0, None);
+        taskgroup_spawn(group, blocked_call as *mut u8, ptr::null_mut());
+        taskgroup_spawn(group, finish_now as *mut u8, ptr::null_mut());
+        race_wait(group);
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_deadline_ends_an_uninterruptible_call() {
+        let start = Instant::now();
+        let result = interruptible(Some(start + Duration::from_millis(50)), || {
+            thread::sleep(Duration::from_secs(30));
+            Ok(())
+        });
+        assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

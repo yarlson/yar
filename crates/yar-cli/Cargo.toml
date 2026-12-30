@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.151"
+sha2 = "0.11.0"
 toml = "1.1.2"
 yar-compiler = { path = "../yar-compiler" }
 yar-process-control = { path = "../yar-process-control" }

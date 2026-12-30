@@ -6,7 +6,8 @@ use std::{
 };
 
 use crate::{
-    ast::{Package, PackageGraph, PackageId, PackageImport, Program, SourceId},
+    ast::{ImportDecl, Package, PackageGraph, PackageId, PackageImport, Program, SourceId},
+    compile::TESTING_IMPORT_PATH,
     diag::{Diagnostic, List},
     lock_graph::{reconcile_lock_entries, requires_lock, verify_locked_dependency_manifest},
     manifest::{
@@ -66,6 +67,18 @@ pub(crate) fn load_package_graph_with_root(
     project_root: Option<&Path>,
     include_entry_tests: bool,
 ) -> Result<(PackageGraph, Vec<Diagnostic>), LoadError> {
+    load_package_graph_with_sources(path, project_root, include_entry_tests, &Sources::new())
+}
+
+/// The text of files that differ from the disk, by canonical path.
+pub type Sources = BTreeMap<PathBuf, String>;
+
+pub(crate) fn load_package_graph_with_sources(
+    path: impl AsRef<Path>,
+    project_root: Option<&Path>,
+    include_entry_tests: bool,
+    sources: &Sources,
+) -> Result<(PackageGraph, Vec<Diagnostic>), LoadError> {
     let entry_dir = resolve_entry_dir(path.as_ref())?;
     let (root_dir, entry_subpath) = resolve_project_root(&entry_dir, project_root)?;
     let dependency_index = DependencyIndex::load(&root_dir)?;
@@ -82,6 +95,7 @@ pub(crate) fn load_package_graph_with_root(
         diag: List::default(),
         test_package: include_entry_tests.then(|| entry_location.id.clone()),
         dependency_index,
+        sources,
     };
     match loader.load_package(entry_location)? {
         Some(entry) => {
@@ -206,11 +220,12 @@ fn invalid_project_root(message: String) -> LoadError {
     LoadError::Manifest(ManifestError::Invalid(message))
 }
 
-struct PackageLoader {
+struct PackageLoader<'a> {
     packages: BTreeMap<PackageId, Package>,
     diag: List,
     test_package: Option<PackageId>,
     dependency_index: DependencyIndex,
+    sources: &'a Sources,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -220,7 +235,7 @@ struct PackageLocation {
     import_path: String,
 }
 
-impl PackageLoader {
+impl PackageLoader<'_> {
     fn load_package(&mut self, location: PackageLocation) -> Result<Option<PackageId>, LoadError> {
         if self.packages.contains_key(&location.id) {
             return Ok(Some(location.id));
@@ -259,14 +274,25 @@ impl PackageLoader {
             Err(err) => return Err(err.into()),
         };
 
-        let mut file_names = Vec::new();
+        let mut paths = BTreeSet::new();
         for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            if !path.is_file() || path.extension().is_none_or(|ext| ext != "yar") {
+            let path = entry?.path();
+            if path.is_file() {
+                paths.insert(path);
+            }
+        }
+        let unsaved = self.sources.keys();
+        paths.extend(unsaved.filter(|path| path.parent() == Some(dir)).cloned());
+
+        let mut file_names = Vec::new();
+        for path in paths {
+            if path.extension().is_none_or(|ext| ext != "yar") {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            let name = name.to_string_lossy().into_owned();
             if name.ends_with("_test.yar") && self.test_package.as_ref() != Some(id) {
                 continue;
             }
@@ -290,10 +316,15 @@ impl PackageLoader {
         let mut package_name = String::new();
         for name in file_names {
             let file_path = dir.join(&name);
-            let src = fs::read_to_string(&file_path)?;
             let file_name = file_path.to_string_lossy();
-            let (program, diagnostics) = parse_file(&file_name, &src);
+            let (mut program, diagnostics) = match self.sources.get(&file_path) {
+                Some(src) => parse_file(&file_name, src),
+                None => parse_file(&file_name, &fs::read_to_string(&file_path)?),
+            };
             self.diag.append(&diagnostics);
+            if self.test_package.as_ref() == Some(id) {
+                import_testing_for_tests(&mut program);
+            }
             if package_name.is_empty() {
                 package_name = program.package_name.clone();
             } else if program.package_name != package_name {
@@ -860,6 +891,24 @@ fn path_source_identity(dependency: &Dependency) -> String {
         .into_owned()
 }
 
+fn import_testing_for_tests(program: &mut Program) {
+    let Some(test) = program.tests.first() else {
+        return;
+    };
+    if program
+        .imports
+        .iter()
+        .any(|import| import.path == TESTING_IMPORT_PATH)
+    {
+        return;
+    }
+    program.imports.push(ImportDecl {
+        import_pos: test.name_pos.clone(),
+        path: TESTING_IMPORT_PATH.to_string(),
+        path_pos: test.name_pos.clone(),
+    });
+}
+
 fn package_from_files(id: PackageId, name: String, stdlib: bool, files: Vec<Program>) -> Package {
     let mut package = Package {
         id,
@@ -876,6 +925,20 @@ fn package_from_files(id: PackageId, name: String, stdlib: bool, files: Vec<Prog
         package.functions.extend(file.functions.clone());
     }
     package
+}
+
+/// The text of the file that a diagnostic or a declaration names.
+pub(crate) fn source_text(file: &str, sources: &Sources) -> Option<String> {
+    if let Some(path) = file.strip_prefix("<stdlib>/") {
+        let (import_path, name) = path.rsplit_once('/')?;
+        let entries = stdlib_entries(import_path)?;
+        let (_, src) = entries.iter().find(|(entry, _)| *entry == name)?;
+        return Some((*src).to_string());
+    }
+    match sources.get(Path::new(file)) {
+        Some(src) => Some(src.clone()),
+        None => fs::read_to_string(file).ok(),
+    }
 }
 
 fn read_stdlib_package(import_path: &str) -> Option<(Package, Vec<Diagnostic>)> {
@@ -917,9 +980,12 @@ fn read_stdlib_package(import_path: &str) -> Option<(Package, Vec<Diagnostic>)> 
 
 fn mark_stdlib_metadata(import_path: &str, program: &mut Program) {
     for decl in &mut program.structs {
-        decl.resource = matches!((import_path, decl.name.as_str()), ("fs", "File"));
+        decl.resource = import_path == "fs" && decl.name == "File";
     }
     for function in &mut program.functions {
+        if function.receiver.is_some() {
+            continue;
+        }
         function.host_intrinsic = match import_path {
             "fs" => matches!(
                 function.name.as_str(),
@@ -935,6 +1001,14 @@ fn mark_stdlib_metadata(import_path: &str, program: &mut Program) {
                     | "read_handle"
                     | "write_handle"
                     | "close_handle"
+                    | "open_shared_handle"
+                    | "read_at_handle"
+                    | "append_handle"
+                    | "truncate_handle"
+                    | "sync_handle"
+                    | "try_lock_handle"
+                    | "unlock_handle"
+                    | "rename"
             ),
             "process" => matches!(function.name.as_str(), "args" | "run" | "run_inherit"),
             "env" => function.name == "lookup",
@@ -960,7 +1034,11 @@ fn mark_stdlib_metadata(import_path: &str, program: &mut Program) {
             ),
             "time" => matches!(
                 function.name.as_str(),
-                "now_unix_nanoseconds" | "instant_nanoseconds" | "sleep_nanoseconds"
+                "now_unix_nanoseconds"
+                    | "instant_nanoseconds"
+                    | "sleep_nanoseconds"
+                    | "simulated_nanoseconds"
+                    | "simulated_sleep"
             ),
             _ => false,
         };
@@ -969,6 +1047,10 @@ fn mark_stdlib_metadata(import_path: &str, program: &mut Program) {
 
 fn stdlib_entries(import_path: &str) -> Option<&'static [(&'static str, &'static str)]> {
     match import_path {
+        "cli" => Some(&[(
+            "cli.yar",
+            include_str!("../../../stdlib/packages/cli/cli.yar"),
+        )]),
         "conv" => Some(&[(
             "conv.yar",
             include_str!("../../../stdlib/packages/conv/conv.yar"),
@@ -977,8 +1059,26 @@ fn stdlib_entries(import_path: &str) -> Option<&'static [(&'static str, &'static
             "env.yar",
             include_str!("../../../stdlib/packages/env/env.yar"),
         )]),
-        "fs" => Some(&[("fs.yar", include_str!("../../../stdlib/packages/fs/fs.yar"))]),
+        "fs" => Some(&[
+            ("fs.yar", include_str!("../../../stdlib/packages/fs/fs.yar")),
+            (
+                "files.yar",
+                include_str!("../../../stdlib/packages/fs/files.yar"),
+            ),
+            (
+                "shared.yar",
+                include_str!("../../../stdlib/packages/fs/shared.yar"),
+            ),
+        ]),
         "http" => Some(&[
+            (
+                "client.yar",
+                include_str!("../../../stdlib/packages/http/client.yar"),
+            ),
+            (
+                "api.yar",
+                include_str!("../../../stdlib/packages/http/api.yar"),
+            ),
             (
                 "http.yar",
                 include_str!("../../../stdlib/packages/http/http.yar"),
@@ -1005,10 +1105,16 @@ fn stdlib_entries(import_path: &str) -> Option<&'static [(&'static str, &'static
             "json.yar",
             include_str!("../../../stdlib/packages/json/json.yar"),
         )]),
-        "net" => Some(&[(
-            "net.yar",
-            include_str!("../../../stdlib/packages/net/net.yar"),
-        )]),
+        "net" => Some(&[
+            (
+                "net.yar",
+                include_str!("../../../stdlib/packages/net/net.yar"),
+            ),
+            (
+                "tls.yar",
+                include_str!("../../../stdlib/packages/net/tls.yar"),
+            ),
+        ]),
         "path" => Some(&[(
             "path.yar",
             include_str!("../../../stdlib/packages/path/path.yar"),
@@ -1021,6 +1127,94 @@ fn stdlib_entries(import_path: &str) -> Option<&'static [(&'static str, &'static
             "sort.yar",
             include_str!("../../../stdlib/packages/sort/sort.yar"),
         )]),
+        "sql" => Some(&[
+            (
+                "database.yar",
+                include_str!("../../../stdlib/packages/sql/database.yar"),
+            ),
+            (
+                "decimal.yar",
+                include_str!("../../../stdlib/packages/sql/decimal.yar"),
+            ),
+            (
+                "eval.yar",
+                include_str!("../../../stdlib/packages/sql/eval.yar"),
+            ),
+            (
+                "log.yar",
+                include_str!("../../../stdlib/packages/sql/log.yar"),
+            ),
+            (
+                "parser.yar",
+                include_str!("../../../stdlib/packages/sql/parser.yar"),
+            ),
+            (
+                "select.yar",
+                include_str!("../../../stdlib/packages/sql/select.yar"),
+            ),
+            (
+                "sql.yar",
+                include_str!("../../../stdlib/packages/sql/sql.yar"),
+            ),
+            (
+                "store.yar",
+                include_str!("../../../stdlib/packages/sql/store.yar"),
+            ),
+            (
+                "token.yar",
+                include_str!("../../../stdlib/packages/sql/token.yar"),
+            ),
+            (
+                "write.yar",
+                include_str!("../../../stdlib/packages/sql/write.yar"),
+            ),
+        ]),
+        "crypto" => Some(&[
+            (
+                "aes.yar",
+                include_str!("../../../stdlib/packages/crypto/aes.yar"),
+            ),
+            (
+                "bignum.yar",
+                include_str!("../../../stdlib/packages/crypto/bignum.yar"),
+            ),
+            (
+                "bytes.yar",
+                include_str!("../../../stdlib/packages/crypto/bytes.yar"),
+            ),
+            (
+                "chacha.yar",
+                include_str!("../../../stdlib/packages/crypto/chacha.yar"),
+            ),
+            (
+                "der.yar",
+                include_str!("../../../stdlib/packages/crypto/der.yar"),
+            ),
+            (
+                "ecdsa.yar",
+                include_str!("../../../stdlib/packages/crypto/ecdsa.yar"),
+            ),
+            (
+                "rsa.yar",
+                include_str!("../../../stdlib/packages/crypto/rsa.yar"),
+            ),
+            (
+                "seal.yar",
+                include_str!("../../../stdlib/packages/crypto/seal.yar"),
+            ),
+            (
+                "sha2.yar",
+                include_str!("../../../stdlib/packages/crypto/sha2.yar"),
+            ),
+            (
+                "x25519.yar",
+                include_str!("../../../stdlib/packages/crypto/x25519.yar"),
+            ),
+            (
+                "x509.yar",
+                include_str!("../../../stdlib/packages/crypto/x509.yar"),
+            ),
+        ]),
         "stdio" => Some(&[(
             "stdio.yar",
             include_str!("../../../stdlib/packages/stdio/stdio.yar"),
@@ -1029,14 +1223,30 @@ fn stdlib_entries(import_path: &str) -> Option<&'static [(&'static str, &'static
             "strings.yar",
             include_str!("../../../stdlib/packages/strings/strings.yar"),
         )]),
-        "testing" => Some(&[(
-            "testing.yar",
-            include_str!("../../../stdlib/packages/testing/testing.yar"),
-        )]),
-        "time" => Some(&[(
-            "time.yar",
-            include_str!("../../../stdlib/packages/time/time.yar"),
-        )]),
+        "testing" => Some(&[
+            (
+                "testing.yar",
+                include_str!("../../../stdlib/packages/testing/testing.yar"),
+            ),
+            (
+                "gen.yar",
+                include_str!("../../../stdlib/packages/testing/gen.yar"),
+            ),
+            (
+                "results.yar",
+                include_str!("../../../stdlib/packages/testing/results.yar"),
+            ),
+        ]),
+        "time" => Some(&[
+            (
+                "time.yar",
+                include_str!("../../../stdlib/packages/time/time.yar"),
+            ),
+            (
+                "clock.yar",
+                include_str!("../../../stdlib/packages/time/clock.yar"),
+            ),
+        ]),
         "url" => Some(&[(
             "url.yar",
             include_str!("../../../stdlib/packages/url/url.yar"),
@@ -1044,6 +1254,10 @@ fn stdlib_entries(import_path: &str) -> Option<&'static [(&'static str, &'static
         "utf8" => Some(&[(
             "utf8.yar",
             include_str!("../../../stdlib/packages/utf8/utf8.yar"),
+        )]),
+        "verify" => Some(&[(
+            "verify.yar",
+            include_str!("../../../stdlib/packages/verify/verify.yar"),
         )]),
         _ => None,
     }

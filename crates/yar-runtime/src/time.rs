@@ -3,9 +3,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use crate::simulation::{self, Slept};
+
 pub(crate) const STATUS_OK: i32 = 0;
 pub(crate) const STATUS_OVERFLOW: i32 = 1;
 pub(crate) const STATUS_INVALID_ARGUMENT: i32 = 2;
+pub(crate) const STATUS_CANCELED: i32 = 3;
 
 static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
@@ -31,10 +34,22 @@ pub(crate) fn sleep_nanoseconds(nanoseconds: i64) -> i32 {
     let Ok(nanoseconds) = u64::try_from(nanoseconds) else {
         return STATUS_INVALID_ARGUMENT;
     };
-    if nanoseconds > 0 {
-        super::memory::blocking(|| std::thread::sleep(Duration::from_nanos(nanoseconds)));
+    if super::concurrency::sleep(Duration::from_nanos(nanoseconds)) {
+        STATUS_OK
+    } else {
+        STATUS_CANCELED
     }
-    STATUS_OK
+}
+
+pub(crate) fn simulated_sleep(nanoseconds: i64) -> i32 {
+    if nanoseconds < 0 {
+        return STATUS_INVALID_ARGUMENT;
+    }
+    match simulation::sleep(nanoseconds) {
+        Slept::Done => STATUS_OK,
+        Slept::Canceled => STATUS_CANCELED,
+        Slept::Overflow => STATUS_OVERFLOW,
+    }
 }
 
 #[cfg(test)]
