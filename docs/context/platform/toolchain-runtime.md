@@ -281,10 +281,18 @@ long long b_len, YarStr *out)` allocates and writes a new string containing the
   `fs.DirEntry`-layout values (`name`, `is_dir`) and a stable filesystem status
   code.
 - `yar_fs_stat(const yar_str *path, int32_t *kind_out)` classifies a path as file,
-  directory, or other.
+  directory, or other. It follows links.
+- `yar_fs_lstat(const yar_str *path, int32_t *kind_out)` does the same without
+  following a final link, and can return the kind symlink.
+- `yar_fs_symlink(const yar_str *target, const yar_str *path)` creates a link. On
+  Windows it selects a file or directory link from the target. WebAssembly returns
+  the status `IO`.
+- `yar_fs_read_link`, `yar_fs_real_path`, and `yar_fs_file_id` take
+  `(const yar_str *path, yar_str *out)`. The file ID is the device and inode on
+  Unix, and the real path in lowercase elsewhere.
 - `yar_fs_mkdir_all(const yar_str *path)` creates a directory tree.
 - `yar_fs_remove_all(const yar_str *path)` recursively removes a file or directory
-  tree.
+  tree. It removes a link and not its target.
 - `yar_fs_temp_dir(const yar_str *prefix, yar_str *out)` creates one temporary
   directory under `TMPDIR` or `/tmp`.
 - `yar_fs_open_read(const yar_str *path, int64_t *out)` opens a file for streaming

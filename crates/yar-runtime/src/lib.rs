@@ -561,6 +561,35 @@ pub extern "C" fn yar_fs_stat(path: *const YarStr, kind_out: *mut i32) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_lstat(path: *const YarStr, kind_out: *mut i32) -> i32 {
+    require_abi_out(kind_out);
+    filesystem::lstat(read_abi_in(path), kind_out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_symlink(target: *const YarStr, path: *const YarStr) -> i32 {
+    filesystem::symlink(read_abi_in(target), read_abi_in(path))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_read_link(path: *const YarStr, out: *mut YarStr) -> i32 {
+    require_abi_out(out);
+    filesystem::read_link(read_abi_in(path), out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_real_path(path: *const YarStr, out: *mut YarStr) -> i32 {
+    require_abi_out(out);
+    filesystem::real_path(read_abi_in(path), out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_file_id(path: *const YarStr, out: *mut YarStr) -> i32 {
+    require_abi_out(out);
+    filesystem::file_id(read_abi_in(path), out)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn yar_fs_mkdir_all(path: *const YarStr) -> i32 {
     filesystem::mkdir_all(read_abi_in(path))
 }

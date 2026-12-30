@@ -371,6 +371,46 @@ fn run_executes_testdata_fixture() {
 }
 
 #[test]
+fn links_are_created_read_and_removed_without_their_targets() {
+    let dir = temp_dir("yar-cli-links");
+    let runtime_bundle = build_runtime_bundle(&dir);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_yar"))
+        .args([
+            "run",
+            fixture("testdata/stdlib_fs_links/main.yar")
+                .to_str()
+                .unwrap(),
+        ])
+        .env("YAR_RUNTIME_BUNDLE", &runtime_bundle)
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "hello\n\
+         note: symlink to data/note\n\
+         note leads to a file\n\
+         dir: symlink to data\n\
+         dir leads to a directory\n\
+         broken: symlink\n\
+         data: directory\n\
+         absent: error.NotFound\n\
+         a file has no target: error.InvalidArgument\n\
+         no file, no target: error.NotFound\n\
+         a link never replaces a file: error.AlreadyExists\n\
+         real path: true\n\
+         same file: true\n\
+         same as its directory: false\n\
+         broken: error.NotFound, dir: error.NotFound\n\
+         hello\n",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success());
+}
+
+#[test]
 fn run_forwards_arguments_after_the_delimiter_verbatim() {
     let dir = temp_dir("yar-cli-run-arguments");
     let source = dir.join("main.yar");

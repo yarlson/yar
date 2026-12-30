@@ -316,11 +316,29 @@ fs.mkdir_all(path str) !void
 fs.remove_all(path str) !void
 fs.rename(from str, to str) !void
 fs.temp_dir(prefix str) !str
+
+fs.symlink(target str, path str) !void
+fs.read_link(path str) !str
+fs.lstat(path str) !fs.EntryKind
+fs.real_path(path str) !str
+fs.file_id(path str) !str
 ```
 
 - A `fs.DirEntry` has the fields `name str` and `is_dir bool`. `fs.EntryKind` is an enum
-  with the cases `File`, `Directory`, and `Other`.
+  with the cases `File`, `Directory`, `Symlink`, and `Other`.
 - `rename` replaces a file that has the new name.
+- `symlink` creates a link at `path`, and returns `AlreadyExists` if something is
+  there. A relative `target` starts at the directory of the link and does not have
+  to exist.
+- `stat`, `read_file`, and the other functions follow links. `lstat` does not, and
+  only `lstat` returns `Symlink`. `remove_all` removes a link and not its target.
+- `read_link` returns the stored target, or `InvalidArgument` if `path` is not a
+  link.
+- `real_path` returns the absolute path without links. The file must exist.
+- `file_id` returns the same text for every path to one file, including hard links
+  and other spellings on a disk that ignores case. On Windows, two hard links have
+  different texts.
+- On WebAssembly, `symlink`, `real_path`, and `file_id` return `IO`.
 - The errors are `NotFound`, `PermissionDenied`, `AlreadyExists`, `InvalidPath`,
   `InvalidArgument`, `IO`, and `error.Closed`.
 

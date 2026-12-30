@@ -16,6 +16,8 @@ pub enum EntryKind {
     File
     Directory
     Other
+    // Only lstat returns this case.
+    Symlink
 }
 
 pub struct File {

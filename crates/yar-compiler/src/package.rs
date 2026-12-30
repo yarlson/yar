@@ -1009,6 +1009,11 @@ fn mark_stdlib_metadata(import_path: &str, program: &mut Program) {
                     | "try_lock_handle"
                     | "unlock_handle"
                     | "rename"
+                    | "lstat"
+                    | "symlink"
+                    | "read_link"
+                    | "real_path"
+                    | "file_id"
             ),
             "process" => matches!(function.name.as_str(), "args" | "run" | "run_inherit"),
             "env" => function.name == "lookup",
@@ -1068,6 +1073,10 @@ fn stdlib_entries(import_path: &str) -> Option<&'static [(&'static str, &'static
             (
                 "shared.yar",
                 include_str!("../../../stdlib/packages/fs/shared.yar"),
+            ),
+            (
+                "links.yar",
+                include_str!("../../../stdlib/packages/fs/links.yar"),
             ),
         ]),
         "http" => Some(&[

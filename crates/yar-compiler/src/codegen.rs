@@ -338,6 +338,11 @@ impl Generator<'_> {
         out.push_str("declare i32 @yar_fs_write_file(ptr, ptr)\n");
         out.push_str("declare i32 @yar_fs_read_dir(ptr, ptr)\n");
         out.push_str("declare i32 @yar_fs_stat(ptr, ptr)\n");
+        out.push_str("declare i32 @yar_fs_lstat(ptr, ptr)\n");
+        out.push_str("declare i32 @yar_fs_symlink(ptr, ptr)\n");
+        out.push_str("declare i32 @yar_fs_read_link(ptr, ptr)\n");
+        out.push_str("declare i32 @yar_fs_real_path(ptr, ptr)\n");
+        out.push_str("declare i32 @yar_fs_file_id(ptr, ptr)\n");
         out.push_str("declare i32 @yar_fs_mkdir_all(ptr)\n");
         out.push_str("declare i32 @yar_fs_remove_all(ptr)\n");
         out.push_str("declare i32 @yar_fs_temp_dir(ptr, ptr)\n");
@@ -4576,14 +4581,15 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                     Some(&format!("%{value}")),
                 )
             }
-            "fs.stat" => {
+            "fs.stat" | "fs.lstat" => {
+                let function = signature.full_name.replace('.', "_");
                 let path = self.emit_str_abi_input("fs.stat.path", &args[0]);
                 let out = self.temp("fs.stat.out");
                 self.body.push_str(&format!("  %{out} = alloca i32\n"));
                 self.body.push_str(&format!("  store i32 0, ptr %{out}\n"));
                 let status = self.temp("fs.stat.status");
                 self.body.push_str(&format!(
-                    "  %{status} = call i32 @yar_fs_stat(ptr {path}, ptr %{out})\n"
+                    "  %{status} = call i32 @yar_{function}(ptr {path}, ptr %{out})\n"
                 ));
                 let tag = self.temp("fs.stat.tag");
                 self.body
@@ -4704,6 +4710,27 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 "yar_fs_unlock",
                 format!("i64 {}", args[0].repr),
             ),
+            "fs.symlink" => {
+                let target = self.emit_str_abi_input("fs.symlink.target", &args[0]);
+                let path = self.emit_str_abi_input("fs.symlink.path", &args[1]);
+                self.emit_host_status_call(
+                    signature,
+                    "fs.symlink",
+                    "yar_fs_symlink",
+                    format!("ptr {target}, ptr {path}"),
+                )
+            }
+            "fs.read_link" | "fs.real_path" | "fs.file_id" => {
+                let name = signature.full_name.as_str();
+                let path = self.emit_str_abi_input(&format!("{name}.path"), &args[0]);
+                self.emit_host_out_call(
+                    signature,
+                    name,
+                    "%yar.str",
+                    &format!("yar_{}", name.replace('.', "_")),
+                    format!("ptr {path}"),
+                )
+            }
             "fs.rename" => {
                 let from = self.emit_str_abi_input("fs.rename.from", &args[0]);
                 let to = self.emit_str_abi_input("fs.rename.to", &args[1]);
@@ -6842,6 +6869,11 @@ fn is_fs_host_intrinsic(name: &str) -> bool {
             | "fs.try_lock_handle"
             | "fs.unlock_handle"
             | "fs.rename"
+            | "fs.lstat"
+            | "fs.symlink"
+            | "fs.read_link"
+            | "fs.real_path"
+            | "fs.file_id"
     )
 }
 
@@ -7056,6 +7088,7 @@ mod tests {
         "testdata/slices/main.yar",
         "testdata/stdlib_conv/main.yar",
         "testdata/stdlib_crypto/main.yar",
+        "testdata/stdlib_fs_links/main.yar",
         "testdata/stdlib_fs_path/main.yar",
         "testdata/stdlib_http/main.yar",
         "testdata/stdlib_http_client/main.yar",
@@ -7134,6 +7167,7 @@ mod tests {
                     | "testdata/pointers/main.yar"
                     | "testdata/slices/main.yar"
                     | "testdata/stdlib_conv/main.yar"
+                    | "testdata/stdlib_fs_links/main.yar"
                     | "testdata/stdlib_fs_path/main.yar"
                     | "testdata/stdlib_http/main.yar"
                     | "testdata/stdlib_http_router/main.yar"

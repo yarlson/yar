@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +20,7 @@ const FS_CLOSED: i32 = 7;
 const KIND_FILE: i32 = 0;
 const KIND_DIRECTORY: i32 = 1;
 const KIND_OTHER: i32 = 2;
+const KIND_SYMLINK: i32 = 3;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -101,14 +102,28 @@ pub(crate) fn read_dir(path: YarStr, out: *mut YarSlice) -> i32 {
 }
 
 pub(crate) fn stat(path: YarStr, kind_out: *mut i32) -> i32 {
+    classify(path, kind_out, |path| fs::metadata(path))
+}
+
+pub(crate) fn lstat(path: YarStr, kind_out: *mut i32) -> i32 {
+    classify(path, kind_out, |path| fs::symlink_metadata(path))
+}
+
+fn classify(
+    path: YarStr,
+    kind_out: *mut i32,
+    metadata: impl Fn(&Path) -> io::Result<fs::Metadata>,
+) -> i32 {
     write_out_i32(kind_out, KIND_OTHER);
     let Ok(path) = path_from_yar(path) else {
         return FS_INVALID_PATH;
     };
 
-    match fs::metadata(path) {
+    match metadata(&path) {
         Ok(metadata) => {
-            let kind = if metadata.is_file() {
+            let kind = if metadata.is_symlink() {
+                KIND_SYMLINK
+            } else if metadata.is_file() {
                 KIND_FILE
             } else if metadata.is_dir() {
                 KIND_DIRECTORY
@@ -120,6 +135,116 @@ pub(crate) fn stat(path: YarStr, kind_out: *mut i32) -> i32 {
         }
         Err(err) => status_from_io(err),
     }
+}
+
+pub(crate) fn symlink(target: YarStr, path: YarStr) -> i32 {
+    let (Ok(target), Ok(path)) = (path_from_yar(target), path_from_yar(path)) else {
+        return FS_INVALID_PATH;
+    };
+    create_symlink(&target, &path).map_or_else(status_from_io, |()| FS_OK)
+}
+
+#[cfg(unix)]
+fn create_symlink(target: &Path, path: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, path)
+}
+
+/// Windows has two kinds of links, and follows only `\` in a relative target.
+#[cfg(windows)]
+fn create_symlink(target: &Path, path: &Path) -> io::Result<()> {
+    let target: PathBuf = target.components().collect();
+    let leads_to_directory = path
+        .parent()
+        .is_some_and(|parent| parent.join(&target).is_dir());
+    if leads_to_directory {
+        std::os::windows::fs::symlink_dir(target, path)
+    } else {
+        std::os::windows::fs::symlink_file(target, path)
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn create_symlink(_target: &Path, _path: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub(crate) fn read_link(path: YarStr, out: *mut YarStr) -> i32 {
+    write_out_str(out, empty_str());
+    let Ok(path) = path_from_yar(path) else {
+        return FS_INVALID_PATH;
+    };
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if !metadata.is_symlink() => return FS_INVALID_ARGUMENT,
+        Ok(_) => {}
+        Err(err) => return status_from_io(err),
+    }
+    write_path(fs::read_link(path), out)
+}
+
+pub(crate) fn real_path(path: YarStr, out: *mut YarStr) -> i32 {
+    write_out_str(out, empty_str());
+    let Ok(path) = path_from_yar(path) else {
+        return FS_INVALID_PATH;
+    };
+    write_path(fs::canonicalize(path).map(without_verbatim_prefix), out)
+}
+
+fn write_path(path: io::Result<PathBuf>, out: *mut YarStr) -> i32 {
+    match path {
+        Ok(path) => {
+            write_out_str(out, string_from_path(path));
+            FS_OK
+        }
+        Err(err) => status_from_io(err),
+    }
+}
+
+#[cfg(not(windows))]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Windows returns `\\?\C:\dir`, which does not compare with `C:\dir`.
+#[cfg(windows)]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+pub(crate) fn file_id(path: YarStr, out: *mut YarStr) -> i32 {
+    write_out_str(out, empty_str());
+    let Ok(path) = path_from_yar(path) else {
+        return FS_INVALID_PATH;
+    };
+    match identity(&path) {
+        Ok(id) => {
+            write_out_str(out, string_from_bytes(id.as_bytes()));
+            FS_OK
+        }
+        Err(err) => status_from_io(err),
+    }
+}
+
+#[cfg(unix)]
+fn identity(path: &Path) -> io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = fs::metadata(path)?;
+    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+}
+
+/// Stable Rust has no file number here, so two hard links look like two files.
+#[cfg(not(unix))]
+fn identity(path: &Path) -> io::Result<String> {
+    Ok(fs::canonicalize(path)?.to_string_lossy().to_lowercase())
 }
 
 pub(crate) fn mkdir_all(path: YarStr) -> i32 {
@@ -149,8 +274,12 @@ pub(crate) fn remove_all(path: YarStr) -> i32 {
 }
 
 fn remove_path(path: PathBuf) -> io::Result<()> {
-    if fs::metadata(&path)?.is_dir() {
+    let metadata = fs::symlink_metadata(&path)?;
+    if metadata.is_dir() {
         fs::remove_dir_all(path)
+    } else if cfg!(windows) && metadata.is_symlink() && path.is_dir() {
+        // Windows removes a link to a directory as a directory.
+        fs::remove_dir(path)
     } else {
         fs::remove_file(path)
     }

@@ -14,6 +14,9 @@ fn kind_code(kind fs.EntryKind) i32 {
     case fs.EntryKind.Other {
         return 3
     }
+    case fs.EntryKind.Symlink {
+        return 4
+    }
     }
 }
 
