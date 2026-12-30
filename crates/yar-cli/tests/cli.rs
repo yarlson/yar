@@ -1941,7 +1941,7 @@ fn a_server_speaks_https_to_a_client_that_trusts_it() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success() && stdout.contains("7 passed, 0 failed"),
+        output.status.success() && stdout.contains("8 passed, 0 failed"),
         "{stdout}{}",
         String::from_utf8_lossy(&output.stderr)
     );

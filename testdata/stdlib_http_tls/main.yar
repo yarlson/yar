@@ -3,6 +3,7 @@ package main
 import "std/http"
 import "std/net"
 import "std/strings"
+import "std/time"
 
 // A public test certificate for localhost. Its issuer is in
 // crates/yar-runtime/testdata/tls_test_ca.pem.
@@ -268,6 +269,51 @@ test "a certificate for another name is refused" {
         assert results[1]? == "error.UntrustedCertificate"
     }
     listener.close()?
+}
+
+// Gives the client the end of the server's handshake only after the client refused
+// the certificate, and returns when the client ended its side without a reset.
+fn delay_end(listener net.Listener, port i32) !str {
+    client := listener.accept()?
+    server := net.connect_stream("127.0.0.1", port)?
+    server.write(client.read(65536)?)?
+    time.sleep(time.milliseconds(500)?)?
+    flight := server.read(65536)?
+    client.write(flight[:len(flight) - 10])?
+    time.sleep(time.milliseconds(200)?)?
+    client.write(flight[len(flight) - 10:])?
+    // The reset of a closed client arrives during this sleep.
+    time.sleep(time.milliseconds(100)?)?
+    ending := drain(client) or |err| {
+        client.close()?
+        server.close()?
+        return to_str(err)
+    }
+    client.close()?
+    server.close()?
+    return ending
+}
+
+fn drain(conn net.Conn) !str {
+    for len(conn.read(65536)?) > 0 {
+    }
+    return "ended"
+}
+
+test "a refused server learns the reason while it still sends" {
+    listener := secure_listener()?
+    proxy := net.listen_stream("127.0.0.1", 0)?
+    port := listener.addr()?.port
+    proxy_port := proxy.addr()?.port
+    results := taskgroup []!str {
+        spawn failed_greet(listener)
+        spawn delay_end(proxy, port)
+        spawn connect_error(proxy_port, "example.com")
+    }
+    proxy.close()?
+    listener.close()?
+    assert results[1]? == "ended"
+    assert results[2]? == "error.UntrustedCertificate"
 }
 
 fn forward(from net.Conn, to net.Conn) !str {

@@ -388,6 +388,16 @@ fn send_alert(h *Handshake, code i32) !void {
     write_all(h.handle, chr(21) + u16(0x0303) + u16(2) + data)?
 }
 
+// refuse sends the alert and waits up to one second for the server to end. A close
+// with unread data resets the connection, and the server then loses the alert.
+fn refuse(h *Handshake, code i32) !void {
+    send_alert(h, code)?
+    shutdown_write(h.handle)?
+    set_read_deadline_after(h.handle, 1000)?
+    for len(read(h.handle, 16645)?) > 0 {
+    }
+}
+
 fn random(count i32) !str {
     return crypto.random(count) or |err| {
         return error.IO
@@ -430,7 +440,7 @@ fn client_handshake(handle i64, server_name str) !Session {
     }
     h := new_handshake(handle)
     run_client(&h, session, server_name) or |err| {
-        send_alert(&h, alert_for(err)) or |ignored| {
+        refuse(&h, alert_for(err)) or |ignored| {
             return err
         }
         return err

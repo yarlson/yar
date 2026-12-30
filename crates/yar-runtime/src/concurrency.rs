@@ -667,6 +667,8 @@ pub(crate) fn unjoined_tasks() -> usize {
     UNJOINED_TASKS.load(Ordering::SeqCst)
 }
 
+// Rust 1.95 renamed `fetch_update`, and older versions do not have the new name.
+#[allow(deprecated)]
 fn add_unjoined_tasks(counter: &AtomicUsize, count: usize) -> bool {
     counter
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
@@ -675,6 +677,7 @@ fn add_unjoined_tasks(counter: &AtomicUsize, count: usize) -> bool {
         .is_ok()
 }
 
+#[allow(deprecated)]
 fn remove_unjoined_tasks(counter: &AtomicUsize, count: usize) -> bool {
     counter
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
