@@ -9,7 +9,13 @@ const COMMANDS: &[CommandInfo] = &[
     CommandInfo {
         name: "new",
         usage: "usage: yar new <directory>",
-        description: "Create a project with a program and tests",
+        description: "Create a project with a program, tests, and files for coding agents",
+        options: &[],
+    },
+    CommandInfo {
+        name: "docs",
+        usage: "usage: yar docs [topic...]",
+        description: "Print the guide for this version, or the reference for a topic",
         options: &[],
     },
     CommandInfo {
@@ -51,7 +57,7 @@ const COMMANDS: &[CommandInfo] = &[
     CommandInfo {
         name: "init",
         usage: "usage: yar init",
-        description: "Create a yar.toml manifest",
+        description: "Create a yar.toml manifest and files for coding agents",
         options: &[],
     },
     CommandInfo {

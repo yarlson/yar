@@ -27,8 +27,8 @@ fn root_help_and_version_are_successful_information_commands() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("usage: yar"), "stdout: {stdout}");
         for command in [
-            "new", "check", "emit-ir", "build", "run", "test", "lsp", "init", "add", "remove",
-            "fetch", "lock", "update",
+            "new", "docs", "check", "emit-ir", "build", "run", "test", "lsp", "init", "add",
+            "remove", "fetch", "lock", "update",
         ] {
             assert!(stdout.contains(command), "missing {command:?}: {stdout}");
         }
@@ -62,6 +62,7 @@ fn every_command_help_is_side_effect_free() {
         ("test", "yar test [--fresh] [file|dir]"),
         ("lsp", "yar lsp"),
         ("new", "yar new <directory>"),
+        ("docs", "yar docs [topic...]"),
         ("init", "yar init"),
         ("add", "yar add <alias>"),
         ("remove", "yar remove <alias>"),
@@ -100,40 +101,62 @@ fn every_command_help_is_side_effect_free() {
 }
 
 #[test]
-fn coding_agent_guides_match_the_docs_and_compile() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for name in ["YAR.md", "stdlib.md", "cli.md"] {
+fn docs_print_a_guide_whose_programs_compile() {
+    let dir = temp_dir("yar-cli-docs-guide");
+    let output = yar_in(&dir, &["docs"]);
+    assert!(output.status.success());
+    let guide = String::from_utf8(output.stdout).unwrap();
+    assert!(guide.contains("ownership") && guide.contains("std/http"));
+
+    let programs: Vec<&str> = guide
+        .split("```\n")
+        .filter(|block| block.starts_with("package main\n"))
+        .collect();
+    assert!(!programs.is_empty());
+    for program in programs {
+        fs::write(dir.join("main.yar"), program).unwrap();
+        let checked = yar_in(&dir, &["check"]);
         assert!(
-            fs::read(root.join("docs").join(name)).unwrap()
-                == fs::read(root.join("skills/yar/references").join(name)).unwrap(),
-            "copy docs/{name} to skills/yar/references/{name}"
+            checked.status.success(),
+            "{program}\n{}",
+            String::from_utf8_lossy(&checked.stderr)
         );
     }
+}
 
-    let dir = temp_dir("yar-cli-agent-guides");
-    for guide in ["docs/llms.txt", "skills/yar/SKILL.md"] {
-        let text = fs::read_to_string(root.join(guide)).unwrap();
-        let programs: Vec<&str> = text
-            .split("```\n")
-            .filter(|block| block.starts_with("package main\n"))
-            .collect();
-        assert!(!programs.is_empty(), "{guide} has no program");
-        for program in programs {
-            let path = dir.join("main.yar");
-            fs::write(&path, program).unwrap();
-            let output = Command::new(env!("CARGO_BIN_EXE_yar"))
-                .arg("check")
-                .arg(&path)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{guide}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
+#[test]
+fn docs_print_every_listed_topic_and_reject_others() {
+    let dir = temp_dir("yar-cli-docs-topics");
+    let guide = String::from_utf8(yar_in(&dir, &["docs"]).stdout).unwrap();
+    let (_, topics) = guide.split_once("## Topics of yar ").unwrap();
+    let names: Vec<&str> = topics
+        .lines()
+        .filter_map(|line| line.strip_prefix("- ")?.split_once(": "))
+        .flat_map(|(_, names)| names.split(' '))
+        .collect();
+    for name in ["errors", "std/http", "commands", "language", "style"] {
+        assert!(names.contains(&name), "missing {name}: {topics}");
     }
-    fs::remove_dir_all(dir).unwrap();
+    let mut args = vec!["docs"];
+    args.extend(&names);
+    assert!(yar_in(&dir, &args).status.success());
+
+    let packages = fs::read_dir(fixture("stdlib/packages")).unwrap();
+    for package in packages {
+        let name = format!("std/{}", package.unwrap().file_name().to_string_lossy());
+        assert!(names.contains(&name.as_str()), "{name} has no docs");
+    }
+
+    let two = String::from_utf8(yar_in(&dir, &["docs", "errors", "std/sort"]).stdout).unwrap();
+    assert!(two.starts_with("## Errors\n"));
+    assert!(two.contains("\n## sort\n"));
+    assert!(!two.contains("## Ownership"));
+
+    let unknown = yar_in(&dir, &["docs", "std/nothing"]);
+    assert_eq!(unknown.status.code(), Some(2));
+    assert!(unknown.stdout.is_empty());
+    let message = String::from_utf8_lossy(&unknown.stderr);
+    assert!(message.contains("unknown topic \"std/nothing\"") && message.contains("std/http"));
 }
 
 #[test]
@@ -2073,6 +2096,18 @@ fn new_creates_a_project_that_passes_its_tests_and_runs() {
             .unwrap()
             .contains("name = \"hello\"")
     );
+    for file in [
+        "AGENTS.md",
+        ".agents/skills/yar/SKILL.md",
+        ".claude/skills/yar/SKILL.md",
+    ] {
+        let text = fs::read_to_string(project.join(file)).unwrap();
+        assert!(text.contains("`yar docs`"), "{file}: {text}");
+    }
+    assert_eq!(
+        fs::read_to_string(project.join("CLAUDE.md")).unwrap(),
+        "@AGENTS.md\n"
+    );
 
     let tested = yar_in(&project, &["test"]);
     assert!(tested.status.success());
@@ -2159,12 +2194,23 @@ fn init_creates_manifest() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "created yar.toml\n"
+        "created yar.toml\ncreated AGENTS.md\ncreated CLAUDE.md\ncreated .agents/skills/yar/SKILL.md\ncreated .claude/skills/yar/SKILL.md\n"
     );
     let content = fs::read_to_string(dir.join("yar.toml")).unwrap();
     let manifest = parse_manifest(&content).unwrap();
     assert!(!manifest.package.name.is_empty());
     assert!(manifest.dependencies.is_empty());
+}
+
+#[test]
+fn init_keeps_agent_instructions_that_exist() {
+    let dir = temp_dir("yar-cli-init-agents");
+    fs::write(dir.join("AGENTS.md"), "mine").unwrap();
+    let output = yar_in(&dir, &["init"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("AGENTS.md exists"));
+    assert_eq!(fs::read_to_string(dir.join("AGENTS.md")).unwrap(), "mine");
+    assert!(dir.join(".claude/skills/yar/SKILL.md").is_file());
 }
 
 #[test]

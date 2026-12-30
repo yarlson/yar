@@ -108,7 +108,7 @@ For another platform, replace `darwin_arm64` with `darwin_amd64`, `linux_amd64`,
 or `linux_arm64`. For Windows, or to build from source, see
 [Install](docs/cli.md#install).
 
-Make your first program:
+Make a project:
 
 ```console
 $ yar new hello
@@ -121,6 +121,31 @@ PASS: keeps every name intact
 
 2 passed, 0 failed
 ```
+
+Then open your coding agent in `hello` and say what you want.
+
+## Your agent writes it
+
+No model learned Yar in its training, so Yar teaches it. The docs are inside the
+`yar` program, and always fit the version that you installed:
+
+```bash
+yar docs                              # a guide, with the mistakes that agents make
+yar docs errors ownership std/http    # the reference for these topics
+```
+
+> [!NOTE]
+> `yar docs` and the files for agents are newer than version 0.1.1. Until the next
+> release, [build from source](docs/cli.md#install), or let your agent read
+> [`llms.txt`](docs/llms.txt).
+
+`yar new` adds an `AGENTS.md` and a skill that send your agent there first. They
+work with Claude Code, Codex, and other agents. For a project that you already
+have, see [Agents](docs/cli.md#agents).
+
+The language helps too. The compiler rejects an ignored error, a use after a move,
+and a forgotten case, and its messages say what to write instead. `yar check` takes
+milliseconds, so an agent can run it after each change.
 
 ## What is different
 
@@ -303,16 +328,6 @@ PASS: keeps every name intact (cached)
 See [Editors](docs/cli.md#editors) for the setup. The JetBrains plugin is not in
 the Marketplace yet, so you build it from source.
 
-**Your coding agent can learn Yar.** No model has seen much Yar in its training, so
-the repository has a skill that teaches it the language:
-
-```bash
-npx skills add yarlson/yar
-```
-
-For an agent without skills, link to [`llms.txt`](docs/llms.txt). See
-[Coding agents](docs/cli.md#coding-agents).
-
 ## What comes with it
 
 - **A standard library** with HTTP, TLS, JSON, SQL, files, processes, time, and
@@ -336,13 +351,14 @@ these limits before you start:
 
 ## Documentation
 
+These pages are written for coding agents first. `yar docs` prints the same text.
+
+- [The guide](docs/llms.txt): what an agent must know before it writes Yar
 - [The language](docs/YAR.md)
 - [The standard library](docs/stdlib.md)
 - [The yar tool](docs/cli.md): install, commands, dependencies, other platforms
 - [The Yar Code](docs/language/the-yar-code.md): how to write good Yar
 - [Examples](examples/)
-- [llms.txt](docs/llms.txt) and the [`yar` skill](skills/yar/SKILL.md), for coding
-  agents
 
 ## Contributing
 

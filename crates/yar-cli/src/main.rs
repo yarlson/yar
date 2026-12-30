@@ -10,6 +10,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod docs;
 mod invocation;
 mod language_server;
 mod llvm;
@@ -97,6 +98,7 @@ fn run(args: Vec<OsString>) -> Result<(), CliError> {
         "run" => run_run(&command_args, &current_dir, manifest_path.as_deref()),
         "test" => run_test(&command_args, &current_dir, manifest_path.as_deref()),
         "lsp" => run_lsp(&command_args),
+        "docs" => run_docs(&command_args),
         "new" => run_new(&command_args, &current_dir, manifest_path.as_deref()),
         "init" => run_init(&command_args, &current_dir, manifest_path.as_deref()),
         "add" => run_add(&command_args, &current_dir, manifest_path.as_deref()),
@@ -347,6 +349,23 @@ fn c_compiler() -> String {
     env::var("CC").unwrap_or_else(|_| "clang".to_string())
 }
 
+fn run_docs(args: &[OsString]) -> Result<(), CliError> {
+    if args.is_empty() {
+        print!("{}", docs::guide());
+        return Ok(());
+    }
+    let mut output = String::new();
+    for arg in args {
+        let name = arg.to_string_lossy();
+        let text = docs::topic(&name).ok_or_else(|| {
+            CliError::usage(format!("unknown topic {name:?}\n\n{}", docs::topics()))
+        })?;
+        output.push_str(&text);
+    }
+    print!("{output}");
+    Ok(())
+}
+
 const NEW_PROJECT_SOURCE: &str = r#"package main
 
 import "std/strings"
@@ -401,6 +420,7 @@ fn run_new(
     };
     fs::write(root.join("main.yar"), NEW_PROJECT_SOURCE)?;
     write_manifest_file(&root.join("yar.toml"), &manifest)?;
+    docs::write_agent_files(&root)?;
     println!(
         "created {0}\n\n  cd {0}\n  yar test\n  yar run",
         directory.display()
@@ -438,6 +458,13 @@ fn run_init(
     };
     write_manifest_file(&path, &manifest)?;
     println!("created yar.toml");
+    let created = docs::write_agent_files(project.root())?;
+    for path in &created {
+        println!("created {path}");
+    }
+    if !created.contains(&"AGENTS.md") {
+        println!("AGENTS.md exists; tell coding agents in it to run `yar docs` first");
+    }
     Ok(())
 }
 

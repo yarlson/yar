@@ -13,6 +13,9 @@ fn main() i32 {
 }
 ```
 
+`yar docs std/strings` prints one section of this page. Take every name and
+signature from here; do not guess one from another language.
+
 In the lists on this page, `!T` means that a call can fail. See
 [Errors](YAR.md#errors). Error names belong to the package, such as
 `fs.NotFound`, and `error.Closed` is shared by all packages.
@@ -176,7 +179,8 @@ json.as_object(value json.Value) ![]json.Member
 
 `json.Value` is an enum with the cases `Null`, `Bool { value bool }`,
 `Number { text str }`, `String { value str }`, `Array { items []Value }`, and
-`Object { members []Member }`. A `json.Member` has a `name` and a `value`.
+`Object { members []Member }`. A `json.Member` has the
+fields `name str` and `value json.Value`.
 
 ```
 import "std/json"
@@ -216,7 +220,8 @@ Query.params() []url.Param
 - `parse_query` reads `a=1&b=2`, also from the body of a form. `+` is a space
   there, but not in `percent_decode`.
 - `get` returns the first value or `NotFound`, `values` returns all values of a
-  name, and `params` returns every pair. A `url.Param` has a `name` and a `value`.
+  name, and `params` returns every pair. A `url.Param` has
+  the fields `name str` and `value str`.
 - A wrong `%` sequence is `InvalidEscape`.
 
 ## cli
@@ -314,7 +319,7 @@ fs.rename(from str, to str) !void
 fs.temp_dir(prefix str) !str
 ```
 
-- A `fs.DirEntry` has a `name` and `is_dir`. `fs.EntryKind` is `File`, `Directory`,
+- A `fs.DirEntry` has the fields `name str` and `is_dir bool`. `fs.EntryKind` is `File`, `Directory`,
   or `Other`.
 - `rename` replaces a file that has the new name.
 - The errors are `NotFound`, `PermissionDenied`, `AlreadyExists`, `InvalidPath`,
@@ -429,8 +434,8 @@ process.cancellation() process.Cancellation
 process.cancel(value process.Cancellation) void
 ```
 
-- `run` collects the output. A `process.Result` has `exit_code`, `stdout`, and
-  `stderr`. `run_inherit` lets the program use your input and output, and returns
+- `run` collects the output. A `process.Result` has the fields
+  `exit_code i32`, `stdout str`, and `stderr str`. `run_inherit` lets the program use your input and output, and returns
   the exit code.
 - An exit code other than 0 is a result, not an error.
 - The time limit is at least 1 millisecond and at most 24 hours. Each output
@@ -494,7 +499,7 @@ time.parse_rfc3339(value str) !time.Timestamp
 - A timestamp counts nanoseconds, so it reaches from about 1677 to 2262. A result
   outside a range is `Overflow`.
 - A `time.Date` has `year`, `month`, `day`, `hour`, `minute`, `second`,
-  `nanosecond`, and `weekday`, which is 0 on Sunday. It is always UTC. There are
+  `nanosecond`, and `weekday`, all `i32`. `weekday` is 0 on Sunday. It is always UTC. There are
   no other time zones.
 - `from_utc` and `parse_rfc3339` are strict and do not correct wrong dates. Wrong
   text is `InvalidFormat`, for example a small `t` or `z`, or the offset `-00:00`.
@@ -623,8 +628,14 @@ does not block `accept`. A failed one is `net.TLSFailure`.
 
 ### Requests and responses
 
-A `http.Request` has `method`, `target`, `headers`, `body`, and `path_values`. A
-`http.Header` has a `name` and a `value`.
+```text
+http.Request   method str, target str, headers []http.Header, body str, path_values []url.Param
+http.Header    name str, value str
+```
+
+All fields are public, so a test can write a request without a network. A slice
+that you omit is empty. `path_values` is a slice and not a map; a router fills it,
+and `path_value` reads it.
 
 ```text
 Request.path() str
@@ -648,6 +659,26 @@ Response.header(name str) !str
 - You cannot set the headers that control the connection, such as
   `Content-Length`.
 - A handler is an ordinary function, so a test can call it without a network.
+
+```
+package main
+
+import "std/http"
+
+fn hello(request http.Request) !http.Response {
+    return http.text(200, "hello, " + request.query()?.get("name")?)
+}
+
+fn main() i32 {
+    return 0
+}
+
+test "says hello" {
+    response := hello(http.Request{method: "GET", target: "/hello?name=Ada"})?
+    assert response.status() == 200
+    assert response.body() == "hello, Ada"
+}
+```
 
 ### Routes
 
@@ -802,7 +833,7 @@ Conn.set_read_deadline_after(millis i32) !void
 Conn.set_write_deadline_after(millis i32) !void
 ```
 
-- A `net.Addr` has a `host` and a `port`. An empty host listens on every IPv4
+- A `net.Addr` has the fields `host str` and `port i32`. An empty host listens on every IPv4
   address.
 - `read` takes 1 byte to 64 MiB at a time, and returns an empty string only at the
   end of the data. `write` can write
@@ -872,10 +903,18 @@ Database.close() !void
   or `NoRows`.
 - `message` explains the last error, for example `not unique: todos (title)`.
 
-**Values.** Always pass values as parameters, never inside the SQL text. Make them
-with `sql.text`, `sql.integer`, `sql.boolean`, and `sql.decimal`. `sql.Value` is
-an enum with the cases `Null`, `Integer`, `Decimal`, `Text`, `Boolean`, and
-`Blob`.
+**Values.** Always pass values as parameters, never inside the SQL text:
+
+```text
+sql.text(value str) sql.Value
+sql.integer(value i64) sql.Value
+sql.boolean(value bool) sql.Value
+sql.decimal(value str) sql.Value
+```
+
+`sql.Value` is an enum with the cases `Null`, `Integer { value i64 }`,
+`Decimal { text str }`, `Text { value str }`, `Boolean { value bool }`, and
+`Blob { bytes str }`. For NULL, pass `sql.Value.Null`.
 
 **Rows.** `@derive(sql)` writes `todo_from_row(row sql.Row) !Todo`, which reads the
 column with the name of each field. A field is a `str`, `i32`, `i64`, or `bool`,

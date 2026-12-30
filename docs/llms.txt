@@ -4,9 +4,19 @@
 
 Base URL: https://raw.githubusercontent.com/yarlson/yar/main/docs/
 
-Yar is newer than your training data. It looks like Go, but code from memory of Go, Rust, or TypeScript usually does not compile. Take syntax and library names only from these pages. Before you call a library function, find its signature in [stdlib.md](stdlib.md).
+You write the code; assume that no person will. Yar is newer than your training data. It looks like Go, but code from memory of Go, Rust, or TypeScript usually does not compile. Take syntax and library names only from these docs and from the project.
 
-Let the compiler teach you. Run `yar check` after each change and `yar test` before you finish. The messages usually name the fix. This page describes the newest source; if `yar --version` is older and the compiler disagrees, the compiler is right.
+The `yar` program contains these docs for its own version. `yar docs` prints this guide and the list of topics, and `yar docs errors std/http` prints two topics. A link such as `YAR.md#errors` is the topic `errors`. If you read this page on the web and the installed compiler disagrees with it, use `yar docs`, and believe the compiler.
+
+### Workflow
+
+1. Read `yar.toml` and the `.yar` files near the change, and follow what they do. For a new project, run `yar new <directory>`.
+2. Read the topics that the task needs, in one call. For your first Yar code, read `errors` and `ownership`. Read `services`, `concurrency`, or `derives` before you use them, and `std/<package>` for each package that you import. Do not guess the name of a function.
+3. Write a small part, then run `yar check <directory>`. It takes milliseconds. Fix the first message first; later ones can follow from it.
+4. Put `test` blocks in the same file, and run `yar test <directory>`. If a rule is true for every input, write a test with parameters.
+5. Run the program with `yar run <directory> -- <arguments>` when it does something that a test does not show.
+
+Finish only when `yar check` and `yar test` pass. If a message makes no sense, make a tiny program that shows the same message, and change that. If a feature seems to be missing, search `yar docs language` for it before you work around it.
 
 ### A complete program
 
@@ -134,9 +144,66 @@ test "an empty text is an error" {
 - **The string escapes** are `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, and `\$`. Write other characters directly; there is no `\u`.
 - **Unhandled mistakes stop the program:** an index outside the range, a `nil` pointer, a division by zero. Check first.
 
+### Messages and what to do
+
+| Message | Do this |
+| --- | --- |
+| `"x" was moved on line N` | Use `x` before the move, lend it to a function instead, or move `clone(x)`. |
+| `x is borrowed; pass clone(x) or declare the parameter with move` | Use `move` if the function keeps the value, and `clone` if both need it. |
+| `errorable value cannot be bound to a local` | Add `?` or `or \|err\| { ... }`. |
+| `cannot use ? in a function that cannot return an error` | Return `!T`, or handle the error with `or`. |
+| `or handler for a value result must terminate control flow` | End the block with `return`, `break`, or `continue`. |
+| `type "C" has no method "m"` | Check the receiver: `C` and `*C` have different methods. |
+| `function "f" needs service "fs.Files"` | Add `needs { fs.Files }` to the caller, or call it inside `provide`. |
+| `error "X" is not declared in package "main"` | Add `error X` at the top level. An error of a library is `fs.NotFound`, not `error.NotFound`. |
+| `has no accessible zero value` | Give a value, such as `map[str]i32{}`. |
+
+### Tasks
+
+```
+package main
+
+fn total(values []i32) i32 {
+    sum := 0
+    for i := 0; i < len(values); i += 1 {
+        sum += values[i]
+    }
+    return sum
+}
+
+fn main() i32 {
+    values := []i32{1, 2, 3, 4}
+    sums := taskgroup []i32 {
+        spawn total(clone(values[0:2]))     // a task owns its arguments
+        spawn total(clone(values[2:4]))
+    }
+    print("${sums[0] + sums[1]}\n")
+    return 0
+}
+```
+
+- Results come in the order of the `spawn` lines. `spawn` works only inside
+  `taskgroup` or `race`.
+- To call a method or a builtin function in a task, wrap it:
+  `spawn fn() i32 { return s.count() }()`.
+- Tasks cannot share a slice, map, or pointer. Let one task own the data, and send
+  it messages through a channel.
+
+### Good Yar
+
+- Use an enum with `match` for a closed set of choices, and leave out `else`, so
+  that the compiler finds each place to change.
+- Put files and the clock behind `needs`, so that a test can use `fs.memory()` and
+  `time.simulated_clock(...)`.
+- Before you write a parser, a router, an SQL mapper, or argument handling, look at
+  `@derive(json)`, `@derive(http)`, `@derive(sql)`, and `@derive(cli)`.
+- Always pass values to SQL as parameters.
+- Pass an error on with `?` unless you know a good answer here. Do not hide it.
+- For more on these choices, read the topic `style`.
+
 ## Language and library
 
-Read the language reference once before you write a program. Search the library reference for each package that you import.
+The complete pages behind the topics.
 
 - [The language](YAR.md): the complete reference. Syntax, types, errors, ownership, services, concurrency, derives, tests, and builtin functions.
 - [The standard library](stdlib.md): every function signature, error name, and limit, by package. Look here before you write a helper.
@@ -156,6 +223,6 @@ Complete programs that compile.
 - [Command-line derive](https://raw.githubusercontent.com/yarlson/yar/main/testdata/derive_cli/main.yar): arguments and help from a struct.
 - [Test blocks](https://raw.githubusercontent.com/yarlson/yar/main/testdata/test_blocks/main.yar): plain tests and tests with generated values.
 
-## Coding agents
+## Skill
 
-- [The yar skill](https://raw.githubusercontent.com/yarlson/yar/main/skills/yar/SKILL.md): the same rules with a workflow, for agents that support skills.
+- [The yar skill](https://raw.githubusercontent.com/yarlson/yar/main/skills/yar/SKILL.md): makes an agent read `yar docs` before it works on Yar. `yar new` and `yar init` add it to a project.

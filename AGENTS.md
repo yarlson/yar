@@ -63,8 +63,9 @@ Documentation ownership is defined in `docs/language/process.md`:
 - `docs/YAR.md` owns the current public language, `docs/stdlib.md` the standard
   library, and `docs/cli.md` the `yar` tool
 - `docs/context/` owns current internal architecture and operations
-- `docs/llms.txt` and `skills/yar/` are derived guides for coding agents;
-  `skills/yar/references/` holds exact copies of the public references
+- `docs/llms.txt` is the derived guide that `yar docs` prints; public
+  documentation is written for coding agents first, as `docs/language/process.md`
+  describes
 - proposals own design and implementation evidence
 - proposal metadata is synchronized into `docs/language/README.md`
 - `docs/language/decisions.md` owns design rationale

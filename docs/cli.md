@@ -1,10 +1,10 @@
 # The yar tool
 
 - [Install](#install)
+- [Agents](#agents)
 - [Commands](#commands)
 - [Tests that run again](#tests-that-run-again)
 - [Editors](#editors)
-- [Coding agents](#coding-agents)
 - [Projects and dependencies](#projects-and-dependencies)
 - [Build for another platform](#build-for-another-platform)
 - [Environment variables](#environment-variables)
@@ -46,18 +46,55 @@ itself, and `clang` only links. This is a little faster and gives the same
 program. On macOS it is the `llvm` package of Homebrew. On Linux it usually comes
 with `clang`. Without the library, and on Windows, `clang` does all the work.
 
+## Agents
+
+Yar expects that a coding agent writes the code. The docs for one version of Yar
+are inside that version of `yar`, so an agent always reads the ones that fit the
+compiler:
+
+```bash
+yar docs                              # the guide, and the list of topics
+yar docs errors ownership std/http    # the reference for these topics
+yar docs stdlib                       # a complete page
+```
+
+The complete pages are `language`, `stdlib`, `tool`, and `style`. An unknown topic
+prints the list and exits with status 2.
+
+`yar new` and `yar init` write files that send an agent to `yar docs`:
+
+| File | Who reads it |
+| --- | --- |
+| `AGENTS.md` | most agents, at the start of each session |
+| `CLAUDE.md` | Claude Code; it includes `AGENTS.md` |
+| `.agents/skills/yar/SKILL.md` | Codex and other agents that use this directory |
+| `.claude/skills/yar/SKILL.md` | Claude Code |
+
+They contain no language rules, so they stay correct when you install another
+version of Yar. Commit them. Yar never changes a file that exists. If a project
+has its own `AGENTS.md`, add this line to it:
+
+```text
+Before you read or write a .yar file, run `yar docs`.
+```
+
+To add only the skill to a project that has a `yar.toml`, run
+`npx skills add yarlson/yar`. An agent without the `yar` program can read
+[`llms.txt`](llms.txt).
+
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `yar new <directory>` | Create a project with a program and tests. |
+| `yar new <directory>` | Create a project with a program, tests, and [files for agents](#agents). |
+| `yar docs [topic...]` | Print the guide or the reference for this version. |
 | `yar run [path] [-- <arguments>]` | Build and run a program. |
 | `yar test [--fresh] [path]` | Run the tests. |
 | `yar check [path]` | Report errors without a build. |
 | `yar build [path] [-o <output>]` | Make an executable. |
 | `yar emit-ir [path]` | Print the LLVM IR. |
 | `yar lsp` | Serve an editor. |
-| `yar init` | Create a `yar.toml` in this directory. |
+| `yar init` | Create a `yar.toml` and [files for agents](#agents) in this directory. |
 | `yar add`, `remove`, `fetch`, `lock`, `update` | Manage [dependencies](#projects-and-dependencies). |
 
 `path` is a file or a directory, and the current directory when you omit it.
@@ -117,37 +154,6 @@ cd yar-jetbrains
 Then open Settings > Plugins, choose Install Plugin from Disk, and select the
 file in `build/distributions`. The plugin finds errors with `yar check`, so `yar`
 must be on your `PATH`, or `YAR_PATH` must point to it.
-
-## Coding agents
-
-A coding agent has not seen Yar in its training, so give it the rules first.
-
-**With a skill.** The [`yar` skill](../skills/yar/SKILL.md) has the rules, a
-workflow, and these references. It works with Claude Code, Codex, Cursor, and
-other agents that support skills. In your project, run:
-
-```bash
-npx skills add yarlson/yar
-```
-
-You can also copy the directory `skills/yar` yourself, for example to
-`.claude/skills/yar`.
-
-**With a link.** For any other agent, use [`llms.txt`](llms.txt):
-
-```text
-https://raw.githubusercontent.com/yarlson/yar/main/docs/llms.txt
-```
-
-An agent does not always open a skill by itself. To be sure, add this to the
-`AGENTS.md` or `CLAUDE.md` of your project:
-
-```text
-This project is written in Yar, which is not in your training data. Before you
-read or write a .yar file, use the yar skill, or read
-https://raw.githubusercontent.com/yarlson/yar/main/docs/llms.txt
-Run `yar check` after each change, and `yar test` before you finish.
-```
 
 ## Projects and dependencies
 

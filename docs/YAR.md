@@ -4,7 +4,9 @@ This is the reference for the language that the compiler implements today. If
 this page and the compiler disagree, the compiler is right, and the page is a
 bug.
 
-- New to Yar? Start with the [README](../README.md).
+- Before you write code, read the guide: run `yar docs`, or open
+  [`llms.txt`](llms.txt). It has the mistakes to avoid.
+- `yar docs <topic>` prints one section of this page, such as `yar docs errors`.
 - For packages such as `std/http`, read [The standard library](stdlib.md).
 - For commands, dependencies, and editors, read [The yar tool](cli.md).
 - For how to write good Yar, read [The Yar Code](language/the-yar-code.md).

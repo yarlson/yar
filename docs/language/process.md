@@ -14,9 +14,10 @@ Use the narrowest authoritative source for the question:
    must compile. Implementation details belong in `docs/context/`.
 3. [`docs/context/`](../context/context-map.md) is the canonical current internal
    architecture, operational, and contributor context.
-4. [`docs/llms.txt`](../llms.txt) and the [`yar` skill](../../skills/yar/SKILL.md)
-   teach coding agents. They are derived and never an independent authority. The
-   files in `skills/yar/references/` are exact copies of the public references.
+4. [`docs/llms.txt`](../llms.txt) is the guide that `yar docs` prints. It is derived
+   and never an independent authority. The [`yar` skill](../../skills/yar/SKILL.md)
+   and the files that `yar new` writes only point to `yar docs`, because a copy of
+   a language rule in a project would be wrong after an upgrade.
 5. [`decisions.md`](decisions.md) records concise design rationale so accepted,
    rejected, deferred, and withdrawn choices are not repeatedly re-litigated.
 6. Proposal documents preserve design and implementation evidence for one
@@ -27,6 +28,24 @@ Use the narrowest authoritative source for the question:
 
 When two current-state documents disagree, verify behavior in code and tests,
 then repair the owned public, internal, and derived surfaces together.
+
+## Write public documentation for agents first
+
+Coding agents write Yar programs, and people direct and review them. So the first
+reader of `docs/YAR.md`, `docs/stdlib.md`, `docs/cli.md`, and `docs/llms.txt` is an
+agent that has never seen Yar and reads one section through `yar docs <topic>`:
+
+- Make each `##` section complete without the sections around it. Its heading is
+  the topic, so keep it short and stable.
+- Give exact signatures, field types, error names, limits, and
+  defaults. An agent invents what you leave out.
+- Show a complete program that compiles, not a fragment.
+- Where another language does it differently, say what does not work and what to
+  write instead. Quote the compiler message when there is one.
+- State a rule once, as an instruction. Leave out history, motivation, and
+  promotion.
+
+`README.md` is for the person who chooses Yar and gives work to an agent.
 
 ## Proposal registry
 
@@ -119,8 +138,7 @@ When behavior changes:
 - update `docs/YAR.md`, `docs/stdlib.md`, or `docs/cli.md` for public behavior;
 - update only the affected `docs/context/` files for internal architecture or
   operations;
-- copy a changed public reference to `skills/yar/references/`, and update
-  `docs/llms.txt` and `skills/yar/SKILL.md` when a rule in them changes;
+- update `docs/llms.txt` when a rule in it changes;
 - update `decisions.md` only when rationale or decision state changes;
 - update `roadmap.md` only when future planning changes.
 
@@ -147,7 +165,7 @@ Before marking implementation complete, verify:
 - code implements every accepted guarantee;
 - automated tests cover behavior, edge cases, and failure paths;
 - the public references and affected `docs/context/` files describe reality;
-- `docs/llms.txt` and `skills/yar/` match those current sources;
+- `docs/llms.txt` matches those current sources;
 - the proposal registry and decision log are accurate.
 
 ## Scope discipline
