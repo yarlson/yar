@@ -180,11 +180,11 @@ pub(crate) fn sleep(span: Duration) -> bool {
     thread_local! {
         static SLEEPERS: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
     }
+    let wake = Instant::now() + span;
     let Some(scope) = current_scope() else {
-        thread::sleep(span);
+        sleep_until(wake);
         return true;
     };
-    let wake = Instant::now() + span;
     SLEEPERS.with_borrow_mut(|sleepers| sleepers.push(wake));
     while Instant::now() < wake && !scope.is_canceled() && tasks::run_next() {}
     let wakes_first = SLEEPERS.with_borrow_mut(|sleepers| {
@@ -200,8 +200,20 @@ pub(crate) fn sleep(span: Duration) -> bool {
             b"runtime failure: this race must switch between tasks, and WebAssembly has no threads\n",
         );
     }
-    thread::sleep(wake.saturating_duration_since(Instant::now()));
+    sleep_until(wake);
     true
+}
+
+/// A WebAssembly host can end a sleep too early, and Node.js does.
+#[cfg(target_family = "wasm")]
+fn sleep_until(wake: Instant) {
+    loop {
+        let remaining = wake.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        thread::sleep(remaining);
+    }
 }
 
 struct TaskgroupState {
