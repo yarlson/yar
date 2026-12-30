@@ -961,6 +961,7 @@ fn build_windows_target_uses_gnu_triple_and_windows_link_flags() {
             "-luserenv",
             "-lws2_32",
             "-ldbghelp",
+            "-lsynchronization",
         ],
     );
 }
@@ -4716,7 +4717,14 @@ fn expected_runtime_libraries(target: &str) -> &'static [&'static str] {
         "x86_64-unknown-linux-gnu" | "aarch64-unknown-linux-gnu" => {
             &["gcc_s", "util", "rt", "pthread", "m", "dl", "c"]
         }
-        "x86_64-pc-windows-gnu" => &["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp"],
+        "x86_64-pc-windows-gnu" => &[
+            "kernel32",
+            "ntdll",
+            "userenv",
+            "ws2_32",
+            "dbghelp",
+            "synchronization",
+        ],
         _ => panic!("missing test runtime libraries for {target}"),
     }
 }

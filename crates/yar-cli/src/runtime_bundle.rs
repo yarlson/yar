@@ -295,7 +295,14 @@ system_libraries = ["m", "m", "dl"]
             ),
             (
                 "x86_64-pc-windows-gnu",
-                &["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp"][..],
+                &[
+                    "kernel32",
+                    "ntdll",
+                    "userenv",
+                    "ws2_32",
+                    "dbghelp",
+                    "synchronization",
+                ][..],
             ),
         ] {
             let archive = bundle_dir(target).join("libyar_runtime.a");
