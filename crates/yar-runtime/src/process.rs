@@ -159,7 +159,7 @@ fn replace_process(command: &mut Command) -> io::Error {
         const CTRL_BREAK_EVENT: u32 = 1;
         i32::from(matches!(event, CTRL_C_EVENT | CTRL_BREAK_EVENT))
     }
-    #[link(name = "kernel32")]
+    // Rust always links kernel32, and a second time would change the library list.
     unsafe extern "system" {
         fn SetConsoleCtrlHandler(
             handler: Option<unsafe extern "system" fn(u32) -> i32>,
