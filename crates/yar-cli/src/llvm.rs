@@ -4,6 +4,7 @@
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_uint, c_void},
     ptr, slice,
+    sync::{Mutex, PoisonError},
 };
 
 use crate::Target;
@@ -30,6 +31,10 @@ const LIBRARIES: &[&CStr] = &[
 const LIBRARIES: &[&CStr] = &[];
 
 const OLDEST_VERSION: c_uint = 18;
+
+/// LLVM keeps its targets in a list without a lock. Two threads that register the
+/// same target can make the list endless.
+static TARGETS: Mutex<()> = Mutex::new(());
 
 // Values from the enumerations of the LLVM C interface.
 const OPTIMIZE_DEFAULT: c_int = 2;
@@ -154,6 +159,7 @@ impl Llvm {
         if major < OLDEST_VERSION {
             return None;
         }
+        let _targets = TARGETS.lock().unwrap_or_else(PoisonError::into_inner);
         for part in ["TargetInfo", "Target", "TargetMC", "AsmPrinter"] {
             let name = CString::new(format!("LLVMInitialize{}{part}", machine.backend)).ok()?;
             let register = symbol(library, &name)?;
@@ -182,9 +188,11 @@ impl Llvm {
         unsafe {
             let mut message = ptr::null_mut();
             let mut target = ptr::null_mut();
+            let targets = TARGETS.lock().unwrap_or_else(PoisonError::into_inner);
             if (llvm.target_from_triple)(triple, &mut target, &mut message) != 0 {
                 return Err(text(message));
             }
+            drop(targets);
             let machine = (llvm.create_machine)(
                 target,
                 triple,
