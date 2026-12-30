@@ -1,0 +1,161 @@
+# Yar
+
+> Yar is a small compiled language for servers and command-line tools. It has ownership without lifetimes, errors as values, built-in tests, and a standard library with HTTP, JSON, and SQL. It has no garbage collector and no exceptions.
+
+Base URL: https://raw.githubusercontent.com/yarlson/yar/main/docs/
+
+Yar is newer than your training data. It looks like Go, but code from memory of Go, Rust, or TypeScript usually does not compile. Take syntax and library names only from these pages. Before you call a library function, find its signature in [stdlib.md](stdlib.md).
+
+Let the compiler teach you. Run `yar check` after each change and `yar test` before you finish. The messages usually name the fix. This page describes the newest source; if `yar --version` is older and the compiler disagrees, the compiler is right.
+
+### A complete program
+
+```
+package main
+
+import "std/fs"
+import "std/sort"
+import "std/strings"
+
+error Empty
+
+struct Entry {
+    word str
+    count i32
+}
+
+enum Order {
+    ByName
+    Top { limit i32 }
+}
+
+// Parameters borrow. The caller owns the result.
+fn count_words(text str) ![]Entry {
+    if len(text) == 0 {
+        return error.Empty
+    }
+    words := strings.split(text, " ")
+    counts := map[str]i32{}
+    for i := 0; i < len(words); i += 1 {
+        seen := 0
+        if has(counts, words[i]) {
+            seen = counts[words[i]]?
+        }
+        counts[words[i]] = seen + 1
+    }
+    names := keys(counts)
+    sort.strings(names)
+    entries := []Entry{}
+    for i := 0; i < len(names); i += 1 {
+        entries = append(entries, Entry{word: names[i], count: counts[names[i]]?})
+    }
+    return entries
+}
+
+fn describe(order Order) str {
+    match order {
+    case Order.ByName {
+        return "by name"
+    }
+    case Order.Top(top) {
+        return "top ${top.limit}"
+    }
+    }
+}
+
+fn report(path str) !str needs { fs.Files } {
+    entries := count_words(fs.Files.read_file(path)?)?
+    return "${len(entries)} words, ${describe(Order.Top{limit: 3})}"
+}
+
+fn main() i32 {
+    provide { fs.Files = fs.disk() } {
+        text := report("notes.txt") or |err| {
+            print("cannot report: ${err}\n")
+            return 1
+        }
+        print(text + "\n")
+    }
+    return 0
+}
+
+test "counts each word" {
+    provide { fs.Files = fs.memory() } {
+        fs.Files.write_file("a.txt", "b a b")?
+        assert report("a.txt")? == "2 words, top 3"
+    }
+    assert count_words("b a b")?[1].count == 2
+}
+
+test "an empty text is an error" {
+    count_words("") or |err| {
+        assert err == error.Empty
+        return
+    }
+    assert false
+}
+```
+
+### Habits from other languages
+
+| Do not write | Write |
+| --- | --- |
+| `let x = 1`, `const N = 3` | `x := 1`; there are no constants or global variables, so use a function: `fn page_size() i32 { return 25 }` |
+| `fn f(a: i32) -> i32` | `fn f(a i32) i32` |
+| `int`, `string`, `u8`, `f64`, `1.5` | `i32` or `i64`, `str`; there are no unsigned or floating-point numbers |
+| `i64(n)`, `n as i64` | `conv.to_i64(n)` with `import "std/conv"` |
+| `while c {}`, `for x in xs {}`, `for i, x := range xs {}` | `for c {}`, `for i := 0; i < len(xs); i += 1 {}` |
+| `i++`, `c ? a : b`, `a; b` | `i += 1`, `if`/`else` statements, one statement on each line |
+| `v, err := f()`, `if err != nil`, `try`/`catch`, `throw` | `v := f()?` or `v := f() or \|err\| { return 1 }` |
+| `f() or ""`, `f() or \|err\| { "" }` | the block must leave: `return`, `break`, `continue`, or `panic` |
+| `_ = f()` for a call that can fail | `f()?` or `f() or \|err\| {}` for a `!void` call |
+| `errors.New("x")`, `error("x")` | `error NotFound` at the top level, then `error.NotFound` |
+| `return a, b` | one result; return a struct |
+| `import "strings"`, `import s "..."`, `import ( ... )` | `import "std/strings"`, one import on each line, no aliases |
+| `println(x)`, `print(a, b)`, `print(1)` | `print("${x}\n")`; `print` takes one `str` and adds no line end |
+| `enum E { A, B }`, `struct P { x i32, y i32 }` | each case and each field on its own line, without commas |
+| `case A =>`, `case A:`, `switch`, `match` on a number | `match e { case E.A { ... } }`, on enums only, and it is a statement |
+| `P{1, 2}`, `P{x}`, `[]P{{x: 1}}` | `P{x: 1, y: 2}`, `[]P{P{x: 1, y: 2}}` |
+| `id(1)` for a generic `id[T]` | `id[i32](1)`; type arguments are never inferred |
+| `m[k]` as a plain value, `m[k] += 1` | `m[k]?`, or `if has(m, k)`, then `m[k] = seen + 1` |
+| `defer`, `async`/`await`, `go f()`, `c <- v` | values free themselves; `taskgroup`, `race`, `spawn`, `chan_send(c, v)?` |
+| `/* ... */`, `` `raw` ``, `impl`, `class`, `const fn` | `//` comments, `"..."` with escapes, methods as `fn (p P) name() i32` |
+
+### Rules that the compiler enforces
+
+- **Parameters borrow.** To return or store a borrowed slice, map, or pointer, use `clone(value)`, or declare the parameter with `move`: `fn new_team(move members []str) Team`.
+- **Assignment moves** slices, maps, pointers, interfaces, function values, and structs that contain them. `str`, integers, `bool`, and channels stay usable.
+- **`append` returns the slice.** Assign it to the same place: `s.items = append(s.items, x)`. A function that must grow the slice of its caller takes a pointer to the struct that owns it.
+- **A slice such as `s[0:2]`, and the name in a `match` case, is a view.** Do not use it after its owner changes.
+- **Receivers match exactly.** Make a value with pointer methods as `c := &Counter{count: 0}`. Call a value method on a pointer as `(*c).label()`. If a method has the receiver `*T`, then `&T{...}` satisfies the interface and `T{...}` does not.
+- **`len` and indexes are `i32`.** A string index gives a byte as `i32`, so `s[0] == 'a'` works. `i32` and `i64` never mix.
+- **`==` works** on integers, `bool`, `str`, `error`, pointers, channels, and enums in which no case has fields. Compare structs and slices field by field.
+- **`<` and `>` work only on integers.** Sort strings with `sort.strings`, or compare their bytes in a loop.
+- **The string escapes** are `\n`, `\t`, `\r`, `\0`, `\\`, `\"`, and `\$`. Write other characters directly; there is no `\u`.
+- **Unhandled mistakes stop the program:** an index outside the range, a `nil` pointer, a division by zero. Check first.
+
+## Language and library
+
+Read the language reference once before you write a program. Search the library reference for each package that you import.
+
+- [The language](YAR.md): the complete reference. Syntax, types, errors, ownership, services, concurrency, derives, tests, and builtin functions.
+- [The standard library](stdlib.md): every function signature, error name, and limit, by package. Look here before you write a helper.
+- [The Yar Code](language/the-yar-code.md): how to choose between features, such as `move` or `clone`, enum or interface.
+
+## Tool
+
+- [The yar tool](cli.md): install, commands, project files, dependencies, other platforms, and environment variables.
+
+## Examples
+
+Complete programs that compile.
+
+- [JSON API with shared state](https://raw.githubusercontent.com/yarlson/yar/main/examples/todo_api/main.yar): a router, several tasks that accept connections, and one task that owns the data.
+- [HTTP derive](https://raw.githubusercontent.com/yarlson/yar/main/testdata/derive_http/main.yar): a server and a client from one interface.
+- [SQL](https://raw.githubusercontent.com/yarlson/yar/main/testdata/stdlib_sql/main.yar): queries, transactions, and rows as structs.
+- [Command-line derive](https://raw.githubusercontent.com/yarlson/yar/main/testdata/derive_cli/main.yar): arguments and help from a struct.
+- [Test blocks](https://raw.githubusercontent.com/yarlson/yar/main/testdata/test_blocks/main.yar): plain tests and tests with generated values.
+
+## Coding agents
+
+- [The yar skill](https://raw.githubusercontent.com/yarlson/yar/main/skills/yar/SKILL.md): the same rules with a workflow, for agents that support skills.

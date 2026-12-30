@@ -100,6 +100,43 @@ fn every_command_help_is_side_effect_free() {
 }
 
 #[test]
+fn coding_agent_guides_match_the_docs_and_compile() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for name in ["YAR.md", "stdlib.md", "cli.md"] {
+        assert!(
+            fs::read(root.join("docs").join(name)).unwrap()
+                == fs::read(root.join("skills/yar/references").join(name)).unwrap(),
+            "copy docs/{name} to skills/yar/references/{name}"
+        );
+    }
+
+    let dir = temp_dir("yar-cli-agent-guides");
+    for guide in ["docs/llms.txt", "skills/yar/SKILL.md"] {
+        let text = fs::read_to_string(root.join(guide)).unwrap();
+        let programs: Vec<&str> = text
+            .split("```\n")
+            .filter(|block| block.starts_with("package main\n"))
+            .collect();
+        assert!(!programs.is_empty(), "{guide} has no program");
+        for program in programs {
+            let path = dir.join("main.yar");
+            fs::write(&path, program).unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_yar"))
+                .arg("check")
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{guide}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn check_accepts_testdata_fixture() {
     let output = Command::new(env!("CARGO_BIN_EXE_yar"))
         .args([

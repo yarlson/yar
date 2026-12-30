@@ -737,7 +737,7 @@ fn live_design_records_are_synchronized() {
     let mut docs = Vec::new();
     markdown_files(&docs_dir, &mut docs).unwrap_or_else(|error| panic!("{error}"));
     docs.extend(
-        ["README.md", "AGENTS.md", "LLM.txt"]
+        ["README.md", "AGENTS.md", "docs/llms.txt"]
             .into_iter()
             .map(|file| root.join(file))
             .filter(|path| path.is_file()),

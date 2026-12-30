@@ -157,6 +157,8 @@ From the strongest to the weakest:
 | `\|\|` | or |
 
 - Both sides must have the same type.
+- `<`, `<=`, `>`, and `>=` compare only integers. To put strings in order, use
+  [`std/sort`](stdlib.md#sort).
 - `==` and `!=` compare integers, `bool`, `str`, `error`, pointers, channels, and
   enums in which no case has fields. They do not compare structs, slices, or maps.
 - `+`, `-`, and `*` wrap around when a result does not fit. Division by zero, and

@@ -303,6 +303,16 @@ PASS: keeps every name intact (cached)
 See [Editors](docs/cli.md#editors) for the setup. The JetBrains plugin is not in
 the Marketplace yet, so you build it from source.
 
+**Your coding agent can learn Yar.** No model has seen much Yar in its training, so
+the repository has a skill that teaches it the language:
+
+```bash
+npx skills add yarlson/yar
+```
+
+For an agent without skills, link to [`llms.txt`](docs/llms.txt). See
+[Coding agents](docs/cli.md#coding-agents).
+
 ## What comes with it
 
 - **A standard library** with HTTP, TLS, JSON, SQL, files, processes, time, and
@@ -331,6 +341,8 @@ these limits before you start:
 - [The yar tool](docs/cli.md): install, commands, dependencies, other platforms
 - [The Yar Code](docs/language/the-yar-code.md): how to write good Yar
 - [Examples](examples/)
+- [llms.txt](docs/llms.txt) and the [`yar` skill](skills/yar/SKILL.md), for coding
+  agents
 
 ## Contributing
 

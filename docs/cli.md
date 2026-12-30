@@ -4,6 +4,7 @@
 - [Commands](#commands)
 - [Tests that run again](#tests-that-run-again)
 - [Editors](#editors)
+- [Coding agents](#coding-agents)
 - [Projects and dependencies](#projects-and-dependencies)
 - [Build for another platform](#build-for-another-platform)
 - [Environment variables](#environment-variables)
@@ -116,6 +117,37 @@ cd yar-jetbrains
 Then open Settings > Plugins, choose Install Plugin from Disk, and select the
 file in `build/distributions`. The plugin finds errors with `yar check`, so `yar`
 must be on your `PATH`, or `YAR_PATH` must point to it.
+
+## Coding agents
+
+A coding agent has not seen Yar in its training, so give it the rules first.
+
+**With a skill.** The [`yar` skill](../skills/yar/SKILL.md) has the rules, a
+workflow, and these references. It works with Claude Code, Codex, Cursor, and
+other agents that support skills. In your project, run:
+
+```bash
+npx skills add yarlson/yar
+```
+
+You can also copy the directory `skills/yar` yourself, for example to
+`.claude/skills/yar`.
+
+**With a link.** For any other agent, use [`llms.txt`](llms.txt):
+
+```text
+https://raw.githubusercontent.com/yarlson/yar/main/docs/llms.txt
+```
+
+An agent does not always open a skill by itself. To be sure, add this to the
+`AGENTS.md` or `CLAUDE.md` of your project:
+
+```text
+This project is written in Yar, which is not in your training data. Before you
+read or write a .yar file, use the yar skill, or read
+https://raw.githubusercontent.com/yarlson/yar/main/docs/llms.txt
+Run `yar check` after each change, and `yar test` before you finish.
+```
 
 ## Projects and dependencies
 

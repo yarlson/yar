@@ -71,7 +71,8 @@ Update the smallest necessary set of:
 - `docs/context/` for current internal architecture and operations
 - `docs/YAR.md` for the current public language, `docs/stdlib.md` for the
   standard library, and `docs/cli.md` for the `yar` tool
-- `LLM.txt` as the derived compact mirror of current behavior
+- `docs/llms.txt` and `skills/yar/`, which teach coding agents. After a change to a
+  public reference, run `cp docs/{YAR,stdlib,cli}.md skills/yar/references/`
 - `docs/language/decisions.md` for accepted, rejected, deferred, or withdrawn
   rationale
 - proposal metadata and evidence when design or delivery state changes

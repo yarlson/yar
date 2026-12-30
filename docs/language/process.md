@@ -14,8 +14,9 @@ Use the narrowest authoritative source for the question:
    must compile. Implementation details belong in `docs/context/`.
 3. [`docs/context/`](../context/context-map.md) is the canonical current internal
    architecture, operational, and contributor context.
-4. [`LLM.txt`](../../LLM.txt) is a compact derived mirror. It is never an
-   independent authority.
+4. [`docs/llms.txt`](../llms.txt) and the [`yar` skill](../../skills/yar/SKILL.md)
+   teach coding agents. They are derived and never an independent authority. The
+   files in `skills/yar/references/` are exact copies of the public references.
 5. [`decisions.md`](decisions.md) records concise design rationale so accepted,
    rejected, deferred, and withdrawn choices are not repeatedly re-litigated.
 6. Proposal documents preserve design and implementation evidence for one
@@ -118,7 +119,8 @@ When behavior changes:
 - update `docs/YAR.md`, `docs/stdlib.md`, or `docs/cli.md` for public behavior;
 - update only the affected `docs/context/` files for internal architecture or
   operations;
-- update `LLM.txt` as the compact derived mirror;
+- copy a changed public reference to `skills/yar/references/`, and update
+  `docs/llms.txt` and `skills/yar/SKILL.md` when a rule in them changes;
 - update `decisions.md` only when rationale or decision state changes;
 - update `roadmap.md` only when future planning changes.
 
@@ -145,7 +147,7 @@ Before marking implementation complete, verify:
 - code implements every accepted guarantee;
 - automated tests cover behavior, edge cases, and failure paths;
 - the public references and affected `docs/context/` files describe reality;
-- `LLM.txt` matches those current sources;
+- `docs/llms.txt` and `skills/yar/` match those current sources;
 - the proposal registry and decision log are accurate.
 
 ## Scope discipline

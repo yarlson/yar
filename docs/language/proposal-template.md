@@ -73,6 +73,6 @@ Record Accepted, Rejected, Deferred, or Withdrawn with a concise rationale.
 - representative `testdata/` update when behavior changes
 - `docs/YAR.md`, `docs/stdlib.md`, or `docs/cli.md` update for public behavior
 - affected `docs/context/` updates for internal current behavior
-- `LLM.txt` derived-reference update
+- `docs/llms.txt` and `skills/yar/` update
 - `decisions.md` update when decision rationale changes
 - synchronized proposal-registry update after all acceptance evidence is complete
