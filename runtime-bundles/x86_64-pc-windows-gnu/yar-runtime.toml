@@ -5,4 +5,4 @@ compiler_compatibility = 1
 archive = "libyar_runtime.a"
 
 [link]
-system_libraries = ["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp"]
+system_libraries = ["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp", "synchronization"]

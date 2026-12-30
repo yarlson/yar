@@ -107,11 +107,17 @@ test "refuses a client without TLS" {
     assert text_of(results[1]) == "refused"
 }
 
-fn connect_silently(port i32, done chan[i32]) !str {
+fn connect_silently(port i32, connected chan[i32], done chan[i32]) !str {
     conn := net.connect_stream("127.0.0.1", port)?
+    chan_send(connected, 1)?
     chan_recv(done)?
     conn.close()?
     return "quiet"
+}
+
+fn get_after(connected chan[i32], url str) !str {
+    chan_recv(connected)?
+    return get(url)
 }
 
 fn serve_after_silent(server http.Server, done chan[i32]) !str {
@@ -128,11 +134,12 @@ fn serve_after_silent(server http.Server, done chan[i32]) !str {
 test "a silent client blocks neither accept nor the server for ever" {
     server := listen()?
     port := server.addr()?.port
+    connected := chan_new[i32](1)
     done := chan_new[i32](1)
     results := taskgroup []!str {
         spawn serve_after_silent(server, done)
-        spawn connect_silently(port, done)
-        spawn get("https://localhost:${port}/")
+        spawn connect_silently(port, connected, done)
+        spawn get_after(connected, "https://localhost:${port}/")
     }
     server.close()?
     assert results[0]? == "error.Timeout"
