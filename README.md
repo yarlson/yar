@@ -2,11 +2,12 @@
 
 ![A brass coin with a pirate skull and the words "The Yar Code"](assets/yar-banner.jpg)
 
-Yar is a small compiled language for servers and command-line tools. It has no
-garbage collector and no exceptions. Tests, HTTP, JSON, and an SQL database come
-with it.
+Yar is a small compiled language for writing servers and command-line tools. It
+manages memory through ownership instead of a garbage collector, treats errors as
+ordinary values, and comes with HTTP, JSON, an SQL database, and a test runner, so
+most programs don't need any dependencies.
 
-This is a complete JSON API with a database and a test:
+Here's a complete JSON API, with its database and a test:
 
 ```
 package main
@@ -89,14 +90,14 @@ $ curl http://127.0.0.1:8080/todos/9
 {"error":"NotFound"}
 ```
 
-`yar build` turns it into one native executable of about 1 MB.
+`yar build` compiles all of that into a single native executable of about 1 MB.
 
 ## Install
 
-You need `clang`, which links your programs. On macOS, run
-`xcode-select --install`. On Debian or Ubuntu, run `sudo apt install clang`.
+Yar uses `clang` to link programs, so install that first if you don't have it:
+`xcode-select --install` on macOS, or `sudo apt install clang` on Debian and Ubuntu.
 
-Then download Yar. This is for a Mac with Apple silicon:
+Then download Yar itself. On a Mac with Apple silicon:
 
 ```bash
 mkdir -p ~/.yar
@@ -104,11 +105,11 @@ curl -fsSL https://github.com/yarlson/yar/releases/download/v0.1.2/yar_0.1.2_dar
 export PATH="$HOME/.yar:$PATH"
 ```
 
-For another platform, replace `darwin_arm64` with `darwin_amd64`, `linux_amd64`,
-or `linux_arm64`. For Windows, or to build from source, see
-[Install](docs/cli.md#install).
+On other machines, replace `darwin_arm64` with `darwin_amd64`, `linux_amd64`, or
+`linux_arm64`. The [install guide](docs/cli.md#install) covers Windows and building
+from source.
 
-Make a project:
+Now you can create a project:
 
 ```console
 $ yar new hello
@@ -122,32 +123,40 @@ PASS: keeps every name intact
 2 passed, 0 failed
 ```
 
-Then open your coding agent in `hello` and say what you want.
+From there, open the project in your coding agent and tell it what to build.
 
-## Your agent writes it
+## Working with coding agents
 
-No model learned Yar in its training, so Yar teaches it. The docs are inside the
-`yar` program, and always fit the version that you installed:
+Yar is too new for any model to have learned it, and an agent that guesses will write
+something close to Go that doesn't compile. To fix that, the `yar` program carries its
+own documentation, written for agents and always matching the version you have
+installed:
 
 ```bash
 yar docs                              # a guide, with the mistakes that agents make
 yar docs errors ownership std/http    # the reference for these topics
 ```
 
-`yar new` adds an `AGENTS.md` and a skill that send your agent there first. They
-work with Claude Code, Codex, and other agents. For a project that you already
-have, see [Agents](docs/cli.md#agents).
+Projects made with `yar new` include an `AGENTS.md` and a skill that tell the agent to
+start there, so with Claude Code or Codex there's nothing for you to set up. If you
+already have a project, [this section](docs/cli.md#agents) shows how to add them.
 
-The language helps too. The compiler rejects an ignored error, a use after a move,
-and a forgotten case, and its messages say what to write instead. `yar check` takes
-milliseconds, so an agent can run it after each change.
+Agents also get a lot out of the compiler. `yar check` finishes in milliseconds, so
+they can run it after every edit, and most error messages include the fix:
 
-## What is different
+```text
+main.yar:10:5: match on "main.Status" is not exhaustive; missing main.Status.Late
+main.yar:10:5: function "wait" needs service "time.Clock"; add it to needs or bind it with provide
+main.yar:3:8: standard library package "strings" must be imported as "std/strings"
+```
 
-### You cannot ignore an error
+## What makes it different
 
-A function that can fail returns `!T`. The caller passes the error on with `?` or
-handles it with `or`. Anything else does not compile.
+### Errors can't be ignored
+
+A function that can fail returns `!T`, and the caller has to do something about it:
+either pass the error up with `?` or handle it on the spot with `or`. If you forget,
+the program doesn't compile.
 
 ```
 import "std/fs"
@@ -167,10 +176,12 @@ fn main() i32 {
 }
 ```
 
-### Memory is safe without a garbage collector
+### Memory safety without a garbage collector
 
-Every value has one owner and is freed when the owner ends. You write no `free`
-and no lifetimes. The compiler rejects a use after a move:
+Every value has one owner and is freed when that owner goes away, so there's no `free`
+to call and no garbage collector running in the background. If you've used Rust, the
+idea is the same, but there are no lifetimes to annotate. When you use a value after
+giving it away, the compiler tells you where it went:
 
 ```
 struct Team {
@@ -193,10 +204,10 @@ fn main() i32 {
 main.yar:14:42: "names" was moved on line 13; use clone to keep it
 ```
 
-### Tests find the input that breaks your code
+### Tests that look for bugs
 
-A test with parameters runs against generated values. This function forgets the
-last page:
+If a test takes parameters, Yar runs it with 200 sets of generated values. The function
+below forgets the last, partly filled page:
 
 ```
 fn page_count(rows i32) i32 {
@@ -209,7 +220,7 @@ test "every row has a page" (seed i32) {
 }
 ```
 
-`yar test` finds that out, and then looks for the smallest input that shows it:
+`yar test` catches it, then narrows the failure down to the smallest input it can find:
 
 ```text
 FAIL: every row has a page
@@ -220,10 +231,11 @@ FAIL: every row has a page
       right: 1
 ```
 
-### Functions say what they need
+### Swapping out files and time in tests
 
-A function that reads files says so. A test gives it files in memory, without a
-mock library:
+A function that touches the disk says so with `needs`, and whoever calls it decides
+what it gets. The program below uses the real disk, while its test uses one that lives
+in memory, with no mocking library involved:
 
 ```
 import "std/fs"
@@ -250,12 +262,14 @@ test "greets by name" {
 }
 ```
 
-The clock works the same way, so a test of a one-hour timeout takes no time.
+The clock works the same way, which means you can test a one-hour timeout without
+waiting an hour.
 
-### Tasks do not leak
+### Concurrency that cleans up after itself
 
-`race` returns the first result, cancels the other tasks, and waits until they
-stop. No task outlives the block that started it.
+`race` runs several tasks and returns whichever result comes first. It cancels the
+others and waits for them to stop before moving on, so you never end up with a
+forgotten task still running in the background.
 
 ```
 import "std/time"
@@ -283,26 +297,15 @@ fn main() !i32 {
 }
 ```
 
-## Developer experience
+## Day-to-day use
 
-**Nothing to set up.** `yar new` gives you a project with a program and tests.
-There is no build file to write and no test library to choose.
+`yar new` gives you a working program with tests, and there's no build file to write.
+On an Apple silicon Mac, checking that program takes about 10 ms, and checking the API
+at the top of this page takes about 0.1 s. A full optimized build of the API takes
+about 3 s, mostly because it pulls in the database and TLS.
 
-**Errors say what to do.** These are real messages:
-
-```text
-main.yar:10:5: match on "main.Status" is not exhaustive; missing main.Status.Late
-main.yar:10:5: function "wait" needs service "time.Clock"; add it to needs or bind it with provide
-main.yar:3:8: standard library package "strings" must be imported as "std/strings"
-```
-
-**A short wait.** On an Apple silicon Mac, `yar check` takes about 10 ms for the
-program from `yar new`, and about 0.1 s for the API at the top of this page. A
-full optimized build of that API takes about 3 s, because it includes the
-database and TLS.
-
-**Tests run only when they must.** `yar test` skips a test that passed when no code
-that it can reach has changed:
+`yar test` remembers what passed and only reruns a test when the code behind it has
+changed:
 
 ```console
 $ yar test
@@ -312,54 +315,57 @@ PASS: keeps every name intact (cached)
 2 passed, 0 failed
 ```
 
-**Your editor knows Yar:**
+For editors, there are three pieces:
 
-| Tool | What you get |
+| Tool | What it gives you |
 | --- | --- |
-| `yar lsp` | Errors while you type, hover text, definitions, references, and completion, in any editor with language server support. It is part of `yar`. |
-| [JetBrains plugin](https://github.com/yarlson/yar-jetbrains) | Highlighting, completion, navigation, rename, formatting, and run buttons for IntelliJ IDEA. |
-| [Tree-sitter grammar](https://github.com/yarlson/tree-sitter-yar) | Highlighting, folding, and indentation for Neovim, and a parser for other tools. |
+| `yar lsp` | A language server, built into `yar`, with live errors, hover text, go to definition, references, and completion. It works in any editor that supports LSP. |
+| [JetBrains plugin](https://github.com/yarlson/yar-jetbrains) | Highlighting, completion, navigation, rename, formatting, and run buttons in IntelliJ IDEA. It isn't in the Marketplace yet, so you have to build it from source. |
+| [Tree-sitter grammar](https://github.com/yarlson/tree-sitter-yar) | Highlighting, folding, and indentation in Neovim. |
 
-See [Editors](docs/cli.md#editors) for the setup. The JetBrains plugin is not in
-the Marketplace yet, so you build it from source.
+Setup instructions are in the [editor guide](docs/cli.md#editors).
 
-## What comes with it
+## What's included
 
-- **A standard library** with HTTP, TLS, JSON, SQL, files, processes, time, and
-  command-line parsing. It is written in Yar.
-- **One tool**, `yar`, that creates, builds, runs, and tests projects, and manages
-  Git dependencies with a lock file.
-- **Six platforms:** macOS and Linux on amd64 and arm64, Windows on amd64, and
-  WebAssembly.
+The standard library is written in Yar and covers HTTP, TLS, JSON, SQL, files,
+processes, time, and command-line parsing. The `yar` command does everything else:
+creating projects, building, running, testing, and managing Git dependencies with a
+lock file.
+
+It runs on macOS and Linux (amd64 and arm64) and on Windows (amd64), and it can also
+compile to WebAssembly.
 
 ## Status
 
-Yar is young. Expect changes that break your programs before version 1.0. Know
-these limits before you start:
+Yar is young, and until 1.0 you should expect updates to break your code now and then.
+There are also a few gaps to know about:
 
 - There are no floating-point numbers yet.
-- No expert has audited the TLS and cryptography code. Do not trust it with data
-  that matters.
-- TLS does not work on Windows.
-- WebAssembly has no threads or sockets, and you must build its runtime from
-  source.
+- The TLS and cryptography code hasn't been audited by an expert, so don't rely on it
+  to protect anything important.
+- TLS doesn't work on Windows.
+- WebAssembly builds have no threads or sockets, and you need to build the runtime for
+  them from source.
 
 ## Documentation
 
-These pages are written for coding agents first. `yar docs` prints the same text.
+The reference pages are written with coding agents in mind, and `yar docs` prints the
+same text, but they're perfectly readable for people too.
 
-- [The guide](docs/llms.txt): what an agent must know before it writes Yar
+- [The guide](docs/llms.txt), which is what an agent should read first
 - [The language](docs/YAR.md)
 - [The standard library](docs/stdlib.md)
-- [The yar tool](docs/cli.md): install, commands, dependencies, other platforms
-- [The Yar Code](docs/language/the-yar-code.md): how to write good Yar
+- [The `yar` command](docs/cli.md), including dependencies and cross-compiling
+- [The Yar Code](docs/language/the-yar-code.md), on writing good Yar
 - [Examples](examples/)
 
 ## Contributing
 
-The compiler and the runtime are written in Rust, and the standard library in Yar.
-Start with the [development workflow](docs/agents/development-workflow.md) and
-the [architecture notes](docs/context/summary.md). Before you send a change, run:
+The compiler and runtime are written in Rust, and the standard library in Yar. The
+[development workflow](docs/agents/development-workflow.md) and the
+[architecture notes](docs/context/summary.md) are the best places to start, and new
+language features begin as a [proposal](docs/language/README.md). Before you send a
+change, please run:
 
 ```bash
 cargo fmt --all --check
@@ -368,8 +374,6 @@ cargo test --workspace
 ./scripts/verify-rust-testdata.sh
 ./scripts/verify-rust-testdata-run.sh
 ```
-
-New language features start as a [proposal](docs/language/README.md).
 
 ## License
 
