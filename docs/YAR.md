@@ -16,7 +16,8 @@ updated.
 - Explicit generic structs and functions
 - Function types and anonymous function literals
 - Native code generation through LLVM IR plus `clang` (overridable via `CC` environment variable)
-- Cross-compilation via `YAR_OS` and `YAR_ARCH` environment variables
+- Cross-compilation via `YAR_OS` and `YAR_ARCH` environment variables, including
+  WebAssembly (`wasi`/`wasm`)
 
 Current implementation note: the shipped CLI is the Rust 2024 `yar` binary from
 `crates/yar-cli`. It supports `new`, `check`, `emit-ir`, `build`, host `run`, host
@@ -855,6 +856,15 @@ Structured concurrency is available through taskgroups and bounded channels.
 `taskgroup []R { ... }` is an expression that spawns concurrent calls and
 returns a result slice in spawn order. Each successful `spawn` starts one
 native thread immediately; the taskgroup joins every task before it yields.
+
+WebAssembly has no threads. There, a task starts when its taskgroup or `race`
+waits for it, or when running code waits on a channel or sleeps, and it runs up
+to its end. If all started tasks wait and no other task can start, or if a `race`
+needs a switch between started tasks, the program stops with a runtime failure.
+Outside a `race`, a task that sleeps can continue later than its span, after the
+tasks that started during its sleep end.
+Socket, child process, and file lock calls return errors on that target.
+`std/sql` needs a file lock, so it opens only `:memory:` there.
 
 ```yar
 fn square(v i32) i32 {

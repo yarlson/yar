@@ -538,7 +538,9 @@ taskgroup []void {
 - `chan_send` / `chan_recv` report `error.Closed` on closed-channel failure
 - channels support `==` and `!=` identity comparison
 - each successful `spawn` starts one native OS thread immediately on Linux,
-  macOS, and Windows GNU
+  macOS, and Windows GNU; on WebAssembly a task runs up to its end when other
+  code waits, and a program that needs a switch between started tasks stops with
+  a runtime failure
 - taskgroup joins reclaim their internal handles; the last owner of a channel
   frees it and its buffered values
 - task accounting rejects overflow/underflow; runtime stdout/stderr writes are
@@ -1171,7 +1173,7 @@ yar check <path>           # type-check only; no LLVM generation or artifacts
 yar emit-ir <path>         # output LLVM IR to stdout
 ```
 
-Cross-compilation: set `YAR_OS` (linux/darwin/windows) and `YAR_ARCH` (amd64/arm64).
+Cross-compilation: set `YAR_OS` (linux/darwin/windows) and `YAR_ARCH` (amd64/arm64), or `YAR_OS=wasi YAR_ARCH=wasm` for WebAssembly (no threads, sockets, child processes, or file locks; `std/sql` opens only `:memory:`).
 
 External subprocess limits:
 - `YAR_BUILD_TIMEOUT_SECS` defaults to 30 and is one absolute deadline shared

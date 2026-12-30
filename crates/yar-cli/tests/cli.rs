@@ -910,6 +910,40 @@ fn build_rejects_cross_target_without_explicit_runtime_bundle() {
 
 #[cfg(unix)]
 #[test]
+fn build_wasi_target_links_a_self_contained_module() {
+    let dir = temp_dir("yar-cli-wasi-target");
+    fs::write(dir.join("libyar_runtime.a"), b"not a real archive").unwrap();
+    write_runtime_bundle_manifest(&dir, "wasm32-wasip1");
+    let cc = fake_cc(&dir);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_yar"))
+        .args([
+            "build",
+            fixture("testdata/hello/main.yar").to_str().unwrap(),
+        ])
+        .current_dir(&dir)
+        .env("CC", &cc)
+        .env("PATH", &dir)
+        .env("YAR_RUNTIME_BUNDLE", &dir)
+        .env("YAR_OS", "wasi")
+        .env("YAR_ARCH", "wasm")
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(dir.join("a.wasm").is_file());
+    let cc_args = fs::read_to_string(dir.join("cc-args")).unwrap();
+    for arg in ["--target=wasm32-wasip1", "-nostdlib", "-Wl,--stack-first"] {
+        assert!(cc_args.contains(arg), "cc args have no {arg}: {cc_args}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn build_windows_target_uses_gnu_triple_and_windows_link_flags() {
     let dir = temp_dir("yar-cli-windows-target");
     let archive = dir.join("libyar_runtime.a");

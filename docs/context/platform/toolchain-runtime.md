@@ -40,8 +40,8 @@
   their build phase. Timed descendants are terminated before the command returns.
 - On Windows, temporary executables produced by `Run` and `RunPath` use a
   `.exe` suffix so the OS can execute them.
-- The default output name for `build` is `a.out` on Unix and `a.exe` on
-  Windows.
+- The default output name for `build` is `a.out` on Unix, `a.exe` on Windows,
+  and `a.wasm` for WebAssembly.
 - Native build paths link the Rust runtime through a strict target bundle.
   `YAR_RUNTIME_BUNDLE` selects a directory containing `yar-runtime.toml` and one
   static archive. Otherwise the CLI discovers `runtimes/<target-triple>/` next
@@ -56,7 +56,11 @@
   `--target=<triple>` to `clang`. The generated LLVM IR also includes a
   `target triple` directive.
 - Supported targets: `darwin/amd64`, `darwin/arm64`, `linux/amd64`,
-  `linux/arm64`, `windows/amd64`.
+  `linux/arm64`, `windows/amd64`, `wasi/wasm`.
+- `wasi/wasm` maps to `wasm32-wasip1`. The linker gets `-nostdlib`, because the
+  runtime archive contains the C library of the Rust target and `_start`.
+  Pointers have 4 bytes there, and the stack has 8 MiB below the data, so an
+  overflow traps.
 - `windows/amd64` maps to `x86_64-pc-windows-gnu`, matching the Windows Rust
   release artifact and packaged `libyar_runtime.a`.
 - Host ABIs outside the exact supported little-endian Darwin and GNU triples
@@ -108,11 +112,7 @@
   independent of deadlines for subprocesses owned by the Rust CLI.
 - Concurrency uses portable Rust native threads on Linux, macOS, and Windows
   GNU. CI executes taskgroup and channel programs on Windows in addition to
-  building the target runtime bundle.
-- Conservative stack scanning on Windows records each registered thread's
-  OS-reported stack limit and walks only committed, readable regions reported
-  by `VirtualQuery`; guard and inaccessible regions are never dereferenced.
-  This runtime contract requires Windows 8 or newer.
+  building the target runtime bundle. WebAssembly runs tasks one after the other.
 
 ## Runtime Surface
 

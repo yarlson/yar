@@ -112,6 +112,11 @@
 - The portable native-thread runtime supports Linux, macOS, and Windows GNU.
   CI executes the taskgroup, channel, share-safety, filesystem, and memory
   fixtures on Windows rather than only cross-compiling them.
+- WebAssembly has no threads. `tasks.rs` queues each task there. A join, a wait on
+  a condition, or a sleep starts queued tasks on the stack of the code that waits.
+  A wait that nothing can end is a fatal error. In a `race`, the first task that
+  ends cancels the others, and a sleep that could change the order is a fatal
+  error.
 - A task owns its context block: the argument and capture values move into it,
   and the task entry consumes them. The taskgroup frees the block.
 - Task counts use checked updates; exhaustion or inconsistent decrement is a

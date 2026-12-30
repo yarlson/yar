@@ -304,6 +304,7 @@ system_libraries = ["m", "m", "dl"]
                     "synchronization",
                 ][..],
             ),
+            ("wasm32-wasip1", &[][..]),
         ] {
             let archive = bundle_dir(target).join("libyar_runtime.a");
             fs::write(&archive, b"archive").unwrap();

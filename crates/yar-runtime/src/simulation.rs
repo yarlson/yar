@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard};
 
 use crate::concurrency::{Scope, current_scope};
+use crate::tasks;
 use std::sync::Arc;
 
 struct Simulation {
@@ -89,6 +90,20 @@ pub(crate) fn enter_task(task: u64) {
     TASK.set(task);
 }
 
+#[cfg(target_family = "wasm")]
+pub(crate) fn current_task() -> u64 {
+    TASK.get()
+}
+
+/// Tells that no blocked task could go on now.
+#[cfg(target_family = "wasm")]
+pub(crate) fn none_ready() -> bool {
+    !lock()
+        .blocked
+        .values()
+        .any(|blocked| matches!(blocked, Blocked::Until(is_ready) if is_ready()))
+}
+
 /// The effects of the task must be visible before this call.
 pub(crate) fn end_task() {
     let mut simulation = lock();
@@ -160,8 +175,6 @@ pub(crate) fn sleep(nanoseconds: i64) -> Slept {
                 Slept::Done
             };
         }
-        simulation = WAKEUP
-            .wait(simulation)
-            .unwrap_or_else(|err| err.into_inner());
+        simulation = tasks::wait(&WAKEUP, &SIMULATION, simulation);
     }
 }

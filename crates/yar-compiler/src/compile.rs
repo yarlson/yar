@@ -709,6 +709,31 @@ mod tests {
     }
 
     #[test]
+    fn wasm_programs_use_the_wasm_entry_symbol_and_32_bit_pointers() {
+        let entry = temp_dir("yar-rust-wasm-layout").join("main.yar");
+        std::fs::write(
+            &entry,
+            "package main\n\nstruct Item {\n    n i32\n}\n\nfn main() i32 {\n    items := map[i32]*Item{}\n    items[1] = &Item{n: 0}\n    return len(items) - 1\n}\n",
+        )
+        .unwrap();
+        let ir = |target: &str| {
+            let options = CompileOptions {
+                target_triple: Some(target.to_string()),
+                project_root: None,
+            };
+            let (unit, diagnostics) = compile_path(&entry, &options).unwrap();
+            assert_eq!(diagnostics, Vec::new());
+            unit.unwrap().ir
+        };
+
+        let wasm = ir("wasm32-wasip1");
+        assert!(wasm.contains("define i32 @__main_argc_argv(i32 %argc, ptr %argv)"));
+        assert!(!wasm.contains("define i32 @main("));
+        assert!(wasm.contains("@yar_map_new(i32 1, i32 4, i32 4,"));
+        assert!(ir("x86_64-unknown-linux-gnu").contains("@yar_map_new(i32 1, i32 4, i32 8,"));
+    }
+
+    #[test]
     fn compile_options_select_an_explicit_project_root() {
         let root = temp_dir("yar-rust-explicit-project-root");
         let inner = root.join("inner");

@@ -441,7 +441,9 @@ fn interruptible<T: Send + 'static>(
     deadline: Option<Instant>,
     operation: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> Option<io::Result<T>> {
-    if deadline.is_none() && super::concurrency::current_scope().is_none() {
+    if cfg!(target_family = "wasm")
+        || deadline.is_none() && super::concurrency::current_scope().is_none()
+    {
         return Some(operation());
     }
     let (sender, receiver) = mpsc::sync_channel(1);
@@ -603,6 +605,8 @@ fn write_out_i64(out: *mut i64, value: i64) {
 
 fn status_from_io(err: io::Error) -> i32 {
     match err.kind() {
+        // WASI has no sockets, whatever the arguments are.
+        io::ErrorKind::Unsupported if cfg!(target_family = "wasm") => NET_IO,
         io::ErrorKind::ConnectionRefused => NET_REFUSED,
         io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => NET_TIMEOUT,
         io::ErrorKind::AddrInUse => NET_ADDR_IN_USE,

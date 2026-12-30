@@ -34,7 +34,6 @@ These are possible directions, not commitments:
 - additional standard-library capabilities driven by real compiler or tooling
   pressure;
 - shared ownership for graphs, if programs show that indexes are not enough;
-- a WebAssembly target;
 - formatting and renaming in the language server;
 - more derives, such as command-line arguments;
 - carefully scoped diagnostics and developer-experience improvements.

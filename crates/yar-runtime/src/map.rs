@@ -8,7 +8,7 @@ const LOAD_NUM: i64 = 3;
 const LOAD_DEN: i64 = 4;
 
 const KEY_STR: i32 = 3;
-const SLOT_ALIGN: i32 = size_of::<usize>() as i32;
+const SLOT_ALIGN: i32 = align_of::<i64>() as i32;
 
 #[repr(C)]
 struct RuntimeMap {

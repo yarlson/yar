@@ -80,3 +80,4 @@ their status does not prove implementation.
 | 0046 | [TLS Server](proposals/0046-tls-server.md) | accepted | implemented |
 | 0047 | [HTTP Derive](proposals/0047-http-derive.md) | accepted | implemented |
 | 0048 | [Bit Operators](proposals/0048-bit-operators.md) | accepted | implemented |
+| 0049 | [WebAssembly Target](proposals/0049-webassembly-target.md) | accepted | implemented |

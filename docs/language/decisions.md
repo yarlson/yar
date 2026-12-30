@@ -593,6 +593,17 @@ error and never stops a thread. Race losers are always joined.
 
 ---
 
+### WebAssembly runs tasks one after the other
+
+Status: accepted
+
+The target has no threads. A task runs up to its end when other code waits. A
+channel wait that nothing can end, or a `race` that needs a switch between started
+tasks, stops with a runtime failure, because a wrong winner or a silent hang is
+harder to find. Outside a `race`, sleeps do not order the effects of tasks.
+
+---
+
 ## Rejected
 
 ### `try` / `catch` style default error model

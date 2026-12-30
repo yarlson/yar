@@ -168,8 +168,13 @@ pub(crate) fn temp_dir(prefix: YarStr, out: *mut YarStr) -> i32 {
         return FS_INVALID_PATH;
     }
 
-    let base = std::env::temp_dir();
-    let pid = std::process::id();
+    // Both standard functions panic on WASI.
+    let (base, pid) = if cfg!(target_family = "wasm") {
+        let base = std::env::var_os("TMPDIR").map_or_else(|| "/tmp".into(), PathBuf::from);
+        (base, 0)
+    } else {
+        (std::env::temp_dir(), std::process::id())
+    };
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
