@@ -297,7 +297,7 @@ PASS: keeps every name intact (cached)
 | Tool | What you get |
 | --- | --- |
 | `yar lsp` | Errors while you type, hover text, definitions, references, and completion, in any editor with language server support. It is part of `yar`. |
-| [JetBrains plugin](https://github.com/yarlson/yar-plugin) | Highlighting, completion, navigation, rename, formatting, and run buttons for IntelliJ IDEA. |
+| [JetBrains plugin](https://github.com/yarlson/yar-jetbrains) | Highlighting, completion, navigation, rename, formatting, and run buttons for IntelliJ IDEA. |
 | [Tree-sitter grammar](https://github.com/yarlson/tree-sitter-yar) | Highlighting, folding, and indentation for Neovim, and a parser for other tools. |
 
 See [Editors](docs/cli.md#editors) for the setup. The JetBrains plugin is not in

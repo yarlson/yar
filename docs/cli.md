@@ -104,12 +104,12 @@ the setup for `lazy.nvim`.
 
 ### JetBrains
 
-The [JetBrains plugin](https://github.com/yarlson/yar-plugin) works in IntelliJ
+The [JetBrains plugin](https://github.com/yarlson/yar-jetbrains) works in IntelliJ
 IDEA 2024.3 or later. It is not in the Marketplace yet. Build it with JDK 25:
 
 ```bash
-git clone https://github.com/yarlson/yar-plugin.git
-cd yar-plugin
+git clone https://github.com/yarlson/yar-jetbrains.git
+cd yar-jetbrains
 ./gradlew buildPlugin
 ```
 
