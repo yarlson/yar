@@ -1,8 +1,8 @@
 # The standard library
 
-The standard library is part of the compiler, so there is nothing to install. It
-is written in Yar, and only the packages that you import go into your program.
-Import a package with the prefix `std/`:
+The standard library comes with the compiler, so there's nothing to install. It's written
+in Yar, and only the packages you import end up in your program. Import a package with
+the prefix `std/`:
 
 ```
 import "std/strings"
@@ -13,12 +13,13 @@ fn main() i32 {
 }
 ```
 
-`yar docs std/strings` prints one section of this page. Take every name and
-signature from here; do not guess one from another language.
+`yar docs std/strings` prints one section of this page. Take every name and signature
+from here, and don't guess one from another language.
 
-In the lists on this page, `!T` means that a call can fail. See
-[Errors](YAR.md#errors). Error names belong to the package, such as
-`fs.NotFound`, and `error.Closed` is shared by all packages.
+In the lists on this page, `!T` means that a call can fail, as described in
+[Errors](YAR.md#errors). Each error name belongs to the package of its section, so
+`NotFound` in the section on `fs` is `fs.NotFound`. The exception is `error.Closed`,
+which all packages share.
 
 | Package | Use it for |
 | --- | --- |
@@ -84,8 +85,8 @@ utf8.is_digit(r i32) bool
 utf8.is_space(r i32) bool
 ```
 
-`decode` returns the character at a byte offset, and `width` returns its size in
-bytes. Together they read a string:
+`decode` returns the character at a byte offset, and `width` tells you how many bytes it
+takes, so together they let you go through a string character by character:
 
 ```
 import "std/utf8"
@@ -112,9 +113,9 @@ conv.itoa(n i32) str
 conv.itoa64(n i64) str
 ```
 
-`to_i32` drops the high bits of a number that does not fit. `byte_to_str` stops the
-program when the value is not from 0 to 255. For a number in text, `to_str(n)` or
-`"${n}"` is shorter than `itoa`.
+If a number doesn't fit, `to_i32` silently drops its high bits, so check the range first
+if that can happen. `byte_to_str` stops the program when the value is not between 0 and
+255. To turn a number into text, `to_str(n)` or `"${n}"` is shorter than `itoa`.
 
 ## sort
 
@@ -124,9 +125,9 @@ sort.i32s(values []i32) void
 sort.i64s(values []i64) void
 ```
 
-Each function sorts the slice in place, from small to large. Strings are compared
-by their bytes. The current algorithm is an insertion sort, so it is slow for
-large slices.
+Each function sorts the slice in place, from small to large, and strings are compared by
+their bytes. The current algorithm is an insertion sort, so it gets slow with large
+slices.
 
 ## json
 
@@ -159,7 +160,7 @@ fn main() !i32 {
 - The decoder ignores members that it does not know. A missing member is
   `NotFound`, but a missing or `null` pointer is `nil`.
 
-To work with JSON of any shape, use the value tree:
+When you don't know the shape of the JSON in advance, work with the value tree instead:
 
 ```text
 json.parse(text str) !json.Value
@@ -179,8 +180,8 @@ json.as_object(value json.Value) ![]json.Member
 
 `json.Value` is an enum with the cases `Null`, `Bool { value bool }`,
 `Number { text str }`, `String { value str }`, `Array { items []Value }`, and
-`Object { members []Member }`. A `json.Member` has the
-fields `name str` and `value json.Value`.
+`Object { members []Member }`. A `json.Member` has the fields `name str` and
+`value json.Value`.
 
 ```
 import "std/json"
@@ -220,14 +221,14 @@ Query.params() []url.Param
 - `parse_query` reads `a=1&b=2`, also from the body of a form. `+` is a space
   there, but not in `percent_decode`.
 - `get` returns the first value or `NotFound`, `values` returns all values of a
-  name, and `params` returns every pair. A `url.Param` has
-  the fields `name str` and `value str`.
+  name, and `params` returns every pair. A `url.Param` has the fields `name str` and
+  `value str`.
 - A wrong `%` sequence is `InvalidEscape`.
 
 ## cli
 
-`@derive(cli)` makes a command-line parser from a struct. The comments become the
-help text.
+`@derive(cli)` turns a struct into a command-line parser, and the comments in the struct
+become the help text.
 
 ```
 import "std/cli"
@@ -282,8 +283,9 @@ options:
   standard error and returns 2.
 - `dry_run` becomes `--dry-run`. `--` ends the options. `-5` is a value.
 
-Without the derive, describe the arguments yourself, call `parse`, and read them.
-`cli.from` takes the words of a command line, which is useful in tests.
+If you don't want to use the derive, describe the arguments yourself, call `parse`, and
+then read the values. In tests, `cli.from` is useful because it takes the words of a
+command line instead of the real ones.
 
 ```text
 cli.args() *cli.Args
@@ -319,19 +321,20 @@ fs.rename(from str, to str) !void
 fs.temp_dir(prefix str) !str
 ```
 
-- A `fs.DirEntry` has the fields `name str` and `is_dir bool`. `fs.EntryKind` is `File`, `Directory`,
-  or `Other`.
+- A `fs.DirEntry` has the fields `name str` and `is_dir bool`. `fs.EntryKind` is an enum
+  with the cases `File`, `Directory`, and `Other`.
 - `rename` replaces a file that has the new name.
 - The errors are `NotFound`, `PermissionDenied`, `AlreadyExists`, `InvalidPath`,
   `InvalidArgument`, `IO`, and `error.Closed`.
 
-**In tests**, use the service `fs.Files` instead of the functions. It has
-`read_file`, `write_file`, and `remove_all`. `fs.disk()` is the real disk, and
-`fs.memory()` is an empty one in memory. See [Services](YAR.md#services).
+**If you want to test code that uses files**, have it use the [service](YAR.md#services)
+`fs.Files` instead of the functions above. It has `read_file`, `write_file`, and
+`remove_all`. The program provides `fs.disk()`, which is the real disk, and a test
+provides `fs.memory()`, which is an empty one in memory.
 
-**To read or write a file in parts**, open it. `read` returns an empty string at
-the end of the file, and `write` returns the number of bytes that it wrote. A
-`fs.File` cannot go to another task.
+**To read or write a file in parts**, open it first. `read` returns an empty string at
+the end of the file, and `write` returns the number of bytes it wrote. You can't pass a
+`fs.File` to another task.
 
 ```text
 fs.open_read(path str) !fs.File
@@ -369,13 +372,13 @@ path.base(p str) str
 path.ext(p str) str
 ```
 
-These functions work on the text of a path and do not look at the disk. They
-accept `\` and always return `/`.
+These functions only work on the text of a path and never look at the disk. They accept
+`\` as a separator but always return `/`.
 
 ## io
 
-Interfaces for anything that you can read from or write to, such as `fs.File` and
-`net.Conn`:
+This package has interfaces for anything you can read from or write to, such as
+`fs.File` and `net.Conn`:
 
 | Interface | Methods |
 | --- | --- |
@@ -390,10 +393,10 @@ io.read_all(src io.Reader, chunk_size i32, max_bytes i32) !str
 io.close_quiet(c io.Closer) void
 ```
 
-`read_all` returns `LimitExceeded` when there are more than `max_bytes`. `copy`
-returns `IO` when the writer takes only a part. A size that is not positive is
-`InvalidArgument`. Errors from the reader and the
-writer reach you unchanged. `close_quiet` ignores the error of `close`.
+`read_all` returns `LimitExceeded` if there are more than `max_bytes`, and `copy` returns
+`IO` if the writer accepts only part of the data. A size that isn't positive is
+`InvalidArgument`. Errors from the reader and the writer reach you unchanged.
+`close_quiet` closes something and ignores any error.
 
 ## stdio
 
@@ -401,7 +404,7 @@ writer reach you unchanged. `close_quiet` ignores the error of `close`.
 stdio.eprint(msg str) void
 ```
 
-Writes to standard error. For standard output, use the builtin `print`.
+`eprint` writes to standard error. For standard output, use the builtin `print`.
 
 ## env
 
@@ -409,7 +412,7 @@ Writes to standard error. For standard output, use the builtin `print`.
 env.lookup(name str) !str
 ```
 
-Returns `NotFound` when the variable is not set. The other errors are
+`lookup` returns `NotFound` when the variable isn't set. Its other errors are
 `InvalidArgument`, `PermissionDenied`, and `IO`.
 
 ## process
@@ -435,8 +438,8 @@ process.cancel(value process.Cancellation) void
 ```
 
 - `run` collects the output. A `process.Result` has the fields
-  `exit_code i32`, `stdout str`, and `stderr str`. `run_inherit` lets the program use your input and output, and returns
-  the exit code.
+  `exit_code i32`, `stdout str`, and `stderr str`. `run_inherit` lets the program use
+  your input and output, and returns only the exit code.
 - An exit code other than 0 is a result, not an error.
 - The time limit is at least 1 millisecond and at most 24 hours. Each output
   limit is at most 64 MiB.
@@ -448,9 +451,9 @@ process.cancel(value process.Cancellation) void
 
 ## time
 
-Three types keep different things apart: a `time.Timestamp` is a moment in the
-world, a `time.Instant` measures inside one process, and a `time.Duration` is a
-length of time.
+There are three types for time. A `time.Timestamp` is a point in real time, such as a
+date in a log. A `time.Instant` only makes sense inside one process and is what you use
+to measure how long something takes. A `time.Duration` is a length of time.
 
 ```
 import "std/time"
@@ -499,8 +502,8 @@ time.parse_rfc3339(value str) !time.Timestamp
 - A timestamp counts nanoseconds, so it reaches from about 1677 to 2262. A result
   outside a range is `Overflow`.
 - A `time.Date` has `year`, `month`, `day`, `hour`, `minute`, `second`,
-  `nanosecond`, and `weekday`, all `i32`. `weekday` is 0 on Sunday. It is always UTC. There are
-  no other time zones.
+  `nanosecond`, and `weekday`, all `i32`. `weekday` is 0 on Sunday. Dates are always in
+  UTC, because there are no other time zones.
 - `from_utc` and `parse_rfc3339` are strict and do not correct wrong dates. Wrong
   text is `InvalidFormat`, for example a small `t` or `z`, or the offset `-00:00`.
 - A sleep in a canceled task returns `Canceled`. A negative sleep is
@@ -508,9 +511,9 @@ time.parse_rfc3339(value str) !time.Timestamp
 
 ### Time in tests
 
-`time.Clock` is a [service](YAR.md#services) with `now` and `sleep`.
-`time.system_clock()` is the real clock. `time.simulated_clock(start)` is a clock
-for tests, in which an hour takes no time:
+`time.Clock` is a [service](YAR.md#services) with `now` and `sleep`. A program provides
+`time.system_clock()`, which is the real clock, while a test can provide
+`time.simulated_clock(start)`, where an hour passes in no time:
 
 ```
 import "std/time"
@@ -545,15 +548,15 @@ test "gives up after an hour" {
 }
 ```
 
-Simulated time moves only when all tasks wait for a channel, a group, a race, or a
-simulated sleep. Then it jumps to the earliest sleep and wakes that task. Tasks
-with the same wake time wake in the order in which they were started, so the
-result is always the same. Real work, such as a network call, holds the clock
-until it is done. All simulated clocks in a process move together.
+Simulated time moves only when every task is waiting for a channel, a group, a race, or a
+simulated sleep. It then jumps ahead to the earliest sleep and wakes that task. If
+several tasks wake at the same time, they do so in the order in which they were started,
+so the result is always the same. While a task does real work, such as a network call,
+the clock stands still. All simulated clocks in a process move together.
 
 ## http
 
-An HTTP/1.1 server and client, with TLS.
+This package has an HTTP/1.1 server, a router, and a client, all with TLS.
 
 ### Server
 
@@ -582,9 +585,9 @@ fn get_user(request http.Request) !http.Response {
 }
 ```
 
-This server answers one request at a time. To answer several, start tasks that
-each call `accept` on the same server. [`examples/todo_api`](../examples/todo_api/)
-does this. Each task needs its own router.
+This server answers one request at a time. To answer several at once, start a few tasks
+that each call `accept` on the same server and have their own router, as
+[`examples/todo_api`](../examples/todo_api/) does.
 
 ```text
 http.listen(addr net.Addr, limits http.Limits) !http.Server
@@ -623,8 +626,9 @@ fn https_server() !http.Server {
 }
 ```
 
-Call it again to renew the certificate while the server runs. A slow handshake
-does not block `accept`. A failed one is `net.TLSFailure`.
+You can call it again later to renew the certificate while the server is running. A
+client with a slow handshake doesn't block `accept`, and a failed handshake is
+`net.TLSFailure`.
 
 ### Requests and responses
 
@@ -633,9 +637,9 @@ http.Request   method str, target str, headers []http.Header, body str, path_val
 http.Header    name str, value str
 ```
 
-All fields are public, so a test can write a request without a network. A slice
-that you omit is empty. `path_values` is a slice and not a map; a router fills it,
-and `path_value` reads it.
+All fields are public, so a test can create a request without a network, and any slice
+you leave out is empty. Note that `path_values` is a slice, not a map. The router fills it
+in, and you read it with `path_value`.
 
 ```text
 Request.path() str
@@ -658,7 +662,8 @@ Response.header(name str) !str
   response and return it.
 - You cannot set the headers that control the connection, such as
   `Content-Length`.
-- A handler is an ordinary function, so a test can call it without a network.
+
+A handler is an ordinary function, so a test can call it directly:
 
 ```
 package main
@@ -791,8 +796,8 @@ Client.with_header(name str, value str) !http.Client
 Client.with_limits(limits http.Limits) http.Client
 ```
 
-The package exports a few more names, such as `http.Call`, for the code that the
-derive writes. Do not use them directly.
+The package also exports a few names, such as `http.Call`, that exist only for the code
+the derive writes, so don't use them directly.
 
 ### Errors and limits
 
@@ -803,11 +808,12 @@ The errors are `BadRequest`, `BodyTooLarge`, `ExpectationFailed`,
 `UnsupportedTransferEncoding`, and `URITooLong`. Errors from `net` and from your
 handler reach you unchanged.
 
-There is no keep-alive, HTTP/2, compression, WebSocket, or streaming of bodies.
+The package doesn't support keep-alive, HTTP/2, compression, WebSocket, or streaming of
+bodies.
 
 ## net
 
-TCP connections, with TLS 1.3.
+This package has TCP connections, with TLS 1.3 if you want it.
 
 ```text
 net.listen_stream(host str, port i32) !net.Listener
@@ -833,11 +839,10 @@ Conn.set_read_deadline_after(millis i32) !void
 Conn.set_write_deadline_after(millis i32) !void
 ```
 
-- A `net.Addr` has the fields `host str` and `port i32`. An empty host listens on every IPv4
-  address.
+- A `net.Addr` has the fields `host str` and `port i32`. An empty host listens on every
+  IPv4 address.
 - `read` takes 1 byte to 64 MiB at a time, and returns an empty string only at the
-  end of the data. `write` can write
-  less than you ask for and returns the count.
+  end of the data. `write` can write less than you ask for, and returns the count.
 - `shutdown_write` tells the other side that you are done, and you can still read.
 - `set_read_deadline` limits each read. `set_read_deadline_after` sets one end
   time for all reads from now on. Zero in the first form removes the limit. The
@@ -845,11 +850,11 @@ Conn.set_write_deadline_after(millis i32) !void
 - Tasks can share a connection or a listener. One can read while another writes.
   When a task closes it, a waiting call in another task returns `error.Closed`.
 
-**TLS.** `start_tls` turns a client connection into an encrypted one; use only
-the result after that. It needs a valid certificate for `server_name`.
-`use_certificate` does the same for a listener. It takes the PEM text of the
-certificate chain and of the private key, and the handshake runs in the first
-`read` or `write`. TLS does not work on Windows yet.
+**TLS.** On a client, `start_tls` turns a connection into an encrypted one, and from then
+on you use only the connection it returns. The server has to have a valid certificate for
+`server_name`. On a listener, `use_certificate` turns on TLS for the connections it
+accepts. It takes the PEM text of the certificate chain and of the private key, and the
+handshake happens during the first `read` or `write`. TLS doesn't work on Windows yet.
 
 The errors are `ConnectionRefused`, `ConnectionReset`, `AddrInUse`, `Timeout`,
 `NotFound` for an unknown host, `PermissionDenied`, `InvalidArgument`,
@@ -858,7 +863,8 @@ The errors are `ConnectionRefused`, `ConnectionReset`, `AddrInUse`, `Timeout`,
 
 ## sql
 
-An SQL database in one file. It runs in your program, so there is no server.
+This is an SQL database that keeps everything in one file. It runs inside your program,
+so there's no server to set up.
 
 ```
 import "std/sql"
@@ -903,7 +909,8 @@ Database.close() !void
   or `NoRows`.
 - `message` explains the last error, for example `not unique: todos (title)`.
 
-**Values.** Always pass values as parameters, never inside the SQL text:
+**Values.** Always pass values as parameters, and never put them into the SQL text
+yourself:
 
 ```text
 sql.text(value str) sql.Value
@@ -916,9 +923,10 @@ sql.decimal(value str) sql.Value
 `Decimal { text str }`, `Text { value str }`, `Boolean { value bool }`, and
 `Blob { bytes str }`. For NULL, pass `sql.Value.Null`.
 
-**Rows.** `@derive(sql)` writes `todo_from_row(row sql.Row) !Todo`, which reads the
-column with the name of each field. A field is a `str`, `i32`, `i64`, or `bool`,
-or a pointer to one, which is `nil` for NULL. To read a row yourself:
+**Rows.** `@derive(sql)` writes a function `todo_from_row(row sql.Row) !Todo`, which fills
+each field from the column with the same name. A field can be a `str`, `i32`, `i64`, or
+`bool`, or a pointer to one of these, which is `nil` for NULL. You can also read a row
+yourself:
 
 ```text
 Row.columns() []str
@@ -930,9 +938,9 @@ Row.as_i32(name str) !i32
 Row.as_bool(name str) !bool
 ```
 
-**Transactions.** The changes stay when the function succeeds. They are undone
-when it returns an error or its task is canceled. Use the database that the
-function receives:
+**Transactions.** If the function you pass succeeds, its changes are kept. If it returns
+an error or its task is canceled, they're all undone. Inside the function, use the
+database it receives, not the outer one:
 
 ```
 import "std/sql"
@@ -946,9 +954,9 @@ fn move_five(db sql.Database) !void {
 }
 ```
 
-Tasks can share a database, and several processes can open the same file.
-Statements run one after the other. While a transaction is open, other statements
-wait, and return `Busy` after about 5 seconds.
+Tasks can share a database, and several processes can open the same file, but statements
+run one after the other. While a transaction is open, other statements wait for it, and
+return `Busy` after about 5 seconds.
 
 ### The SQL that it understands
 
@@ -972,10 +980,10 @@ wait, and return `Busy` after about 5 seconds.
   `now`, `nullif`, `replace`, `round`, `substr`, `trim`, `typeof`, and `upper`.
 - **Aggregates:** `avg`, `count`, `max`, `min`, `string_agg`, and `sum`.
 
-Types are strict. A comparison of two types, or a value of the wrong type for a
-column, is `TypeMismatch`. A condition must be a boolean. Decimals are exact, with
-at most 18 digits, and a result that does not fit is `OutOfRange`. Names and
-`like` ignore the case of ASCII letters.
+Types are strict: comparing two different types, or storing a value of the wrong type in
+a column, is `TypeMismatch`, and a condition has to be a boolean. Decimals are exact and
+have at most 18 digits, and a result that doesn't fit is `OutOfRange`. Names and `like`
+ignore the case of ASCII letters.
 
 ### Limits
 
@@ -988,13 +996,13 @@ at most 18 digits, and a result that does not fit is `OutOfRange`. Names and
 
 ## crypto
 
-The cryptography behind TLS, written in Yar.
+This is the cryptography behind Yar's TLS, and it's written in Yar too.
 
 > [!WARNING]
-> No expert has audited this package or the TLS that uses it. Do not trust it with
-> data that matters.
+> No expert has audited this package or the TLS that uses it, so don't trust it with data
+> that matters.
 
-All values are bytes in a `str`, not hexadecimal text.
+All keys, hashes, and other values are raw bytes in a `str`, not hexadecimal text.
 
 ```text
 crypto.random(count i32) !str
@@ -1033,10 +1041,10 @@ crypto.verify_server(chain []crypto.Certificate, roots []crypto.Certificate, nam
 ## testing
 
 Most tests need only `test` and `assert`, which are part of
-[the language](YAR.md#tests). This package has what remains.
+[the language](YAR.md#tests). This package covers the rest.
 
-**Generated values.** In a property test, `*testing.Gen` makes values in a range
-that you choose. The name labels the value in the report.
+**Generated values.** In a property test, `*testing.Gen` makes values in a range that you
+choose. The name you give a value is how the report refers to it.
 
 ```
 import "std/testing"
@@ -1061,8 +1069,9 @@ Gen.any_strs(name str) []str
 
 Both ends of a range are included.
 
-**Assertions** for [test functions](YAR.md#test-functions). They record a failure
-and continue. `V` is any type that supports `==` and `to_str`.
+**Assertions.** These are for [test functions](YAR.md#test-functions). Unlike `assert`,
+they record a failure and let the test continue. `V` can be any type that supports `==`
+and `to_str`.
 
 ```text
 testing.equal[V](t *testing.T, got V, want V) void
@@ -1081,9 +1090,9 @@ A message from `log` is shown only when the test fails.
 
 ## verify
 
-A property test tries some inputs. `verify` tries every state that a small model
-can reach, so nothing is left out. Use it for a design such as a lock, a queue, or
-a protocol.
+A property test tries a sample of inputs, while `verify` tries every state that a small
+model can reach, so nothing is left out. It's a good fit for checking the design of
+something like a lock, a queue, or a protocol.
 
 ```
 import "std/verify"
@@ -1112,9 +1121,9 @@ test "the light never breaks" {
 }
 ```
 
-A `verify.Model[S]` has the `start` states, a function `next` with the possible
-steps from a state, and a function `key` that gives equal states the same text.
-`max_states` limits the search, and is 100000 when you omit it.
+A `verify.Model[S]` has the `start` states, a function `next` that returns the possible
+steps from a state, and a function `key` that returns the same text for equal states.
+`max_states` limits the search and defaults to 100000.
 
 ```text
 verify.always[S](model verify.Model[S], holds fn(S) bool) str
@@ -1130,8 +1139,8 @@ verify.eventually[S](model verify.Model[S], goal fn(S) bool) str
 | `can_reach` | some steps lead to the goal from every state |
 | `eventually` | every sequence of steps leads to the goal |
 
-Each function returns an empty string when the property holds. Otherwise it
-returns a report with the shortest steps to the problem:
+Each function returns an empty string when the property holds. Otherwise it returns a
+report with the shortest path to the problem:
 
 ```text
 the condition is false after:
@@ -1140,7 +1149,7 @@ the condition is false after:
   0 enters: 20
 ```
 
-A search that stops at `max_states` also returns a report, because the answer is
-not known. The model is separate from your program: a pass says nothing about code
-that does not follow it. [`testdata/verify`](../testdata/verify/main.yar) has a
-complete example.
+You also get a report if the search stops at `max_states`, because then the answer isn't
+known. Keep in mind that the model is separate from your program, so a pass says nothing
+about code that doesn't follow the model. There's a complete example in
+[`testdata/verify`](../testdata/verify/main.yar).

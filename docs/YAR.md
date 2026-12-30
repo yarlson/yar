@@ -1,8 +1,7 @@
 # The Yar language
 
-This is the reference for the language that the compiler implements today. If
-this page and the compiler disagree, the compiler is right, and the page is a
-bug.
+This is the reference for the language as the compiler implements it today. If the two
+ever disagree, trust the compiler and treat it as a bug in this page.
 
 - Before you write code, read the guide: run `yar docs`, or open
   [`llms.txt`](llms.txt). It has the mistakes to avoid.
@@ -49,17 +48,17 @@ fn main() i32 {
 }
 ```
 
-A package is a directory. All its `.yar` files start with the same `package`
-line and share their declarations. A program is a package named `main` with a
-function `main` that returns `i32` or `!i32`. The number becomes the exit status.
+A package is a directory whose `.yar` files all start with the same `package` line and
+share their declarations. A program is a package named `main` that has a function `main`
+returning `i32` or `!i32`, and the number it returns becomes the exit status.
 
 At the top level, a file has imports first and then `struct`, `interface`,
 `enum`, `error`, `fn`, and `test` declarations, in any order.
 
-**Imports.** The last part of the path is the name of the package, and you
-always write it: `strings.to_upper`. There are no import aliases, so one package
-cannot import two paths with the same last part. Yar resolves a path in this
-order:
+**Imports.** The last part of the path is the name of the package, and you always write
+it in front of what you use, as in `strings.to_upper`. There are no import aliases, so
+one package can't import two paths that end with the same name. Yar looks for a path in
+this order:
 
 1. `std/...` is the standard library. Nothing can replace it.
 2. A directory of the same project.
@@ -67,7 +66,7 @@ order:
    [Dependencies](cli.md#projects-and-dependencies).
 
 **Visibility.** A declaration is private to its package unless it starts with
-`pub`. A `pub` declaration cannot show a private type in its public fields,
+`pub`. A `pub` declaration can't expose a private type through its public fields,
 parameters, or results.
 
 **Comments** start with `//` and end with the line.
@@ -89,8 +88,8 @@ fn main() i32 {
 }
 ```
 
-A variable lives until the end of its block. An inner block can declare the same
-name again, and the outer variable does not change.
+A variable lives until the end of its block. If an inner block declares the same name
+again, that creates a new variable and leaves the outer one alone.
 
 `var name T` without a value gives the zero value:
 
@@ -103,9 +102,9 @@ name again, and the outer variable does not change.
 | `chan[T]` | a closed channel |
 | array, struct | the zero value of every part |
 
-Maps, enums, function values, and errors have no zero value and need one from
-you. The same is true for a struct from another package that has private fields.
-This rule also applies to the fields that you omit from a struct literal.
+Maps, enums, function values, and errors have no zero value, so you always have to give
+them one, and the same goes for a struct from another package that has private fields.
+This also means that you can't leave out fields of these types in a struct literal.
 
 ## Basic types
 
@@ -119,8 +118,9 @@ This rule also applies to the fields that you omit from a struct literal.
 | `noreturn` | the result of a function that never returns |
 
 **Integers.** A literal such as `42` or `0xff` takes the type that its context
-needs. In `x := 42`, `x` is an `i32`, or an `i64` if the number needs one. Yar never converts between `i32` and `i64` by itself. Use `conv.to_i64`
-and `conv.to_i32` from [`std/conv`](stdlib.md#conv).
+needs. In `x := 42`, `x` is an `i32`, or an `i64` if the number is too big for that. Yar
+never converts between `i32` and `i64` on its own, so use `conv.to_i64` and `conv.to_i32`
+from [`std/conv`](stdlib.md#conv).
 
 **Characters.** `'a'` is an `i32` with the Unicode code point. The escapes are
 `\n`, `\t`, `\r`, `\0`, `\\`, and `\'`.
@@ -196,9 +196,9 @@ fn main() i32 {
 }
 ```
 
-`for` is the only loop. It has three parts, one condition, or nothing. Conditions
-are `bool`; Yar does not treat other values as true or false. For branches on an
-enum, see [`match`](#enums-and-match).
+`for` is the only kind of loop, and it takes three parts, a single condition, or nothing
+at all. A condition has to be a `bool`, because Yar doesn't treat other values as true or
+false. To branch on an enum, use [`match`](#enums-and-match).
 
 ## Functions
 
@@ -221,15 +221,16 @@ fn main() i32 {
 }
 ```
 
-Parameters and results have written types. A function returns one value or
-nothing. There are no optional or variable parameters.
+You always write the types of parameters and results. A function returns one value or
+nothing, so to return several, put them in a struct. There are no optional or variadic
+parameters.
 
-**Function values.** A function literal and the name of a function are values of
-a type such as `fn(i32) i32` or `fn(str) !i32`. Generic functions, methods,
-`main`, and functions that return `noreturn` are not values.
+**Function values.** You can use a function literal or the name of a function as a
+value, with a type such as `fn(i32) i32` or `fn(str) !i32`. This doesn't work for generic
+functions, methods, `main`, or functions that return `noreturn`.
 
-**Closures.** A function literal captures outer variables by value when it is
-created. It can read them, but it cannot assign to them or take their address.
+**Closures.** A function literal captures outer variables by value at the moment it's
+created. It can read them, but it can't assign to them or take their address.
 
 **Methods** belong to a struct of the same package:
 
@@ -254,8 +255,9 @@ fn main() i32 {
 }
 ```
 
-The receiver must match exactly. Yar does not turn a `*Counter` into a `Counter`
-for you, or the other way. An exported method starts with `pub fn (`.
+The receiver has to match exactly, because Yar doesn't turn a `*Counter` into a `Counter`
+for you, or the other way around. That's why the example writes `(*counter).label()`. An
+exported method starts with `pub fn (`.
 
 ## Structs
 
@@ -274,11 +276,11 @@ fn main() i32 {
 }
 ```
 
-Literals name their fields. A field that you omit gets its zero value.
+A struct literal names its fields, and any field you leave out gets its zero value.
 
-A field is private to the package unless it starts with `pub`. Other packages can
-use only the `pub` fields, and they cannot write a literal of a struct that has a
-private field. Give them a function that makes one:
+A field is private to its package unless it starts with `pub`. Other packages can use
+only the `pub` fields, and if a struct has any private field, they can't write a literal
+of it either, so give them a function that makes one:
 
 ```
 pub struct User {
@@ -291,7 +293,7 @@ pub fn new_user(id i32, name str) User {
 }
 ```
 
-A struct cannot contain itself. Use a pointer for a list or a tree:
+A struct can't contain itself directly, so a list or a tree needs a pointer:
 
 ```
 struct Node {
@@ -302,7 +304,7 @@ struct Node {
 
 ## Enums and match
 
-An enum is a closed set of cases. A case can carry fields.
+An enum is a closed set of cases, and each case can carry its own fields.
 
 ```
 enum Shape {
@@ -345,8 +347,8 @@ fn main() i32 {
 
 ## Interfaces
 
-An interface lists methods. A type satisfies it when it has all of them with the
-same signatures. You do not declare it.
+An interface lists methods, and any type that has all of them with the same signatures
+satisfies it. You don't have to declare that it does.
 
 ```
 interface Writer {
@@ -372,13 +374,13 @@ fn main() !i32 {
 }
 ```
 
-The receiver counts. If `write` has the receiver `*Console`, then `*Console`
-satisfies `Writer` and `Console` does not. Interface values cannot be compared,
-`nil` is not an interface value, and an interface cannot be generic.
+The receiver matters here: if `write` had the receiver `*Console`, then `*Console` would
+satisfy `Writer` but `Console` wouldn't. Interface values can't be compared, `nil` is not
+an interface value, and an interface can't be generic.
 
 ## Arrays, slices, and maps
 
-An **array** `[N]T` has a fixed size. A **slice** `[]T` grows. A **map**
+An **array** `[N]T` has a fixed size, a **slice** `[]T` can grow, and a **map**
 `map[K]V` finds values by key.
 
 ```
@@ -422,8 +424,8 @@ fn main() !i32 {
 
 ## Errors
 
-An error is a value. There are no exceptions, so you see every place where a
-function can stop early.
+Errors are ordinary values. There are no exceptions, so you can see every place where a
+function might stop early.
 
 ```
 error DivideByZero
@@ -452,18 +454,18 @@ fn main() i32 {
 }
 ```
 
-**Declare** an error with `error Name`. Your package writes it as `error.Name`.
-With `pub error Name`, other packages write `yourpackage.Name`. Two packages can
-use the same name, and the errors stay different. Every package also has
-`error.MissingKey`, from maps, and `error.Closed`, from channels, files, and
-connections.
+**Declare** an error with `error Name`, and refer to it in the same package as
+`error.Name`. If you declare it with `pub error Name`, other packages can use it as
+`yourpackage.Name`. When two packages declare the same name, the errors are still
+different. Two errors exist everywhere without a declaration: `error.MissingKey`, which
+comes from maps, and `error.Closed`, which comes from channels, files, and connections.
 
-**Return** one from a function whose result is `!T` or `error`. `!T` is a `T` or
-an error, and `!void` is an error or nothing. In a `!void` function, a bare
-`return` means success.
+**Return** an error from a function whose result is `!T` or `error`. `!T` means either a
+`T` or an error, and `!void` means either nothing or an error, so in a `!void` function a
+bare `return` means success.
 
-**Handle** a call that can fail in one of three ways. The compiler rejects a call
-that you ignore.
+**Handle** a call that can fail in one of these three ways. If you ignore the error, the
+program doesn't compile.
 
 | Form | Meaning |
 | --- | --- |
@@ -471,17 +473,18 @@ that you ignore.
 | `f() or \|err\| { ... }` | On an error, run the block. |
 | `return f()` | Give the caller whatever `f` returns. |
 
-If the call has a value, the `or` block must leave: with `return`, `break`,
-`continue`, or a function such as `panic`.
+If the call gives you a value, the `or` block has to leave, with `return`, `break`,
+`continue`, or a function such as `panic`, because otherwise there would be no value to
+continue with.
 
-`${err}` and `to_str(err)` give text such as `error.DivideByZero`. An error that
-leaves `main` prints `unhandled error: DivideByZero`, and the exit status is 1.
+`${err}` and `to_str(err)` give you text such as `error.DivideByZero`. If an error leaves
+`main`, the program prints `unhandled error: DivideByZero` and exits with status 1.
 
 ## Ownership
 
-Yar has no garbage collector and no `free`. Every value has one owner, and the
-compiler frees the value when the owner ends. A program that could use freed
-memory does not compile.
+Yar has no garbage collector, and you never call `free`. Instead, every value has one
+owner and is freed when that owner goes away. The compiler keeps track of this, so a
+program that could use freed memory doesn't compile.
 
 ### Copy or move
 
@@ -502,13 +505,14 @@ fn main() i32 {
 }
 ```
 
-`clone(value)` makes an independent copy of anything: `team := clone(names)`.
+When you do need two, `clone(value)` makes an independent copy of anything:
+`team := clone(names)`.
 
 ### Parameters
 
-A parameter borrows. The function can read the value, and can change what a slice,
-map, or pointer refers to, but the caller keeps it. A parameter with `move` takes
-the value.
+A parameter borrows its value. The function can read it, and can change what a slice,
+map, or pointer refers to, but the value still belongs to the caller. If the function
+needs to keep the value, mark the parameter with `move`, and it takes ownership.
 
 ```
 struct Team {
@@ -540,7 +544,8 @@ fn new_team(move members []str) Team {     // takes
 
 ### Views
 
-A name for a part of another value is a view. The owner keeps the value.
+When you give a name to a part of another value, that name is a view. It doesn't own
+anything; the value still belongs to its owner.
 
 ```
 struct Team {
@@ -569,11 +574,11 @@ fn main() i32 {
 
 ### When values are freed
 
-A value is freed when its block ends, also when `return`, `break`, `continue`, or
-`?` leaves the block, or when an assignment replaces it.
+A value is freed when an assignment replaces it or when its block ends, no matter whether
+the block ends normally or through `return`, `break`, `continue`, or `?`.
 
-Run a test suite with `YAR_MEMORY_CHECK=1` to stop on a leak or a double free.
-This mode keeps freed memory, so do not use it in production.
+If you set `YAR_MEMORY_CHECK=1` while running tests, the program stops on a leak or a
+double free. This mode holds on to freed memory, so don't use it in production.
 
 ## Pointers
 
@@ -630,18 +635,19 @@ fn main() i32 {
 }
 ```
 
-Structs and functions can have type parameters. You always write the type
-arguments; the compiler does not guess them. There are no constraints: the
-compiler makes one copy of the code for each set of types and checks that copy.
-So code that nothing uses is not fully checked.
+Structs and functions can have type parameters. The compiler never infers type arguments,
+so you always write them. There are no constraints either: the compiler makes a copy of
+the code for each set of types and checks that copy, which means that generic code nobody
+uses isn't fully checked.
 
-Enums, interfaces, and methods cannot have type parameters, so you cannot write a
-method for every `Pair[A, B]`. Write a function instead.
+Enums, interfaces, and methods can't have type parameters. If you want something like a
+method for every `Pair[A, B]`, write a function instead.
 
 ## Services
 
-A function can say what it needs from the outside, such as files or a clock. The
-caller supplies it with `provide`.
+A function can declare what it needs from the outside world, such as files or a clock,
+and its caller supplies that with `provide`. This lets a test hand the same function
+files in memory instead of the real disk.
 
 ```
 import "std/fs"
@@ -685,8 +691,8 @@ test "greets by name" {
 
 ### Taskgroups
 
-A `taskgroup` starts tasks, waits for all of them, and gives their results in the
-order of the `spawn` lines.
+A `taskgroup` starts tasks, waits for all of them to finish, and gives you their results
+in the order in which you spawned them.
 
 ```
 fn square(value i32) i32 {
@@ -720,7 +726,7 @@ fn main() i32 {
 
 ### Race
 
-A `race` gives the result of the first task that finishes, and cancels the rest.
+A `race` gives you the result of whichever task finishes first and cancels the rest.
 
 ```
 import "std/time"
@@ -758,7 +764,8 @@ fn main() !i32 {
 
 ### Channels
 
-A channel moves values between tasks. It holds a fixed number of them.
+A channel moves values from one task to another and can hold a fixed number of them while
+they wait.
 
 ```
 fn produce(jobs chan[i32]) i32 {
@@ -801,14 +808,15 @@ fn main() i32 {
 
 ### WebAssembly
 
-WebAssembly has no threads, so tasks take turns. A task starts when its group or
-`race` waits, or when running code waits on a channel or sleeps, and it then runs
-to its end. A program that needs to switch between two started tasks stops with
-an error.
+WebAssembly has no threads, so tasks take turns there. A task starts when its group or
+`race` waits, or when the code that's running waits on a channel or sleeps, and from then
+on it runs to its end. If a program would have to switch between two tasks that have both
+started, it stops with an error.
 
 ## Derives
 
-`@derive(...)` writes code for a type. It can be before a struct or an interface.
+`@derive(...)` in front of a struct or an interface makes the compiler write code for that
+type.
 
 | Derive | Before | Writes |
 | --- | --- | --- |
@@ -817,13 +825,13 @@ an error.
 | [`@derive(cli)`](stdlib.md#cli) | a struct | a command-line parser with help |
 | [`@derive(http)`](stdlib.md#http-apis) | an interface | an HTTP server and its client |
 
-The file must import the package that the derive uses. You cannot define your own
-derives.
+The file has to import the package that the derive belongs to, such as `std/json`. You
+can't define your own derives.
 
 ## Tests
 
-A `test` block sits next to the code that it tests. `yar test` runs it, and it is
-not part of a build.
+A `test` block goes in the same file as the code it tests. `yar test` runs it, and
+normal builds leave it out.
 
 ```
 fn page_count(rows i32) i32 {
@@ -844,8 +852,8 @@ test "a full page" {
 
 ### Property tests
 
-A test with parameters runs 200 times with generated values. When it fails, Yar
-looks for a smaller input that also fails, and shows that one.
+A test with parameters runs 200 times with generated values. If one of them makes it
+fail, Yar looks for a smaller input that fails too, and shows you that one.
 
 ```
 test "every row has a page" (seed i32) {
@@ -854,7 +862,7 @@ test "every row has a page" (seed i32) {
 }
 ```
 
-With the wrong `rows / 25` in `page_count`, the report is:
+If `page_count` had the common mistake `rows / 25`, the report would be:
 
 ```
 FAIL: every row has a page
@@ -865,18 +873,19 @@ FAIL: every row has a page
       right: 1
 ```
 
-A parameter is a `bool`, `i32`, `i64`, `str`, `[]i32`, `[]i64`, `[]str`, or a
-`*testing.Gen`, which makes values in a [range](stdlib.md#testing) that you
-choose. The values are the same in every run of the same program.
+A parameter can be a `bool`, `i32`, `i64`, `str`, `[]i32`, `[]i64`, or `[]str`. It can
+also be a `*testing.Gen`, which makes values in a [range](stdlib.md#testing) that you
+choose. The generated values are the same every time you run the same program, so a
+failure is easy to repeat.
 
-To check every state of a small model instead of some inputs, use
+If you'd rather check every state of a small model than a sample of inputs, use
 [`std/verify`](stdlib.md#verify).
 
 ### Test functions
 
-A file whose name ends in `_test.yar` is compiled only for tests. In it, each
-function whose name starts with `test_` is a test. It takes one `*testing.T` and
-returns `void`:
+You can also put tests in a separate file whose name ends in `_test.yar`, which is
+compiled only for tests. Every function in it whose name starts with `test_` is a test,
+and it takes one `*testing.T` and returns `void`:
 
 ```
 import "std/testing"
@@ -904,7 +913,7 @@ fn test_page_count(t *testing.T) void {
 | `chan_recv(c chan[T]) !T` | Receive a value. |
 | `chan_close(c chan[T]) void` | Close the channel. |
 
-A string builder is faster than many `+` in a loop:
+When you build a long string in a loop, a string builder is faster than `+`:
 
 ```
 fn main() i32 {
@@ -917,16 +926,16 @@ fn main() i32 {
 }
 ```
 
-`sb_new()` returns a handle of type `i64`. `sb_write(handle, text)` adds text.
-`sb_finish(handle)` returns the text and frees the builder. `sb_discard(handle)`
-frees it without the text, and `sb_string(handle)` returns the text and empties
-the builder so that you can use it again. The compiler does not free a builder
-for you.
+`sb_new()` returns a handle of type `i64`, and `sb_write(handle, text)` adds text to it.
+At the end, `sb_finish(handle)` returns the text and frees the builder, or
+`sb_discard(handle)` frees it if you don't need the text. To use the same builder again,
+call `sb_string(handle)`, which returns the text and empties the builder. Unlike other
+values, a builder is not freed for you, so always finish or discard it.
 
 ## When a program stops
 
-Some mistakes are not errors that a program can handle. They print
-a message to standard error and end the program with status 1:
+Some mistakes aren't errors that a program can handle. When one of these happens, the
+program prints a message to standard error and exits with status 1:
 
 - an index or a slice range outside the value
 - the use of a `nil` pointer or a nil interface
@@ -935,10 +944,9 @@ a message to standard error and end the program with status 1:
 - a string builder that was already freed
 - no memory left
 
-`panic("...")` ends the program too, with your text.
+Calling `panic("...")` ends the program in the same way, with your own message.
 
 ## What Yar does not have
 
-Exceptions, a garbage collector, macros, operator overloading, implicit
-conversions, import aliases, floating-point numbers, inheritance, and struct
-embedding.
+Yar has no exceptions, garbage collector, macros, operator overloading, implicit
+conversions, import aliases, floating-point numbers, inheritance, or struct embedding.

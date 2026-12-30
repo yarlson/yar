@@ -20,11 +20,11 @@ Yar needs `clang` to link programs:
 | Fedora | `sudo dnf install clang` |
 
 **From a release.** Download the archive for your platform from the
-[releases page](https://github.com/yarlson/yar/releases) and unpack it. Keep the
-`runtimes` directory next to the `yar` program, because Yar links it into your
-programs. Then add the directory to your `PATH`.
+[releases page](https://github.com/yarlson/yar/releases), unpack it, and add the
+directory to your `PATH`. Keep the `runtimes` directory next to the `yar` program,
+because Yar links the runtime from there into the programs you build.
 
-**From source.** You need a stable Rust toolchain.
+**From source.** With a stable Rust toolchain installed:
 
 ```bash
 git clone https://github.com/yarlson/yar.git
@@ -33,24 +33,25 @@ cargo build --release -p yar-cli
 ./target/release/yar --version
 ```
 
-A program built this way finds its runtime in the source directory, so do not
-move or delete that directory.
+A `yar` built this way looks for its runtime in the source directory, so don't move or
+delete that directory afterwards.
 
-**On Windows**, Yar makes programs for `x86_64-pc-windows-gnu`. It needs a `clang`
-that can link for that target, with the MinGW-w64 libraries.
+**On Windows**, Yar builds programs for `x86_64-pc-windows-gnu`, so it needs a `clang`
+that can link for that target, along with the MinGW-w64 libraries.
 
 ### LLVM
 
-If Yar finds an LLVM library of version 18 or newer, it makes the machine code
-itself, and `clang` only links. This is a little faster and gives the same
-program. On macOS it is the `llvm` package of Homebrew. On Linux it usually comes
-with `clang`. Without the library, and on Windows, `clang` does all the work.
+If Yar finds an LLVM library, version 18 or newer, it generates the machine code itself
+and uses `clang` only to link, which makes builds a little faster. On macOS, the library
+comes with Homebrew's `llvm` package, and on Linux it's usually installed along with
+`clang`. You don't have to have it: without the library, and always on Windows, `clang`
+does all the work.
 
 ## Agents
 
-Yar expects that a coding agent writes the code. The docs for one version of Yar
-are inside that version of `yar`, so an agent always reads the ones that fit the
-compiler:
+Yar assumes that a coding agent will write most of the code. Since no model has learned
+Yar, each version of `yar` contains its own documentation, so what an agent reads always
+matches the compiler it's using:
 
 ```bash
 yar docs                              # the guide, and the list of topics
@@ -70,17 +71,18 @@ prints the list and exits with status 2.
 | `.agents/skills/yar/SKILL.md` | Codex and other agents that use this directory |
 | `.claude/skills/yar/SKILL.md` | Claude Code |
 
-They contain no language rules, so they stay correct when you install another
-version of Yar. Commit them. Yar never changes a file that exists. If a project
-has its own `AGENTS.md`, add this line to it:
+Commit these files. They contain no language rules, only the instruction to run
+`yar docs`, so they stay correct when you upgrade Yar. Yar never changes a file that
+already exists, so if your project has its own `AGENTS.md`, add this line to it
+yourself:
 
 ```text
 Before you read or write a .yar file, run `yar docs`.
 ```
 
-To add only the skill to a project that has a `yar.toml`, run
-`npx skills add yarlson/yar`. An agent without the `yar` program can read
-[`llms.txt`](llms.txt).
+`yar init` doesn't run in a project that already has a `yar.toml`, but you can still add
+the skill there with `npx skills add yarlson/yar`. An agent that doesn't have the `yar`
+program can read [`llms.txt`](llms.txt) instead.
 
 ## Commands
 
@@ -97,8 +99,8 @@ To add only the skill to a project that has a `yar.toml`, run
 | `yar init` | Create a `yar.toml` and [files for agents](#agents) in this directory. |
 | `yar add`, `remove`, `fetch`, `lock`, `update` | Manage [dependencies](#projects-and-dependencies). |
 
-`path` is a file or a directory, and the current directory when you omit it.
-`yar <command> --help` shows the details.
+`path` can be a file or a directory, and defaults to the current directory. Run
+`yar <command> --help` for the details of a command.
 
 - `yar run` gives your program its own arguments after `--`, and exits with the
   status of your program.
@@ -108,8 +110,8 @@ To add only the skill to a project that has a `yar.toml`, run
 
 ## Tests that run again
 
-`yar test` remembers which tests passed. It skips a test when nothing that the
-test can reach has changed, and shows `PASS: name (cached)`.
+`yar test` remembers which tests passed. If nothing that a test can reach has changed
+since then, it skips the test and shows `PASS: name (cached)`.
 
 - A failed test always runs again.
 - A test always runs when it can reach the output, files, the network, the clock,
@@ -120,11 +122,10 @@ test can reach has changed, and shows `PASS: name (cached)`.
 
 ## Editors
 
-`yar lsp` is a language server. It shows errors while you type, and gives hover
-text, definitions, references, symbols, and completion. It does not format or
-rename, and it does not open the source of the standard library.
-
-Any editor that supports language servers can start it.
+`yar lsp` is a language server that works with any editor that supports the protocol. It
+shows errors while you type and provides hover text, definitions, references, symbols,
+and completion. It can't format or rename yet, and go to definition doesn't open the
+source of the standard library.
 
 ### Neovim
 
@@ -136,14 +137,15 @@ vim.lsp.config.yar = { cmd = { "yar", "lsp" }, filetypes = { "yar" } }
 vim.lsp.enable("yar")
 ```
 
-For highlighting, folding, and indentation, add the
-[Tree-sitter grammar](https://github.com/yarlson/tree-sitter-yar). Its README has
-the setup for `lazy.nvim`.
+Highlighting, folding, and indentation come from the
+[Tree-sitter grammar](https://github.com/yarlson/tree-sitter-yar), and its README
+explains how to set it up with `lazy.nvim`.
 
 ### JetBrains
 
 The [JetBrains plugin](https://github.com/yarlson/yar-jetbrains) works in IntelliJ
-IDEA 2024.3 or later. It is not in the Marketplace yet. Build it with JDK 25:
+IDEA 2024.3 or later. It isn't in the Marketplace yet, so you have to build it, and for
+that you need JDK 25:
 
 ```bash
 git clone https://github.com/yarlson/yar-jetbrains.git
@@ -151,17 +153,15 @@ cd yar-jetbrains
 ./gradlew buildPlugin
 ```
 
-Then open Settings > Plugins, choose Install Plugin from Disk, and select the
-file in `build/distributions`. The plugin finds errors with `yar check`, so `yar`
-must be on your `PATH`, or `YAR_PATH` must point to it.
+Then open **Settings > Plugins**, choose **Install Plugin from Disk**, and select the
+zip file in `build/distributions`. The plugin gets its errors from `yar check`, so
+either have `yar` on your `PATH` or point `YAR_PATH` to it.
 
 ## Projects and dependencies
 
-A project is a directory with a `yar.toml`. A program without dependencies does
-not need one.
-
-A dependency is a Git repository or a local directory. There is no central
-registry.
+A project is a directory with a `yar.toml`, though a program without dependencies can do
+without one. There's no central package registry: a dependency is either a Git repository
+or a local directory.
 
 ```bash
 yar add router https://github.com/user/router.git --tag=v1.0.0
@@ -177,8 +177,9 @@ router = { git = "https://github.com/user/router.git", tag = "v1.0.0" }
 shared = { path = "../shared" }
 ```
 
-The name on the left is the start of the import path: `import "router"`, or
-`import "router/middleware"` for a directory in it. The name `std` is taken.
+The name on the left is what you import, so here it's `import "router"`, or
+`import "router/middleware"` for a directory inside that repository. You can use any
+name except `std`.
 
 | Command | What it does |
 | --- | --- |
@@ -191,8 +192,9 @@ The name on the left is the start of the import path: `import "router"`, or
 
 ### The lock file
 
-`yar.lock` records the exact commit and a hash of every Git dependency, including
-those that your dependencies use. Commit it. After a fresh clone, run `yar fetch`.
+`yar.lock` records the exact commit and a hash of every Git dependency, including the
+ones your dependencies bring in. Commit it, so that everyone builds the same code, and
+run `yar fetch` after a fresh clone.
 
 - `yar.toml` and `yar.lock` must agree. If they do not, the build stops, and
   `yar lock` repairs it. Look at the changes, because a tag or a branch can point
@@ -216,22 +218,22 @@ those that your dependencies use. Commit it. After a fresh clone, run `yar fetch
 
 ### Which project
 
-Yar uses the nearest `yar.toml`, from the program upward. Commands for
-dependencies start from the current directory instead. `yar init` always creates
-the file in the current directory.
+Yar starts at the program you give it and goes up through the parent directories until it
+finds a `yar.toml`. The dependency commands do the same but start from the current
+directory, and `yar init` always creates the file right where you are.
 
-To choose a project yourself, put the option before the command:
+To pick a project yourself, put this option before the command:
 
 ```bash
 yar --manifest-path ../app/yar.toml test
 ```
 
-Paths on the command line stay relative to the current directory, and your program
-runs there.
+Other paths on the command line are still relative to the current directory, and that's
+also where your program runs.
 
 ## Build for another platform
 
-Set `YAR_OS` and `YAR_ARCH` together:
+To build for a platform other than your own, set `YAR_OS` and `YAR_ARCH` together:
 
 ```bash
 YAR_OS=linux YAR_ARCH=arm64 yar build -o app
@@ -244,19 +246,21 @@ YAR_OS=linux YAR_ARCH=arm64 yar build -o app
 | `windows` | `amd64` |
 | `wasi` | `wasm` |
 
-You need two things:
+This takes two things that a normal build doesn't:
 
 1. A `clang` that can link for that platform, with the libraries of its system.
 2. The Yar runtime for that platform. It is in the release archive for the
    platform, under `runtimes`. Set `YAR_RUNTIME_BUNDLE` to the directory that
    contains `yar-runtime.toml`.
 
-`yar run` and `yar test` work only for the platform that you are on.
+You can only build for another platform. `yar run` and `yar test` always need the one
+you're on.
 
 ### WebAssembly
 
-The target is WASI preview 1. It needs `wasm-ld`, which is part of LLD. The
-releases do not contain its runtime yet, so build it from a source checkout:
+Yar targets WASI preview 1 and links with `wasm-ld`, which is part of LLD. The releases
+don't include the WebAssembly runtime yet, so you have to build it from a source
+checkout first:
 
 ```bash
 rustup target add wasm32-wasip1
@@ -267,9 +271,10 @@ YAR_OS=wasi YAR_ARCH=wasm yar build main.yar -o main.wasm
 node scripts/run-wasi.mjs main.wasm .
 ```
 
-A WebAssembly program has no threads, sockets, child processes, or file locks.
-Calls that need them return errors, and `std/sql` opens only `:memory:`. For tasks,
-see [WebAssembly](YAR.md#webassembly) in the language reference.
+WebAssembly programs have no threads, sockets, child processes, or file locks, so calls
+that need them return errors, and `std/sql` can open only `:memory:`. Tasks do work, but
+they take turns, as [WebAssembly](YAR.md#webassembly) in the language reference
+explains.
 
 ## Environment variables
 
@@ -284,7 +289,8 @@ see [WebAssembly](YAR.md#webassembly) in the language reference.
 | `YAR_CACHE` | The directory for dependencies and saved test results. |
 | `YAR_MEMORY_CHECK` | Set to `1`, it makes a Yar program stop on a leak or a double free. Only for tests. |
 
-The default cache is `~/Library/Caches/yar` on macOS and `~/.cache/yar` elsewhere.
-You can delete it at any time.
+By default, the cache is in `~/Library/Caches/yar` on macOS and `~/.cache/yar`
+elsewhere, and it's safe to delete at any time.
 
-`yar run` has no time limit for your program, only for the build.
+The build limit also applies to the build that `yar run` does, but your program can then
+run for as long as it needs.

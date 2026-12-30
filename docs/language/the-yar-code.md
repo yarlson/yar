@@ -1,15 +1,15 @@
 # The Yar Code
 
-This is how to write good Yar. Most of these rules are choices that the language
-already made; the rest is style. When two articles conflict, the lower number
-wins.
+This is a short guide to writing good Yar. Most of it follows from choices the language
+has already made, and the rest is style. If two articles pull in different directions,
+the one with the lower number wins.
 
 For every detail of the language, see the [reference](../YAR.md).
 
 ## I. Decide what happens to every error
 
-Pass an error on with `?` when the caller should decide. Handle it with `or` when
-you know a good answer here.
+Pass an error on with `?` when the caller is in a better position to decide, and handle
+it with `or` when you already know a good answer here.
 
 ```
 import "std/fs"
@@ -25,14 +25,14 @@ fn load_or_empty(path str) str {
 }
 ```
 
-Do not hide an error that somebody needs. An empty string for a missing optional
-file is fine. An empty string for a full disk is not.
+Don't hide an error that somebody needs to know about. Returning an empty string is fine
+when an optional file is missing, but not when the disk is full.
 
 ## II. Lend first, move when you must, clone last
 
-A parameter borrows by default, and that is right for most functions. Take a value
-with `move` when you store it. Use `clone` when two places really need their own
-copy, and not only to make the compiler quiet.
+A parameter borrows by default, which is right for most functions. Take a value with
+`move` when the function is going to store it, and use `clone` when two places really do
+need their own copy, not just to make the compiler stop complaining.
 
 ```
 struct Team {
@@ -50,8 +50,8 @@ fn new_team(move members []str) Team {
 
 ## III. Say what a function needs
 
-A function that uses files or the clock should list them with `needs`. The program
-gives it the real ones, and a test gives it others.
+A function that uses files or the clock should list them with `needs`. That way the
+program can hand it the real ones while a test hands it a stand-in.
 
 ```
 import "std/fs"
@@ -72,9 +72,9 @@ test "no config in an empty directory" {
 
 ## IV. State the rule, then the example
 
-If something is true for every input, write a test with parameters, and let Yar
-look for the input that breaks it. Add a plain test for a case that a reader
-should see.
+If something should be true for every input, write a test with parameters and let Yar
+look for an input that breaks it. Then add a plain test for any case that's worth
+showing to the next reader.
 
 ```
 import "std/strings"
@@ -90,9 +90,10 @@ test "a split keeps empty parts" {
 
 ## V. Use an enum for a choice
 
-When a value is one of a few things, make an enum and use `match`. Do not use
-strings, numbers, or several `bool` fields. Avoid `else` in a `match` of your own
-enum, because without it the compiler shows every place that a new case touches.
+When a value is one of a few things, make it an enum and use `match`, instead of
+encoding it in strings, numbers, or several `bool` fields. Avoid `else` when you match on
+your own enum: without it, the compiler points out every place that has to change when
+you add a case.
 
 ```
 enum Payment {
@@ -114,9 +115,9 @@ fn describe(payment Payment) str {
 
 ## VI. Own trees, index graphs
 
-A pointer owns its target, which fits a list or a tree. When two things refer to
-the same third thing, keep all of them in a slice or a map, and store indexes or
-keys.
+A pointer owns what it points to, which works well for a list or a tree. When two things
+need to refer to the same third thing, keep them all in a slice or a map and store
+indexes or keys instead of pointers.
 
 ```
 struct Node {
@@ -135,8 +136,9 @@ fn neighbor(graph Graph, node i32, edge i32) str {
 
 ## VII. Do not let a missing key surprise you
 
-A map lookup can fail, and `?` returns `error.MissingKey` to a caller who may not
-know about your map. Handle it where you know what a missing key means.
+A map lookup can fail, and if you pass that on with `?`, your caller gets an
+`error.MissingKey` about a map they may not know exists. Handle it in the place where you
+know what a missing key means.
 
 ```
 fn count_word(counts map[str]i32, word str) void {
@@ -150,9 +152,9 @@ fn count_word(counts map[str]i32, word str) void {
 
 ## VIII. Hide first, export later
 
-Everything is private until you write `pub`. Export the smallest set of names. If
-a struct must keep a promise about its fields, keep them private and export a
-function that makes it.
+Everything is private until you write `pub`, so export as little as you can. If a
+struct has to keep a promise about its fields, keep the fields private and export a
+function that builds the struct.
 
 ```
 pub struct Percent {
@@ -171,9 +173,9 @@ pub fn percent(value i32) !Percent {
 
 ## IX. Keep interfaces small
 
-Write an interface where you use it, with only the methods that you call. One or
-two methods are normal. If only one type will ever satisfy it, and no test needs
-another, use the type itself.
+Define an interface next to the code that uses it, with only the methods that code
+calls. One or two methods is normal. If only one type will ever satisfy it, and no test
+needs a second one, you don't need the interface, so use the type itself.
 
 ```
 interface Writer {
@@ -187,17 +189,17 @@ fn greet(out Writer) !void {
 
 ## X. Give shared state to one task
 
-Tasks do not share slices, maps, or pointers. Let one task own the state, and let
-the others send it messages through a channel.
-[`examples/todo_api`](../../examples/todo_api/main.yar) is built like this. When you
-only need the results, a `taskgroup` is enough.
+Tasks can't share slices, maps, or pointers, so let one task own the state and have the
+others send it messages through a channel.
+[`examples/todo_api`](../../examples/todo_api/main.yar) is built this way. When all you
+need is the results, a plain `taskgroup` is enough.
 
 ## XI. Give every wait a limit
 
-A network call can wait for a long time. Set a deadline, or put the call in a
-`race` with a task that sleeps and returns an error.
+A network call can hang for a very long time. Either set a deadline, or put the call in a
+`race` with a task that sleeps for a while and then returns an error.
 
 ## XII. Use the standard library first
 
-It has text, files, time, JSON, HTTP, SQL, and more. Look
-[there](../stdlib.md) before you write a helper or add a dependency.
+It covers text, files, time, JSON, HTTP, SQL, and more, so [look
+there](../stdlib.md) before you write a helper or add a dependency.

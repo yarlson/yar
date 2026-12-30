@@ -10,8 +10,8 @@ today, read [the language reference](../YAR.md).
 - [Proposal template](proposal-template.md): where a new feature starts
 - [Architecture](../context/context-map.md): how the compiler and the runtime work
 
-A proposal records a design and its reasons. It can be out of date: the code and
-its tests decide what Yar does.
+A proposal records a design and the reasons behind it at the time it was written, so it
+can be out of date. What Yar really does is decided by the code and its tests.
 
 ## Proposal states
 
