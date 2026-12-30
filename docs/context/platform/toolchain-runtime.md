@@ -3,8 +3,16 @@
 ## External Dependency
 
 - Native builds depend on `clang` being available on `PATH`.
-- The Rust compiler emits textual LLVM IR and delegates machine-code generation
-  and linking to `clang`.
+- The Rust compiler emits textual LLVM IR and delegates linking to `clang`.
+- `crates/yar-cli/src/llvm.rs` loads an installed `libLLVM` (version 18 or newer)
+  through its C interface and makes the object file in the same process. It gives
+  LLVM the processor, relocation, and passes of `clang -O2`, so the machine code is
+  the same. macOS uses the Homebrew paths, and Linux uses the dynamic loader.
+- `clang` makes the machine code if `CC` is set, if no library loads, or if the
+  target is unknown. Windows always uses `clang`.
+- LLVM runs in a thread. At the build deadline the command fails and exits, because
+  nothing can stop LLVM.
+- Saved test results depend on the version of the loaded LLVM.
 - `crates/yar-compiler` is the Rust 2024 compiler rewrite path. Its current
   implemented slice covers token, diagnostic, AST, lexer, parser,
   package-graph loading/lowering, monomorphization, checker metadata, and a
@@ -35,7 +43,7 @@
 - Bounds, nil, and division checks are `yar_inline.*` functions in the generated
   module. They call the runtime check only to report a failure.
 - `CC` overrides `clang`; shared process control preserves missing command names
-  and applies one `YAR_BUILD_TIMEOUT_SECS` deadline to Cargo and clang.
+  and applies one `YAR_BUILD_TIMEOUT_SECS` deadline to Cargo, LLVM, and clang.
 - Tests use `YAR_TEST_TIMEOUT_SECS`; `yar run` programs remain unbounded after
   their build phase. Timed descendants are terminated before the command returns.
 - On Windows, temporary executables produced by `Run` and `RunPath` use a

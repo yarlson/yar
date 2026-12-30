@@ -604,6 +604,16 @@ harder to find. Outside a `race`, sleeps do not order the effects of tasks.
 
 ---
 
+### LLVM comes from the computer
+
+Status: accepted
+
+Yar loads an installed LLVM library to make machine code, and uses `clang` when
+there is none. A bundled LLVM would give the same code on each computer, but it
+makes each release many times larger and still needs a system linker.
+
+---
+
 ## Rejected
 
 ### `try` / `catch` style default error model
