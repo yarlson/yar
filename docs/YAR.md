@@ -1,7 +1,7 @@
 # The Yar language
 
-This is the reference for the language as the compiler implements it today. If the two
-ever disagree, trust the compiler and treat it as a bug in this page.
+This is the reference for the language as currently implemented. Where it disagrees with
+the compiler, the compiler is correct and this page has a bug.
 
 - Before you write code, read the guide: run `yar docs`, or open
   [`llms.txt`](llms.txt). It has the mistakes to avoid.
@@ -102,9 +102,9 @@ again, that creates a new variable and leaves the outer one alone.
 | `chan[T]` | a closed channel |
 | array, struct | the zero value of every part |
 
-Maps, enums, function values, and errors have no zero value, so you always have to give
-them one, and the same goes for a struct from another package that has private fields.
-This also means that you can't leave out fields of these types in a struct literal.
+Maps, enums, function values, and errors have no zero value and must be initialized
+explicitly, as must structs from other packages that have private fields. Fields of these
+types cannot be omitted from a struct literal.
 
 ## Basic types
 
@@ -118,8 +118,8 @@ This also means that you can't leave out fields of these types in a struct liter
 | `noreturn` | the result of a function that never returns |
 
 **Integers.** A literal such as `42` or `0xff` takes the type that its context
-needs. In `x := 42`, `x` is an `i32`, or an `i64` if the number is too big for that. Yar
-never converts between `i32` and `i64` on its own, so use `conv.to_i64` and `conv.to_i32`
+needs. In `x := 42`, `x` is an `i32`, or an `i64` if the number does not fit. There is no
+implicit conversion between `i32` and `i64`; use `conv.to_i64` and `conv.to_i32`
 from [`std/conv`](stdlib.md#conv).
 
 **Characters.** `'a'` is an `i32` with the Unicode code point. The escapes are
@@ -196,9 +196,8 @@ fn main() i32 {
 }
 ```
 
-`for` is the only kind of loop, and it takes three parts, a single condition, or nothing
-at all. A condition has to be a `bool`, because Yar doesn't treat other values as true or
-false. To branch on an enum, use [`match`](#enums-and-match).
+`for` is the only loop. It takes three clauses, a single condition, or nothing. Conditions
+must be of type `bool`. To branch on an enum, use [`match`](#enums-and-match).
 
 ## Functions
 
@@ -221,9 +220,8 @@ fn main() i32 {
 }
 ```
 
-You always write the types of parameters and results. A function returns one value or
-nothing, so to return several, put them in a struct. There are no optional or variadic
-parameters.
+Parameter and result types are always explicit. A function returns at most one value; use
+a struct to return several. There are no optional or variadic parameters.
 
 **Function values.** You can use a function literal or the name of a function as a
 value, with a type such as `fn(i32) i32` or `fn(str) !i32`. This doesn't work for generic
@@ -255,9 +253,9 @@ fn main() i32 {
 }
 ```
 
-The receiver has to match exactly, because Yar doesn't turn a `*Counter` into a `Counter`
-for you, or the other way around. That's why the example writes `(*counter).label()`. An
-exported method starts with `pub fn (`.
+The receiver type must match exactly. There is no implicit conversion between `*Counter`
+and `Counter`, which is why the example calls `(*counter).label()`. An exported method
+starts with `pub fn (`.
 
 ## Structs
 
@@ -348,7 +346,7 @@ fn main() i32 {
 ## Interfaces
 
 An interface lists methods, and any type that has all of them with the same signatures
-satisfies it. You don't have to declare that it does.
+satisfies it without an explicit declaration.
 
 ```
 interface Writer {
@@ -424,8 +422,8 @@ fn main() !i32 {
 
 ## Errors
 
-Errors are ordinary values. There are no exceptions, so you can see every place where a
-function might stop early.
+Errors are ordinary values. There are no exceptions, so every early exit from a function
+is visible in its code.
 
 ```
 error DivideByZero
@@ -455,17 +453,17 @@ fn main() i32 {
 ```
 
 **Declare** an error with `error Name`, and refer to it in the same package as
-`error.Name`. If you declare it with `pub error Name`, other packages can use it as
-`yourpackage.Name`. When two packages declare the same name, the errors are still
-different. Two errors exist everywhere without a declaration: `error.MissingKey`, which
+`error.Name`. Other packages can use an error declared with `pub error Name` as
+`yourpackage.Name`. Errors with the same name from different packages are distinct. Two
+errors are predeclared in every package: `error.MissingKey`, which
 comes from maps, and `error.Closed`, which comes from channels, files, and connections.
 
 **Return** an error from a function whose result is `!T` or `error`. `!T` means either a
 `T` or an error, and `!void` means either nothing or an error, so in a `!void` function a
 bare `return` means success.
 
-**Handle** a call that can fail in one of these three ways. If you ignore the error, the
-program doesn't compile.
+**Handle** a call that can fail in one of these three ways. Ignoring the error is a
+compile error.
 
 | Form | Meaning |
 | --- | --- |
@@ -473,18 +471,17 @@ program doesn't compile.
 | `f() or \|err\| { ... }` | On an error, run the block. |
 | `return f()` | Give the caller whatever `f` returns. |
 
-If the call gives you a value, the `or` block has to leave, with `return`, `break`,
-`continue`, or a function such as `panic`, because otherwise there would be no value to
-continue with.
+If the call returns a value, the `or` block must end with `return`, `break`, `continue`,
+or a call to a `noreturn` function such as `panic`.
 
 `${err}` and `to_str(err)` give you text such as `error.DivideByZero`. If an error leaves
 `main`, the program prints `unhandled error: DivideByZero` and exits with status 1.
 
 ## Ownership
 
-Yar has no garbage collector, and you never call `free`. Instead, every value has one
-owner and is freed when that owner goes away. The compiler keeps track of this, so a
-program that could use freed memory doesn't compile.
+Yar has no garbage collector and no manual `free`. Every value has one owner and is freed
+when that owner goes out of scope. The compiler rejects any program that could use freed
+memory.
 
 ### Copy or move
 
@@ -505,8 +502,7 @@ fn main() i32 {
 }
 ```
 
-When you do need two, `clone(value)` makes an independent copy of anything:
-`team := clone(names)`.
+`clone(value)` makes an independent copy of any value: `team := clone(names)`.
 
 ### Parameters
 
@@ -544,8 +540,7 @@ fn new_team(move members []str) Team {     // takes
 
 ### Views
 
-When you give a name to a part of another value, that name is a view. It doesn't own
-anything; the value still belongs to its owner.
+A name bound to part of another value is a view. It does not own the value.
 
 ```
 struct Team {
@@ -645,9 +640,9 @@ method for every `Pair[A, B]`, write a function instead.
 
 ## Services
 
-A function can declare what it needs from the outside world, such as files or a clock,
-and its caller supplies that with `provide`. This lets a test hand the same function
-files in memory instead of the real disk.
+A function declares external dependencies, such as files or a clock, with `needs`, and its
+caller binds an implementation with `provide`. A test can therefore run the same function
+against an in-memory file system.
 
 ```
 import "std/fs"
@@ -691,8 +686,8 @@ test "greets by name" {
 
 ### Taskgroups
 
-A `taskgroup` starts tasks, waits for all of them to finish, and gives you their results
-in the order in which you spawned them.
+A `taskgroup` starts tasks, waits for all of them to finish, and returns their results in
+spawn order.
 
 ```
 fn square(value i32) i32 {
@@ -726,7 +721,7 @@ fn main() i32 {
 
 ### Race
 
-A `race` gives you the result of whichever task finishes first and cancels the rest.
+A `race` returns the result of the first task to finish and cancels the rest.
 
 ```
 import "std/time"
@@ -764,8 +759,7 @@ fn main() !i32 {
 
 ### Channels
 
-A channel moves values from one task to another and can hold a fixed number of them while
-they wait.
+A channel moves values between tasks and has a fixed capacity.
 
 ```
 fn produce(jobs chan[i32]) i32 {
@@ -878,7 +872,7 @@ also be a `*testing.Gen`, which makes values in a [range](stdlib.md#testing) tha
 choose. The generated values are the same every time you run the same program, so a
 failure is easy to repeat.
 
-If you'd rather check every state of a small model than a sample of inputs, use
+To check every state of a small model instead of a sample of inputs, use
 [`std/verify`](stdlib.md#verify).
 
 ### Test functions
@@ -930,12 +924,12 @@ fn main() i32 {
 At the end, `sb_finish(handle)` returns the text and frees the builder, or
 `sb_discard(handle)` frees it if you don't need the text. To use the same builder again,
 call `sb_string(handle)`, which returns the text and empties the builder. Unlike other
-values, a builder is not freed for you, so always finish or discard it.
+values, a builder is not freed automatically and must be finished or discarded.
 
 ## When a program stops
 
-Some mistakes aren't errors that a program can handle. When one of these happens, the
-program prints a message to standard error and exits with status 1:
+The following conditions cannot be handled. The program prints a message to standard error
+and exits with status 1:
 
 - an index or a slice range outside the value
 - the use of a `nil` pointer or a nil interface
@@ -944,7 +938,7 @@ program prints a message to standard error and exits with status 1:
 - a string builder that was already freed
 - no memory left
 
-Calling `panic("...")` ends the program in the same way, with your own message.
+`panic("...")` exits the same way with a custom message.
 
 ## What Yar does not have
 

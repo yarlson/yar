@@ -1,8 +1,7 @@
 # The standard library
 
-The standard library comes with the compiler, so there's nothing to install. It's written
-in Yar, and only the packages you import end up in your program. Import a package with
-the prefix `std/`:
+The standard library is written in Yar and ships with the compiler. Only imported packages
+are linked into a program. Import a package with the prefix `std/`:
 
 ```
 import "std/strings"
@@ -113,8 +112,7 @@ conv.itoa(n i32) str
 conv.itoa64(n i64) str
 ```
 
-If a number doesn't fit, `to_i32` silently drops its high bits, so check the range first
-if that can happen. `byte_to_str` stops the program when the value is not between 0 and
+`to_i32` silently drops the high bits of a number that does not fit. `byte_to_str` stops the program when the value is not between 0 and
 255. To turn a number into text, `to_str(n)` or `"${n}"` is shorter than `itoa`.
 
 ## sort
@@ -160,7 +158,7 @@ fn main() !i32 {
 - The decoder ignores members that it does not know. A missing member is
   `NotFound`, but a missing or `null` pointer is `nil`.
 
-When you don't know the shape of the JSON in advance, work with the value tree instead:
+For JSON of arbitrary shape, use the value tree:
 
 ```text
 json.parse(text str) !json.Value
@@ -283,9 +281,8 @@ options:
   standard error and returns 2.
 - `dry_run` becomes `--dry-run`. `--` ends the options. `-5` is a value.
 
-If you don't want to use the derive, describe the arguments yourself, call `parse`, and
-then read the values. In tests, `cli.from` is useful because it takes the words of a
-command line instead of the real ones.
+Without the derive, describe the arguments, call `parse`, and read the values. For tests,
+`cli.from` parses a given list of arguments instead of the real ones.
 
 ```text
 cli.args() *cli.Args
@@ -327,10 +324,9 @@ fs.temp_dir(prefix str) !str
 - The errors are `NotFound`, `PermissionDenied`, `AlreadyExists`, `InvalidPath`,
   `InvalidArgument`, `IO`, and `error.Closed`.
 
-**If you want to test code that uses files**, have it use the [service](YAR.md#services)
-`fs.Files` instead of the functions above. It has `read_file`, `write_file`, and
-`remove_all`. The program provides `fs.disk()`, which is the real disk, and a test
-provides `fs.memory()`, which is an empty one in memory.
+**For testable code**, use the [service](YAR.md#services) `fs.Files` instead of the
+functions above. It has `read_file`, `write_file`, and `remove_all`. Programs provide
+`fs.disk()`, and tests provide `fs.memory()`, an empty in-memory file system.
 
 **To read or write a file in parts**, open it first. `read` returns an empty string at
 the end of the file, and `write` returns the number of bytes it wrote. You can't pass a
@@ -451,9 +447,8 @@ process.cancel(value process.Cancellation) void
 
 ## time
 
-There are three types for time. A `time.Timestamp` is a point in real time, such as a
-date in a log. A `time.Instant` only makes sense inside one process and is what you use
-to measure how long something takes. A `time.Duration` is a length of time.
+A `time.Timestamp` is a point in wall-clock time. A `time.Instant` is a monotonic reading
+for measuring elapsed time within one process. A `time.Duration` is a length of time.
 
 ```
 import "std/time"
@@ -511,9 +506,9 @@ time.parse_rfc3339(value str) !time.Timestamp
 
 ### Time in tests
 
-`time.Clock` is a [service](YAR.md#services) with `now` and `sleep`. A program provides
-`time.system_clock()`, which is the real clock, while a test can provide
-`time.simulated_clock(start)`, where an hour passes in no time:
+`time.Clock` is a [service](YAR.md#services) with `now` and `sleep`. Programs provide
+`time.system_clock()`, and tests can provide `time.simulated_clock(start)`, which advances
+without waiting:
 
 ```
 import "std/time"
@@ -556,7 +551,7 @@ the clock stands still. All simulated clocks in a process move together.
 
 ## http
 
-This package has an HTTP/1.1 server, a router, and a client, all with TLS.
+This package provides an HTTP/1.1 server, router, and client with TLS.
 
 ### Server
 
@@ -813,7 +808,7 @@ bodies.
 
 ## net
 
-This package has TCP connections, with TLS 1.3 if you want it.
+This package provides TCP connections with optional TLS 1.3.
 
 ```text
 net.listen_stream(host str, port i32) !net.Listener
@@ -863,8 +858,7 @@ The errors are `ConnectionRefused`, `ConnectionReset`, `AddrInUse`, `Timeout`,
 
 ## sql
 
-This is an SQL database that keeps everything in one file. It runs inside your program,
-so there's no server to set up.
+This package is an embedded SQL database that stores its data in a single file.
 
 ```
 import "std/sql"
@@ -996,7 +990,7 @@ ignore the case of ASCII letters.
 
 ## crypto
 
-This is the cryptography behind Yar's TLS, and it's written in Yar too.
+This package contains the cryptography used by Yar's TLS, written in Yar.
 
 > [!WARNING]
 > No expert has audited this package or the TLS that uses it, so don't trust it with data
@@ -1091,8 +1085,7 @@ A message from `log` is shown only when the test fails.
 ## verify
 
 A property test tries a sample of inputs, while `verify` tries every state that a small
-model can reach, so nothing is left out. It's a good fit for checking the design of
-something like a lock, a queue, or a protocol.
+model can reach. Use it to check the design of a lock, a queue, or a protocol.
 
 ```
 import "std/verify"
@@ -1149,7 +1142,6 @@ the condition is false after:
   0 enters: 20
 ```
 
-You also get a report if the search stops at `max_states`, because then the answer isn't
-known. Keep in mind that the model is separate from your program, so a pass says nothing
-about code that doesn't follow the model. There's a complete example in
-[`testdata/verify`](../testdata/verify/main.yar).
+A search that stops at `max_states` also returns a report, because the result is unknown.
+The model is separate from the program, so a pass says nothing about code that does not
+follow it. See [`testdata/verify`](../testdata/verify/main.yar) for a complete example.

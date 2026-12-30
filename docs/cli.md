@@ -33,25 +33,24 @@ cargo build --release -p yar-cli
 ./target/release/yar --version
 ```
 
-A `yar` built this way looks for its runtime in the source directory, so don't move or
-delete that directory afterwards.
+A `yar` built this way loads its runtime from the source directory, which must stay in
+place.
 
 **On Windows**, Yar builds programs for `x86_64-pc-windows-gnu`, so it needs a `clang`
 that can link for that target, along with the MinGW-w64 libraries.
 
 ### LLVM
 
-If Yar finds an LLVM library, version 18 or newer, it generates the machine code itself
-and uses `clang` only to link, which makes builds a little faster. On macOS, the library
-comes with Homebrew's `llvm` package, and on Linux it's usually installed along with
-`clang`. You don't have to have it: without the library, and always on Windows, `clang`
-does all the work.
+If an LLVM library of version 18 or newer is installed, Yar generates machine code
+in-process and uses `clang` only for linking, which makes builds slightly faster. The
+library is part of Homebrew's `llvm` package on macOS and is usually installed with
+`clang` on Linux. Without it, and always on Windows, `clang` also generates the machine
+code.
 
 ## Agents
 
-Yar assumes that a coding agent will write most of the code. Since no model has learned
-Yar, each version of `yar` contains its own documentation, so what an agent reads always
-matches the compiler it's using:
+Language models have no training data for Yar, so each version of `yar` contains its own
+documentation, which always matches the compiler:
 
 ```bash
 yar docs                              # the guide, and the list of topics
@@ -72,17 +71,16 @@ prints the list and exits with status 2.
 | `.claude/skills/yar/SKILL.md` | Claude Code |
 
 Commit these files. They contain no language rules, only the instruction to run
-`yar docs`, so they stay correct when you upgrade Yar. Yar never changes a file that
-already exists, so if your project has its own `AGENTS.md`, add this line to it
-yourself:
+`yar docs`, so they remain valid after an upgrade. Yar never modifies existing files. If
+the project already has an `AGENTS.md`, add this line to it:
 
 ```text
 Before you read or write a .yar file, run `yar docs`.
 ```
 
-`yar init` doesn't run in a project that already has a `yar.toml`, but you can still add
-the skill there with `npx skills add yarlson/yar`. An agent that doesn't have the `yar`
-program can read [`llms.txt`](llms.txt) instead.
+`yar init` fails if a `yar.toml` exists. To add the skill to such a project, run
+`npx skills add yarlson/yar`. Agents without access to the `yar` program can read
+[`llms.txt`](llms.txt).
 
 ## Commands
 
@@ -122,10 +120,9 @@ since then, it skips the test and shows `PASS: name (cached)`.
 
 ## Editors
 
-`yar lsp` is a language server that works with any editor that supports the protocol. It
-shows errors while you type and provides hover text, definitions, references, symbols,
-and completion. It can't format or rename yet, and go to definition doesn't open the
-source of the standard library.
+`yar lsp` is a language server for any editor with LSP support. It provides diagnostics,
+hover text, definitions, references, symbols, and completion. It does not support
+formatting or renaming, and go to definition does not open standard library sources.
 
 ### Neovim
 
@@ -144,8 +141,8 @@ explains how to set it up with `lazy.nvim`.
 ### JetBrains
 
 The [JetBrains plugin](https://github.com/yarlson/yar-jetbrains) works in IntelliJ
-IDEA 2024.3 or later. It isn't in the Marketplace yet, so you have to build it, and for
-that you need JDK 25:
+IDEA 2024.3 or later. It is not in the Marketplace yet and must be built from source with
+JDK 25:
 
 ```bash
 git clone https://github.com/yarlson/yar-jetbrains.git
@@ -154,14 +151,14 @@ cd yar-jetbrains
 ```
 
 Then open **Settings > Plugins**, choose **Install Plugin from Disk**, and select the
-zip file in `build/distributions`. The plugin gets its errors from `yar check`, so
-either have `yar` on your `PATH` or point `YAR_PATH` to it.
+zip file in `build/distributions`. The plugin runs `yar check` for diagnostics, so
+`yar` must be on your `PATH` or set in `YAR_PATH`.
 
 ## Projects and dependencies
 
-A project is a directory with a `yar.toml`, though a program without dependencies can do
-without one. There's no central package registry: a dependency is either a Git repository
-or a local directory.
+A project is a directory with a `yar.toml`, which is optional for programs without
+dependencies. There is no central package registry: a dependency is a Git repository or a
+local directory.
 
 ```bash
 yar add router https://github.com/user/router.git --tag=v1.0.0
@@ -177,9 +174,8 @@ router = { git = "https://github.com/user/router.git", tag = "v1.0.0" }
 shared = { path = "../shared" }
 ```
 
-The name on the left is what you import, so here it's `import "router"`, or
-`import "router/middleware"` for a directory inside that repository. You can use any
-name except `std`.
+The key is the import name: `import "router"`, or `import "router/middleware"` for a
+directory inside the repository. The name `std` is reserved.
 
 | Command | What it does |
 | --- | --- |
@@ -193,8 +189,8 @@ name except `std`.
 ### The lock file
 
 `yar.lock` records the exact commit and a hash of every Git dependency, including the
-ones your dependencies bring in. Commit it, so that everyone builds the same code, and
-run `yar fetch` after a fresh clone.
+transitive ones. Commit it to make builds reproducible, and run `yar fetch` after a fresh
+clone.
 
 - `yar.toml` and `yar.lock` must agree. If they do not, the build stops, and
   `yar lock` repairs it. Look at the changes, because a tag or a branch can point
@@ -218,22 +214,22 @@ run `yar fetch` after a fresh clone.
 
 ### Which project
 
-Yar starts at the program you give it and goes up through the parent directories until it
-finds a `yar.toml`. The dependency commands do the same but start from the current
-directory, and `yar init` always creates the file right where you are.
+Yar uses the nearest `yar.toml` in the directory of the program or its parents. Dependency
+commands search from the current directory instead, and `yar init` always creates the file
+in the current directory.
 
-To pick a project yourself, put this option before the command:
+To select a project explicitly, put this option before the command:
 
 ```bash
 yar --manifest-path ../app/yar.toml test
 ```
 
-Other paths on the command line are still relative to the current directory, and that's
-also where your program runs.
+Other paths on the command line remain relative to the current directory, which is also
+the working directory of the program.
 
 ## Build for another platform
 
-To build for a platform other than your own, set `YAR_OS` and `YAR_ARCH` together:
+To cross-compile, set both `YAR_OS` and `YAR_ARCH`:
 
 ```bash
 YAR_OS=linux YAR_ARCH=arm64 yar build -o app
@@ -246,21 +242,19 @@ YAR_OS=linux YAR_ARCH=arm64 yar build -o app
 | `windows` | `amd64` |
 | `wasi` | `wasm` |
 
-This takes two things that a normal build doesn't:
+Cross-compiling requires:
 
 1. A `clang` that can link for that platform, with the libraries of its system.
 2. The Yar runtime for that platform. It is in the release archive for the
    platform, under `runtimes`. Set `YAR_RUNTIME_BUNDLE` to the directory that
    contains `yar-runtime.toml`.
 
-You can only build for another platform. `yar run` and `yar test` always need the one
-you're on.
+`yar run` and `yar test` support only the host platform.
 
 ### WebAssembly
 
 Yar targets WASI preview 1 and links with `wasm-ld`, which is part of LLD. The releases
-don't include the WebAssembly runtime yet, so you have to build it from a source
-checkout first:
+do not include the WebAssembly runtime yet, so it must be built from a source checkout:
 
 ```bash
 rustup target add wasm32-wasip1
@@ -272,9 +266,8 @@ node scripts/run-wasi.mjs main.wasm .
 ```
 
 WebAssembly programs have no threads, sockets, child processes, or file locks, so calls
-that need them return errors, and `std/sql` can open only `:memory:`. Tasks do work, but
-they take turns, as [WebAssembly](YAR.md#webassembly) in the language reference
-explains.
+that need them return errors, and `std/sql` can open only `:memory:`. Tasks run
+cooperatively, as described in [WebAssembly](YAR.md#webassembly).
 
 ## Environment variables
 
@@ -289,8 +282,7 @@ explains.
 | `YAR_CACHE` | The directory for dependencies and saved test results. |
 | `YAR_MEMORY_CHECK` | Set to `1`, it makes a Yar program stop on a leak or a double free. Only for tests. |
 
-By default, the cache is in `~/Library/Caches/yar` on macOS and `~/.cache/yar`
-elsewhere, and it's safe to delete at any time.
+The cache defaults to `~/Library/Caches/yar` on macOS and `~/.cache/yar` elsewhere, and
+can be deleted at any time.
 
-The build limit also applies to the build that `yar run` does, but your program can then
-run for as long as it needs.
+For `yar run`, the build limit covers only the build, not the program.
