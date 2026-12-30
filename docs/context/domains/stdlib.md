@@ -140,6 +140,10 @@ Functions:
 - `stat(path str) !EntryKind`
 - `mkdir_all(path str) !void`
 - `remove_all(path str) !void`
+- `remove_dir(path str) !void` — remove an empty directory
+- `copy(from str, to str) !void` — written in Yar in `copy.yar` over the
+  private `copy_file`, `mode`, `set_mode`, and the link functions
+- `mode(path str) !i32` and `set_mode(path str, mode i32) !void`
 - `temp_dir(prefix str) !str`
 - `open_read(path str) !File`
 - `open_write(path str) !File`
@@ -206,6 +210,8 @@ Host-backed process and argv helpers.
 
 Types:
 
+- `Command { pub argv []str, pub dir str, pub env []str, pub terminal bool }` —
+  `terminal` lends the terminal to a captured child
 - `Result { pub exit_code i32, pub stdout str, pub stderr str }`
 - `Limits` — package-owned validated limits with private fields
 - `Cancellation` — package-owned share-safe close-only signal with a private
@@ -216,10 +222,12 @@ Functions:
 - `args() []str` — return the host-provided argument vector, including `argv[0]`
 - `limits(timeout_milliseconds i64, max_stdout_bytes i64, max_stderr_bytes i64) !Limits`
 - `cancellation() Cancellation` and `cancel(Cancellation) void`
-- `run(argv []str, limits Limits, cancellation Cancellation) !Result` — run
+- `run(command Command, limits Limits, cancellation Cancellation) !Result` — run
   with a deadline and independent stdout/stderr caps
-- `run_inherit(argv []str, timeout_milliseconds i64, cancellation Cancellation) !i32` —
+- `run_inherit(command Command, timeout_milliseconds i64, cancellation Cancellation) !i32` —
   run with inherited stdio under a deadline and cancellation signal
+- `exec(command Command) !void` — replace the program; Windows has no such
+  call, so the runtime waits for the child and exits with its code
 
 Errors:
 
@@ -232,7 +240,10 @@ Errors:
 - `process.IO`
 
 Timeouts range from 1 millisecond through 24 hours. Capture caps range from 0
-through 64 MiB per stream, with the exact cap allowed. Timeout, cancellation,
+through 2147483647 bytes per stream, with the exact cap allowed. A Unix program
+that ends by itself leaves its background processes running; a background
+process that holds the output open delays the result up to the deadline and does
+not make it an error. Timeout, cancellation,
 or a cap breach terminates and reaps ordinary descendants before returning;
 partial capture is discarded and cleanup failure becomes `process.IO`. Unix
 descendants that create a new session may escape containment. Calls block only
@@ -255,11 +266,14 @@ Additional current failure mode:
 
 ### `stdio`
 
-Host-backed stderr output.
+Host-backed output with a result, and terminal checks.
 
 Functions:
 
 - `eprint(msg str) void` — write one string to stderr
+- `write(msg str) !void` — write to stdout and flush; a closed pipe is
+  `stdio.IO` and does not end the program with `SIGPIPE`
+- `is_terminal(stream i32) bool`
 
 ### `net`
 

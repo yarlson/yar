@@ -17,7 +17,7 @@ fn main() !i32 {
 
     limits := process.limits(5000, 1024, 1024)?
     cancellation := process.cancellation()
-    capture := process.run([]str{args[1]}, limits, cancellation)?
+    capture := process.run(process.Command{argv: []str{args[1]}}, limits, cancellation)?
     if capture.exit_code != 7 {
         return 1
     }
@@ -30,7 +30,7 @@ fn main() !i32 {
 
     stdio.eprint("stdio stderr\n")
 
-    inherit_code := process.run_inherit([]str{args[2]}, 5000, cancellation)?
+    inherit_code := process.run_inherit(process.Command{argv: []str{args[2]}}, 5000, cancellation)?
     if inherit_code != 3 {
         return 1
     }
@@ -58,7 +58,7 @@ fn main() !i32 {
 
 fn expect_timeout(path str) !i32 {
     limits := process.limits(10, 1024, 1024)?
-    process.run([]str{path}, limits, process.cancellation()) or |err| {
+    process.run(process.Command{argv: []str{path}}, limits, process.cancellation()) or |err| {
         if err == process.Timeout {
             return 0
         }
@@ -69,7 +69,7 @@ fn expect_timeout(path str) !i32 {
 
 fn expect_limit(path str) !i32 {
     limits := process.limits(5000, 3, 1024)?
-    process.run([]str{path}, limits, process.cancellation()) or |err| {
+    process.run(process.Command{argv: []str{path}}, limits, process.cancellation()) or |err| {
         if err == process.LimitExceeded {
             return 0
         }
@@ -80,7 +80,7 @@ fn expect_limit(path str) !i32 {
 
 fn wait_for_cancel(path str, cancellation process.Cancellation) !i32 {
     limits := process.limits(5000, 1024, 1024)?
-    process.run([]str{path}, limits, cancellation) or |err| {
+    process.run(process.Command{argv: []str{path}}, limits, cancellation) or |err| {
         if err == process.Cancelled {
             return 0
         }

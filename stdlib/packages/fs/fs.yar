@@ -1,6 +1,7 @@
 package fs
 
 pub error AlreadyExists
+pub error CrossDevice
 pub error IO
 pub error InvalidArgument
 pub error InvalidPath

@@ -1014,10 +1014,17 @@ fn mark_stdlib_metadata(import_path: &str, program: &mut Program) {
                     | "read_link"
                     | "real_path"
                     | "file_id"
+                    | "copy_file"
+                    | "remove_dir"
+                    | "mode"
+                    | "set_mode"
             ),
-            "process" => matches!(function.name.as_str(), "args" | "run" | "run_inherit"),
+            "process" => matches!(
+                function.name.as_str(),
+                "args" | "run" | "run_inherit" | "exec"
+            ),
             "env" => function.name == "lookup",
-            "stdio" => function.name == "eprint",
+            "stdio" => matches!(function.name.as_str(), "eprint" | "write" | "is_terminal"),
             "net" => matches!(
                 function.name.as_str(),
                 "listen"
@@ -1077,6 +1084,10 @@ fn stdlib_entries(import_path: &str) -> Option<&'static [(&'static str, &'static
             (
                 "links.yar",
                 include_str!("../../../stdlib/packages/fs/links.yar"),
+            ),
+            (
+                "copy.yar",
+                include_str!("../../../stdlib/packages/fs/copy.yar"),
             ),
         ]),
         "http" => Some(&[

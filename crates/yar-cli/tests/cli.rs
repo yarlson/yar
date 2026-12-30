@@ -410,6 +410,140 @@ fn links_are_created_read_and_removed_without_their_targets() {
     assert!(output.status.success());
 }
 
+#[cfg(unix)]
+#[test]
+fn a_copy_keeps_links_and_permissions() {
+    let dir = temp_dir("yar-cli-copy");
+    let runtime_bundle = build_runtime_bundle(&dir);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_yar"))
+        .args([
+            "run",
+            fixture("testdata/stdlib_fs_copy/main.yar")
+                .to_str()
+                .unwrap(),
+        ])
+        .env("YAR_RUNTIME_BUNDLE", &runtime_bundle)
+        .output()
+        .unwrap();
+
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "hello\n\
+         mode of a file: 448\n\
+         mode of a directory: 320\n\
+         the link stays relative: ../note\n\
+         the empty directory: 0\n\
+         copy over a file: error.AlreadyExists\n\
+         copy of nothing: error.NotFound\n\
+         copy into itself: error.InvalidArgument\n\
+         copy next to it: 3\n\
+         wrong mode: error.InvalidArgument\n\
+         remove_dir keeps a directory with entries\n\
+         and it is still there: 2\n",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_has_a_directory_and_an_environment_and_can_replace_the_program() {
+    let dir = temp_dir("yar-cli-command");
+    let runtime_bundle = build_runtime_bundle(&dir);
+    let program = dir.join("program");
+    let built = Command::new(env!("CARGO_BIN_EXE_yar"))
+        .arg("build")
+        .arg(fixture("testdata/stdlib_process_command/main.yar"))
+        .arg("-o")
+        .arg(&program)
+        .env("YAR_RUNTIME_BUNDLE", &runtime_bundle)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let output = Command::new(&program).env("HOME", "/").output().unwrap();
+
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "directory: true\n\
+         a=b, removed\n\
+         exec: error.NotFound\n\
+         still in the old directory: true\n\
+         terminal: false, exec ran\n"
+    );
+    assert_eq!(output.status.code(), Some(7));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_write_to_a_closed_pipe_is_an_error_and_not_the_end_of_the_program() {
+    let dir = temp_dir("yar-cli-closed-pipe");
+    let runtime_bundle = build_runtime_bundle(&dir);
+    fs::write(
+        dir.join("main.yar"),
+        r#"package main
+
+import "std/stdio"
+
+fn wait_for(done chan[bool]) void {
+    chan_recv(done) or |err| {
+        return
+    }
+}
+
+fn write_text(done chan[bool]) i32 {
+    code := 0
+    stdio.write("more text") or |err| {
+        stdio.eprint("write: ${err}\n")
+        code = 3
+    }
+    chan_close(done)
+    return code
+}
+
+fn main() i32 {
+    print("some text without a line end")
+    // The system can give a signal to any thread, so there must be another one.
+    done := chan_new[bool](1)
+    code := 0
+    taskgroup []void {
+        spawn wait_for(done)
+        code = write_text(done)
+    }
+    return code
+}
+"#,
+    )
+    .unwrap();
+    let program = dir.join("program");
+    let built = Command::new(env!("CARGO_BIN_EXE_yar"))
+        .arg("build")
+        .arg(dir.join("main.yar"))
+        .arg("-o")
+        .arg(&program)
+        .env("YAR_RUNTIME_BUNDLE", &runtime_bundle)
+        .status()
+        .unwrap();
+    assert!(built.success());
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let output = Command::new(&program)
+        .stdout(writer)
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .unwrap();
+
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "write: error.IO\n");
+    assert_eq!(output.status.code(), Some(3));
+}
+
 #[test]
 fn run_forwards_arguments_after_the_delimiter_verbatim() {
     let dir = temp_dir("yar-cli-run-arguments");

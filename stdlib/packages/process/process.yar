@@ -8,6 +8,17 @@ pub error NotFound
 pub error PermissionDenied
 pub error Timeout
 
+// Command says what to run. The first element of argv is the program. An empty dir
+// is the current directory. Each element of env sets a variable, as in
+// "NAME=value", or removes one, as in "NAME".
+pub struct Command {
+    pub argv []str
+    pub dir str
+    pub env []str
+    // Lets a program that run starts ask a question at the terminal.
+    pub terminal bool
+}
+
 pub struct Result {
     pub exit_code i32
     pub stdout str
@@ -30,8 +41,8 @@ pub fn args() []str {
 
 pub fn limits(timeout_milliseconds i64, max_stdout_bytes i64, max_stderr_bytes i64) !Limits {
     if timeout_milliseconds <= 0 || timeout_milliseconds > 86400000 ||
-        max_stdout_bytes < 0 || max_stdout_bytes > 67108864 ||
-        max_stderr_bytes < 0 || max_stderr_bytes > 67108864 {
+        max_stdout_bytes < 0 || max_stdout_bytes > 2147483647 ||
+        max_stderr_bytes < 0 || max_stderr_bytes > 2147483647 {
         return error.InvalidArgument
     }
     return Limits{
@@ -49,10 +60,15 @@ pub fn cancel(value Cancellation) void {
     chan_close(value.signal)
 }
 
-pub fn run(argv []str, limits Limits, cancellation Cancellation) !Result {
+pub fn run(command Command, limits Limits, cancellation Cancellation) !Result {
     panic("process.run intrinsic")
 }
 
-pub fn run_inherit(argv []str, timeout_milliseconds i64, cancellation Cancellation) !i32 {
+// exec replaces this program with the command, so it returns only an error.
+pub fn exec(command Command) !void {
+    panic("process.exec intrinsic")
+}
+
+pub fn run_inherit(command Command, timeout_milliseconds i64, cancellation Cancellation) !i32 {
     panic("process.run_inherit intrinsic")
 }

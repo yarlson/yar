@@ -16,6 +16,7 @@ const FS_INVALID_PATH: i32 = 4;
 const FS_IO: i32 = 5;
 const FS_INVALID_ARGUMENT: i32 = 6;
 const FS_CLOSED: i32 = 7;
+const FS_CROSS_DEVICE: i32 = 8;
 
 const KIND_FILE: i32 = 0;
 const KIND_DIRECTORY: i32 = 1;
@@ -480,6 +481,107 @@ pub(crate) fn rename(from: YarStr, to: YarStr) -> i32 {
     fs::rename(from, to).map_or_else(status_from_io, |()| FS_OK)
 }
 
+/// Copies the content and the permissions of one file, or copies one link.
+pub(crate) fn copy_file(from: YarStr, to: YarStr) -> i32 {
+    let (Ok(from), Ok(to)) = (path_from_yar(from), path_from_yar(to)) else {
+        return FS_INVALID_PATH;
+    };
+    let copied = fs::symlink_metadata(&from).and_then(|metadata| {
+        if metadata.is_symlink() {
+            copy_link(&from, &to)
+        } else {
+            fs::copy(&from, &to).map(|_| ())
+        }
+    });
+    copied.map_or_else(status_from_io, |()| FS_OK)
+}
+
+#[cfg(not(windows))]
+fn copy_link(from: &Path, to: &Path) -> io::Result<()> {
+    create_symlink(&fs::read_link(from)?, to)
+}
+
+/// The target may not exist yet, so only the old link tells its kind.
+#[cfg(windows)]
+fn copy_link(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+
+    let target = fs::read_link(from)?;
+    if fs::symlink_metadata(from)?.file_type().is_symlink_dir() {
+        symlink_dir(target, to)
+    } else {
+        symlink_file(target, to)
+    }
+}
+
+pub(crate) fn remove_dir(path: YarStr) -> i32 {
+    let Ok(path) = path_from_yar(path) else {
+        return FS_INVALID_PATH;
+    };
+    fs::remove_dir(path).map_or_else(status_from_io, |()| FS_OK)
+}
+
+pub(crate) fn mode(path: YarStr, out: *mut i32) -> i32 {
+    write_out_i32(out, 0);
+    let Ok(path) = path_from_yar(path) else {
+        return FS_INVALID_PATH;
+    };
+    match fs::metadata(path).and_then(|metadata| permission_bits(&metadata.permissions())) {
+        Ok(mode) => {
+            write_out_i32(out, mode);
+            FS_OK
+        }
+        Err(err) => status_from_io(err),
+    }
+}
+
+pub(crate) fn set_mode(path: YarStr, mode: i32) -> i32 {
+    let Ok(path) = path_from_yar(path) else {
+        return FS_INVALID_PATH;
+    };
+    let Some(mode) = u32::try_from(mode).ok().filter(|mode| *mode <= 0o7777) else {
+        return FS_INVALID_ARGUMENT;
+    };
+    change_mode(&path, mode).map_or_else(status_from_io, |()| FS_OK)
+}
+
+#[cfg(unix)]
+fn permission_bits(permissions: &fs::Permissions) -> io::Result<i32> {
+    use std::os::unix::fs::PermissionsExt;
+
+    Ok((permissions.mode() & 0o7777) as i32)
+}
+
+#[cfg(unix)]
+fn change_mode(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+}
+
+/// Windows has only one flag, which makes a file read-only.
+#[cfg(windows)]
+fn permission_bits(permissions: &fs::Permissions) -> io::Result<i32> {
+    Ok(if permissions.readonly() { 0o444 } else { 0o666 })
+}
+
+#[cfg(windows)]
+fn change_mode(path: &Path, mode: u32) -> io::Result<()> {
+    let mut permissions = fs::metadata(path)?.permissions();
+    permissions.set_readonly(mode & 0o200 == 0);
+    fs::set_permissions(path, permissions)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn permission_bits(_permissions: &fs::Permissions) -> io::Result<i32> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn change_mode(_path: &Path, _mode: u32) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 enum OpenMode {
     Read,
     Write,
@@ -633,6 +735,7 @@ fn status_from_io(err: io::Error) -> i32 {
         io::ErrorKind::NotFound => FS_NOT_FOUND,
         io::ErrorKind::PermissionDenied => FS_PERMISSION_DENIED,
         io::ErrorKind::AlreadyExists => FS_ALREADY_EXISTS,
+        io::ErrorKind::CrossesDevices => FS_CROSS_DEVICE,
         io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => FS_INVALID_PATH,
         _ => FS_IO,
     }

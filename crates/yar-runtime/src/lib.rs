@@ -15,7 +15,7 @@ mod time;
 #[cfg(target_family = "wasm")]
 mod wasm;
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::ptr;
 use std::sync::{Mutex, TryLockError};
 
@@ -52,6 +52,16 @@ pub struct YarSlice {
 pub struct YarDirEntry {
     pub name: YarStr,
     pub is_dir: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct YarCommand {
+    pub argv: YarSlice,
+    pub dir: YarStr,
+    /// `NAME=value` sets a variable, and `NAME` removes it.
+    pub env: YarSlice,
+    pub terminal: u8,
 }
 
 #[repr(C)]
@@ -103,6 +113,52 @@ pub extern "C" fn yar_print(data: *const u8, len: i64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn yar_eprint(data: *const u8, len: i64) {
     write_all_locked(&STDERR_WRITE, io::stderr(), data, len, true);
+}
+
+/// Like `yar_print`, but writes at once and returns 1 if that failed.
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_stdio_write(data: *const YarStr) -> i32 {
+    let data = read_abi_in(data);
+    let bytes = match usize::try_from(data.len) {
+        Ok(0) => &[],
+        // SAFETY: the generated program passes a live Yar string.
+        Ok(len) if !data.ptr.is_null() => unsafe { std::slice::from_raw_parts(data.ptr, len) },
+        _ => runtime_fail(b"runtime failure: invalid write length\n"),
+    };
+    let _guard = STDOUT_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let mut out = io::stdout();
+    let written = without_pipe_signal(|| out.write_all(bytes).and_then(|()| out.flush()));
+    i32::from(written.is_err())
+}
+
+#[cfg(not(unix))]
+fn without_pipe_signal(write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    write()
+}
+
+/// Runs `write` so that a closed pipe is an error and does not end the program.
+/// The signal is ignored and not blocked, because macOS can give it to any thread.
+#[cfg(unix)]
+fn without_pipe_signal(write: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    // SAFETY: SIG_IGN runs no code of this program.
+    let previous = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+    let written = write();
+    // After this error, the flush at the exit must not end the program either.
+    if !matches!(&written, Err(err) if err.kind() == io::ErrorKind::BrokenPipe) {
+        // SAFETY: this restores the action that signal returned above.
+        unsafe { libc::signal(libc::SIGPIPE, previous) };
+    }
+    written
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_stdio_is_terminal(stream: i32) -> u8 {
+    u8::from(match stream {
+        0 => io::stdin().is_terminal(),
+        1 => io::stdout().is_terminal(),
+        2 => io::stderr().is_terminal(),
+        _ => false,
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -508,7 +564,7 @@ pub extern "C" fn yar_env_lookup(name: *const YarStr, out: *mut YarStr) -> i32 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn yar_process_run(
-    argv: *const YarSlice,
+    command: *const YarCommand,
     timeout_milliseconds: i64,
     max_stdout_bytes: i64,
     max_stderr_bytes: i64,
@@ -517,7 +573,7 @@ pub extern "C" fn yar_process_run(
 ) -> i32 {
     require_abi_out(out);
     process::process_run(
-        argv,
+        command,
         timeout_milliseconds,
         max_stdout_bytes,
         max_stderr_bytes,
@@ -528,13 +584,18 @@ pub extern "C" fn yar_process_run(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn yar_process_run_inherit(
-    argv: *const YarSlice,
+    command: *const YarCommand,
     timeout_milliseconds: i64,
     cancel: *mut u8,
     out: *mut i32,
 ) -> i32 {
     require_abi_out(out);
-    process::process_run_inherit(argv, timeout_milliseconds, cancel, out)
+    process::process_run_inherit(command, timeout_milliseconds, cancel, out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_process_exec(command: *const YarCommand) -> i32 {
+    process::process_exec(command)
 }
 
 #[unsafe(no_mangle)]
@@ -680,6 +741,27 @@ pub extern "C" fn yar_fs_unlock(handle: i64) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn yar_fs_rename(from: *const YarStr, to: *const YarStr) -> i32 {
     filesystem::rename(read_abi_in(from), read_abi_in(to))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_copy_file(from: *const YarStr, to: *const YarStr) -> i32 {
+    filesystem::copy_file(read_abi_in(from), read_abi_in(to))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_remove_dir(path: *const YarStr) -> i32 {
+    filesystem::remove_dir(read_abi_in(path))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_mode(path: *const YarStr, out: *mut i32) -> i32 {
+    require_abi_out(out);
+    filesystem::mode(read_abi_in(path), out)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_fs_set_mode(path: *const YarStr, mode: i32) -> i32 {
+    filesystem::set_mode(read_abi_in(path), mode)
 }
 
 #[unsafe(no_mangle)]
@@ -1050,7 +1132,7 @@ mod tests {
                 len: 0,
                 cap: 0,
             };
-            super::yar_process_run(&argv, 1, 0, 0, ptr::null_mut(), ptr::null_mut());
+            super::yar_process_run(&command(argv), 1, 0, 0, ptr::null_mut(), ptr::null_mut());
             panic!("null ABI output returned");
         }
 
@@ -2337,6 +2419,22 @@ mod tests {
         );
     }
 
+    fn command(argv: YarSlice) -> super::YarCommand {
+        super::YarCommand {
+            argv,
+            dir: YarStr {
+                ptr: ptr::null_mut(),
+                len: 0,
+            },
+            env: YarSlice {
+                ptr: ptr::null_mut(),
+                len: 0,
+                cap: 0,
+            },
+            terminal: 0,
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn process_run_captures_output_and_status() {
@@ -2359,7 +2457,7 @@ mod tests {
 
         let cancel = yar_chan_new(size_of::<bool>() as i64, 1, None);
         assert_eq!(
-            yar_process_run(&argv, 5_000, 1024, 1024, cancel, &mut out),
+            yar_process_run(&command(argv), 5_000, 1024, 1024, cancel, &mut out),
             0
         );
         assert_eq!(out.exit_code, 7);
@@ -2375,7 +2473,7 @@ mod tests {
 
         let cancel = yar_chan_new(size_of::<bool>() as i64, 1, None);
         assert_eq!(
-            yar_process_run_inherit(&argv, 5_000, cancel, &mut exit_code),
+            yar_process_run_inherit(&command(argv), 5_000, cancel, &mut exit_code),
             0
         );
         assert_eq!(exit_code, 3);
@@ -2389,7 +2487,7 @@ mod tests {
         let mut exit_code = 9_i32;
 
         assert_eq!(
-            yar_process_run_inherit(&argv, 5_000, cancel, &mut exit_code),
+            yar_process_run_inherit(&command(argv), 5_000, cancel, &mut exit_code),
             7
         );
         assert_eq!(exit_code, 0);
@@ -2403,7 +2501,7 @@ mod tests {
         let mut exit_code = 9_i32;
 
         assert_eq!(
-            yar_process_run_inherit(&argv, 20, cancel, &mut exit_code),
+            yar_process_run_inherit(&command(argv), 20, cancel, &mut exit_code),
             5
         );
         assert_eq!(exit_code, 0);
@@ -2426,7 +2524,7 @@ mod tests {
 
         let cancel = yar_chan_new(size_of::<bool>() as i64, 1, None);
         assert_eq!(
-            yar_process_run(&argv, 5_000, 1024, 1024, cancel, &mut out),
+            yar_process_run(&command(argv), 5_000, 1024, 1024, cancel, &mut out),
             3
         );
     }
@@ -2446,11 +2544,11 @@ mod tests {
             (86_400_001, 0, 0),
             (1, -1, 0),
             (1, 0, -1),
-            (1, 67_108_865, 0),
-            (1, 0, 67_108_865),
+            (1, 2_147_483_648, 0),
+            (1, 0, 2_147_483_648),
         ] {
             assert_eq!(
-                yar_process_run(&argv, timeout, stdout, stderr, cancel, &mut out),
+                yar_process_run(&command(argv), timeout, stdout, stderr, cancel, &mut out),
                 3
             );
             assert_eq!(
@@ -2470,11 +2568,14 @@ mod tests {
         }
 
         assert_eq!(
-            yar_process_run(&argv, 1, 0, 0, ptr::null_mut(), &mut out),
+            yar_process_run(&command(argv), 1, 0, 0, ptr::null_mut(), &mut out),
             3
         );
         let wrong_channel = yar_chan_new(size_of::<i64>() as i64, 1, None);
-        assert_eq!(yar_process_run(&argv, 1, 0, 0, wrong_channel, &mut out), 3);
+        assert_eq!(
+            yar_process_run(&command(argv), 1, 0, 0, wrong_channel, &mut out),
+            3
+        );
     }
 
     #[test]
@@ -2489,7 +2590,7 @@ mod tests {
         };
 
         assert_eq!(
-            yar_process_run(&argv, 5_000, 1024, 1024, cancel, &mut out),
+            yar_process_run(&command(argv), 5_000, 1024, 1024, cancel, &mut out),
             7
         );
         assert_eq!(out.exit_code, 0);
@@ -2515,13 +2616,13 @@ mod tests {
 
         let timeout_argv = runtime_slice(&["/bin/sh", "-c", "sleep 30"]);
         assert_eq!(
-            yar_process_run(&timeout_argv, 20, 1024, 1024, cancel, &mut out),
+            yar_process_run(&command(timeout_argv), 20, 1024, 1024, cancel, &mut out),
             5
         );
 
         let output_argv = runtime_slice(&["/bin/sh", "-c", "while :; do printf x; done"]);
         assert_eq!(
-            yar_process_run(&output_argv, 5_000, 1, 1024, cancel, &mut out),
+            yar_process_run(&command(output_argv), 5_000, 1, 1024, cancel, &mut out),
             6
         );
     }

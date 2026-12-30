@@ -712,19 +712,22 @@ pub fn output(command: Command, deadline: Deadline) -> Result<Output, ProcessErr
         CaptureLimits::unlimited(),
         || false,
         true,
+        false,
     )
 }
 
+/// With `use_terminal`, the program can ask a question at the terminal.
 pub fn output_with_control<F>(
     command: Command,
     deadline: Deadline,
     limits: CaptureLimits,
+    use_terminal: bool,
     cancelled: F,
 ) -> Result<Output, ProcessError>
 where
     F: FnMut() -> bool,
 {
-    output_impl(command, deadline, limits, cancelled, false)
+    output_impl(command, deadline, limits, cancelled, false, use_terminal)
 }
 
 fn output_impl<F>(
@@ -733,6 +736,7 @@ fn output_impl<F>(
     limits: CaptureLimits,
     mut cancelled: F,
     forward_signals: bool,
+    use_terminal: bool,
 ) -> Result<Output, ProcessError>
 where
     F: FnMut() -> bool,
@@ -747,6 +751,9 @@ where
     }
     let controlled = !forward_signals;
     let mut child = spawn(command, deadline, &program, forward_signals, controlled)?;
+    if use_terminal {
+        child.lend_terminal();
+    }
     let (event_tx, event_rx) = mpsc::channel();
     let stdout = match spawn_reader(
         child.child_mut().stdout().take(),
@@ -771,7 +778,7 @@ where
         Ok(stderr) => stderr,
         Err(error) => {
             child.terminate(&program)?;
-            cleanup_reader(stdout, "stdout", &program)?;
+            stop_reader(stdout, "stdout", &program)?;
             return Err(error);
         }
     };
@@ -790,14 +797,15 @@ where
             return Err(error);
         }
     };
+    child.pass_on_interrupt(status);
     let (stdout, stderr) = join_readers(
-        stdout,
-        stderr,
+        (stdout, stderr),
         &program,
         deadline,
         &mut child,
         &mut cancelled,
         &event_rx,
+        controlled,
     )?;
     Ok(Output {
         status,
@@ -836,9 +844,10 @@ where
     }
     let controlled = !forward_signals;
     let mut child = spawn(command, deadline, &program, forward_signals, controlled)?;
+    // In a pipeline, the program that reads the terminal can be another one.
     #[cfg(unix)]
-    {
-        child.terminal = child.process_group.and_then(terminal::Terminal::lend);
+    if terminal::is_standard_input() {
+        child.lend_terminal();
     }
     let result = wait(
         &mut child,
@@ -848,12 +857,8 @@ where
         None,
         controlled,
     );
-    #[cfg(unix)]
-    if let Ok(status) = &result
-        && status.signal() == Some(libc::SIGINT)
-        && let Some(terminal) = child.terminal.take()
-    {
-        terminal.pass_on_interrupt();
+    if let Ok(status) = &result {
+        child.pass_on_interrupt(*status);
     }
     result
 }
@@ -1019,7 +1024,11 @@ fn wait(
                     signal,
                 });
             }
-            child.finish(program, deadline)?;
+            if controlled {
+                child.release(program, deadline)?;
+            } else {
+                child.finish(program, deadline)?;
+            }
             return Ok(status);
         }
 
@@ -1185,13 +1194,13 @@ enum ReaderEvent {
 }
 
 fn join_readers(
-    stdout: Option<ReaderHandle>,
-    stderr: Option<ReaderHandle>,
+    (stdout, stderr): (Option<ReaderHandle>, Option<ReaderHandle>),
     program: &OsStr,
     deadline: Deadline,
     child: &mut ChildGuard,
     cancelled: &mut impl FnMut() -> bool,
     events: &mpsc::Receiver<ReaderEvent>,
+    controlled: bool,
 ) -> Result<(Vec<u8>, Vec<u8>), ProcessError> {
     #[cfg(windows)]
     let _ = child;
@@ -1231,6 +1240,14 @@ fn join_readers(
         }
         let now = Instant::now();
         if deadline.expired(now) {
+            if controlled {
+                // The program ended in time. Only a process that it left running
+                // still holds the output open.
+                return Ok((
+                    stop_reader(stdout, "stdout", program)?,
+                    stop_reader(stderr, "stderr", program)?,
+                ));
+            }
             let trigger = ProcessError::TimedOut {
                 program: program.to_owned(),
                 timeout: deadline.timeout(),
@@ -1285,18 +1302,19 @@ fn cleanup_readers(
     stderr: Option<ReaderHandle>,
     program: &OsStr,
 ) -> Result<(), ProcessError> {
-    let stdout_error = cleanup_reader(stdout, "stdout", program).err();
-    let stderr_error = cleanup_reader(stderr, "stderr", program).err();
+    let stdout_error = stop_reader(stdout, "stdout", program).err();
+    let stderr_error = stop_reader(stderr, "stderr", program).err();
     stdout_error.or(stderr_error).map_or(Ok(()), Err)
 }
 
-fn cleanup_reader(
+/// Returns what the reader has so far.
+fn stop_reader(
     reader: Option<ReaderHandle>,
     stream: &'static str,
     program: &OsStr,
-) -> Result<(), ProcessError> {
+) -> Result<Vec<u8>, ProcessError> {
     let Some(reader) = reader else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     reader.stop.store(true, Ordering::Release);
     let expires_at = Instant::now()
@@ -1315,19 +1333,7 @@ fn cleanup_reader(
         }
         thread::sleep(POLL_INTERVAL);
     }
-    match reader.join.join() {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(source)) => Err(ProcessError::Capture {
-            program: program.to_owned(),
-            stream,
-            source,
-        }),
-        Err(_) => Err(ProcessError::Capture {
-            program: program.to_owned(),
-            stream,
-            source: io::Error::other("reader thread panicked"),
-        }),
-    }
+    join_finished_reader(Some(reader), stream, program)
 }
 
 struct ChildGuard {
@@ -1341,6 +1347,31 @@ struct ChildGuard {
 }
 
 impl ChildGuard {
+    fn lend_terminal(&mut self) {
+        #[cfg(unix)]
+        {
+            self.terminal = self.process_group.and_then(terminal::Terminal::lend);
+        }
+    }
+
+    /// Call this when the child ended by itself.
+    ///
+    /// Ends this program too if Ctrl-C ended a child that had the terminal.
+    fn pass_on_interrupt(&mut self, status: ExitStatus) {
+        #[cfg(unix)]
+        if status.code().is_some()
+            && let Some(terminal) = &mut self.terminal
+        {
+            terminal.keep_settings();
+        } else if status.signal() == Some(libc::SIGINT)
+            && let Some(terminal) = self.terminal.take()
+        {
+            terminal.pass_on_interrupt();
+        }
+        #[cfg(not(unix))]
+        let _ = status;
+    }
+
     fn child_mut(&mut self) -> &mut dyn ChildWrapper {
         self.child.as_deref_mut().expect("live child")
     }
@@ -1574,6 +1605,20 @@ impl ChildGuard {
         }
     }
 
+    /// Leaves the processes running that a program started and did not wait for.
+    #[cfg(unix)]
+    fn release(&mut self, _program: &OsStr, _deadline: Deadline) -> Result<(), ProcessError> {
+        self.child = None;
+        self.process_group = None;
+        Ok(())
+    }
+
+    /// The Job Object that contains these processes ends together with the child.
+    #[cfg(windows)]
+    fn release(&mut self, program: &OsStr, deadline: Deadline) -> Result<(), ProcessError> {
+        self.finish(program, deadline)
+    }
+
     fn terminate_best_effort(&mut self) {
         let Some(mut child) = self.child.take() else {
             return;
@@ -1744,6 +1789,29 @@ mod tests {
                 let _ = read("echo ready >/dev/tty; read -r line </dev/tty");
                 std::process::exit(3);
             }
+            #[cfg(unix)]
+            Ok("question") => {
+                let ask = |script: &str, milliseconds| {
+                    let mut command = Command::new("sh");
+                    command.args(["-c", script]);
+                    let deadline = Deadline::after(Duration::from_millis(milliseconds)).unwrap();
+                    output_with_control(command, deadline, CaptureLimits::new(99, 99), true, || {
+                        false
+                    })
+                };
+                let answer = ask("read -r line </dev/tty; echo \"$line\"", 5000).unwrap();
+                assert_eq!(answer.stdout, b"hello\n");
+                let echo = || {
+                    ask("stty -a </dev/tty | grep -c -w -e -echo", 5000)
+                        .unwrap()
+                        .stdout
+                };
+                assert_eq!(echo(), b"0\n");
+                let killed = ask("stty -echo </dev/tty; sleep 30", 1000);
+                assert!(matches!(killed, Err(ProcessError::TimedOut { .. })));
+                assert_eq!(echo(), b"0\n");
+                std::process::exit(3);
+            }
             #[cfg(target_os = "linux")]
             Ok("subreaper-timeout") => {
                 // SAFETY: this affects only the isolated probe process.
@@ -1816,7 +1884,7 @@ mod tests {
         .unwrap();
         thread::sleep(Duration::from_millis(20));
 
-        cleanup_reader(reader, "stdout", OsStr::new("probe")).unwrap();
+        stop_reader(reader, "stdout", OsStr::new("probe")).unwrap();
     }
 
     #[test]
@@ -1829,6 +1897,7 @@ mod tests {
             command,
             Deadline::after(Duration::from_secs(5)).unwrap(),
             CaptureLimits::new(4096, 2048),
+            false,
             || false,
         )
         .unwrap_err();
@@ -1894,6 +1963,7 @@ mod tests {
             command,
             Deadline::none(),
             CaptureLimits::new(4096, 0),
+            false,
             || false,
         )
         .unwrap_err();
@@ -1959,6 +2029,29 @@ mod tests {
         assert!(!status.success(), "descendant {pid} survived parent exit");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_ended_counts_although_a_process_that_it_left_holds_the_output() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 30 & echo $!"]);
+        let deadline = Deadline::after(Duration::from_secs(1)).unwrap();
+        let limits = CaptureLimits::new(99, 99);
+        let output = output_with_control(command, deadline, limits, false, || false).unwrap();
+
+        assert!(output.status.success());
+        let pid = String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // SAFETY: the process is the live `sleep` from above.
+        assert_eq!(
+            unsafe { libc::kill(pid, libc::SIGKILL) },
+            0,
+            "it was stopped"
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn timeout_terminates_descendants_in_the_job() {
@@ -2018,14 +2111,43 @@ mod tests {
     fn an_inherited_terminal_belongs_to_the_child_while_it_runs() {
         use std::{
             io::{BufRead, BufReader},
-            os::{
-                fd::{FromRawFd, OwnedFd},
-                unix::process::ExitStatusExt,
-            },
+            os::unix::process::ExitStatusExt,
         };
 
+        let mut command = probe_command("terminal");
+        command.stdout(Stdio::null());
+        let (mut probe, master) = spawn_at_terminal(command, libc::STDIN_FILENO);
+        (&master).write_all(b"hello\n").unwrap();
+        // Read to the end: macOS keeps the probe until its output is read.
+        for line in BufReader::new(&master).lines().map_while(Result::ok) {
+            if line.contains("ready") {
+                (&master).write_all(&[3]).unwrap();
+            }
+        }
+        assert_eq!(probe.wait().unwrap().signal(), Some(libc::SIGINT));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_captured_program_asks_at_the_terminal_and_cannot_leave_it_without_echo() {
+        let mut command = probe_command("question");
+        command.stdin(Stdio::null());
+        let (mut probe, mut master) = spawn_at_terminal(command, libc::STDERR_FILENO);
+        master.write_all(b"hello\n").unwrap();
+        // Read to the end: macOS keeps the probe until its output is read.
+        let mut output = Vec::new();
+        let _ = master.read_to_end(&mut output);
+        let output = String::from_utf8_lossy(&output);
+        assert_eq!(probe.wait().unwrap().code(), Some(3), "{output}");
+    }
+
+    /// Starts a session whose terminal is the given standard stream.
+    #[cfg(unix)]
+    fn spawn_at_terminal(mut command: Command, stream: i32) -> (std::process::Child, fs::File) {
+        use std::os::fd::{FromRawFd, OwnedFd};
+
         let (mut master, mut slave) = (0, 0);
-        // SAFETY: openpty writes two descriptors, which this test then owns.
+        // SAFETY: openpty writes two descriptors, which this function then owns.
         let (master, slave) = unsafe {
             let null = std::ptr::null_mut();
             assert_eq!(
@@ -2040,27 +2162,21 @@ mod tests {
             );
             (fs::File::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
         };
-        let mut command = probe_command("terminal");
-        command.stdin(slave).stdout(Stdio::null());
+        if stream == libc::STDIN_FILENO {
+            command.stdin(slave);
+        } else {
+            command.stderr(slave);
+        }
         // SAFETY: both calls are async-signal-safe.
         unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+            command.pre_exec(move || {
+                if libc::setsid() < 0 || libc::ioctl(stream, libc::TIOCSCTTY as _, 0) < 0 {
                     return Err(io::Error::last_os_error());
                 }
                 Ok(())
             });
         }
-        let mut probe = command.spawn().unwrap();
-        drop(command);
-        (&master).write_all(b"hello\n").unwrap();
-        // Read to the end: macOS keeps the probe until its output is read.
-        for line in BufReader::new(&master).lines().map_while(Result::ok) {
-            if line.contains("ready") {
-                (&master).write_all(&[3]).unwrap();
-            }
-        }
-        assert_eq!(probe.wait().unwrap().signal(), Some(libc::SIGINT));
+        (command.spawn().unwrap(), master)
     }
 
     #[cfg(target_os = "linux")]

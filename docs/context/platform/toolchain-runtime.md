@@ -124,7 +124,7 @@
 
 ## Runtime Surface
 
-- Runtime ABI 7 passes every aggregate input and output through explicit
+- Runtime ABI 10 passes every aggregate input and output through explicit
   caller-owned pointers. Generated LLVM therefore does not depend on
   target-specific aggregate argument or return conventions at the Rust/C
   boundary. Runtime calls read input slots during the call and initialize
@@ -139,6 +139,9 @@
   immediately exits with status `1`.
 - `yar_eprint(const char *data, long long len)` writes string data to stderr
   when the length is positive and flushes stderr.
+- `yar_stdio_write(const yar_str *data)` writes and flushes stdout. It ignores
+  `SIGPIPE` during the call, so a closed pipe is a status and not a signal.
+- `yar_stdio_is_terminal(int32_t stream)` tells if a standard stream is a terminal.
 - The generated native `main` wrapper accepts `argc` / `argv`, forwards
   arguments to `yar_set_args(int32_t argc, char **argv)`, calls user
   `yar.main()`, and then calls `yar_main_exit(void)`, which flushes stdout and
@@ -293,6 +296,9 @@ long long b_len, YarStr *out)` allocates and writes a new string containing the
 - `yar_fs_mkdir_all(const yar_str *path)` creates a directory tree.
 - `yar_fs_remove_all(const yar_str *path)` recursively removes a file or directory
   tree. It removes a link and not its target.
+- `yar_fs_copy_file`, `yar_fs_remove_dir`, `yar_fs_mode`, and `yar_fs_set_mode`
+  copy one file with its permissions, remove an empty directory, and read and
+  change permissions.
 - `yar_fs_temp_dir(const yar_str *prefix, yar_str *out)` creates one temporary
   directory under `TMPDIR` or `/tmp`.
 - `yar_fs_open_read(const yar_str *path, int64_t *out)` opens a file for streaming
@@ -324,11 +330,13 @@ long long b_len, YarStr *out)` allocates and writes a new string containing the
 
 - `yar_process_args(yar_slice *out)` copies the full host argument vector,
   including `argv[0]`, into a runtime-managed `[]str`.
-- `yar_process_run` receives argv, validated timeout/capture limits, a close-only
+- `yar_process_run` receives a command, which holds argv, a directory,
+  environment changes, and a terminal flag, with validated timeout/capture limits, a close-only
   cancellation signal, and a result out-pointer. It drains bounded stdout and
   stderr concurrently.
-- `yar_process_run_inherit` receives argv, a timeout, a cancellation signal,
+- `yar_process_run_inherit` receives a command, a timeout, a cancellation signal,
   and an exit-code out-pointer while inheriting stdin/stdout/stderr.
+- `yar_process_exec(const yar_command *command)` returns only a failure status.
 - `yar_env_lookup(const yar_str *name, yar_str *out)` looks up one environment
   variable and returns a stable host-process status code.
 - Host-process status codes map in code generation to package-owned
@@ -342,7 +350,9 @@ long long b_len, YarStr *out)` allocates and writes a new string containing the
   assigned to a kill-on-close Job Object before they resume. When standard input
   is the controlling terminal, an inherited run makes the child group the
   foreground group until it ends, suspends the caller together with the child, and
-  passes on an interrupt that ends the child. Environment lookup
+  passes on an interrupt that ends the child. A captured run does the same with
+  `/dev/tty` if the command asks for the terminal. A child that did not end by
+  itself gets the terminal settings from before its start restored. Environment lookup
   remains a separate Rust host operation.
 
 ### Networking Runtime

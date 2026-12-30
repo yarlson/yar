@@ -492,6 +492,7 @@ name = "yar-runtime"
 version = "0.1.4"
 dependencies = [
  "cc",
+ "libc",
  "yar-process-control",
 ]
 

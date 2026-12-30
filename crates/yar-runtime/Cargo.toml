@@ -10,5 +10,8 @@ crate-type = ["rlib", "staticlib"]
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 yar-process-control = { path = "../yar-process-control" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [build-dependencies]
 cc = "1"

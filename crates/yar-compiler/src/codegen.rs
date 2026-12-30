@@ -383,6 +383,13 @@ impl Generator<'_> {
         out.push_str("declare void @yar_process_args(ptr)\n");
         out.push_str("declare i32 @yar_process_run(ptr, i64, i64, i64, ptr, ptr)\n");
         out.push_str("declare i32 @yar_process_run_inherit(ptr, i64, ptr, ptr)\n");
+        out.push_str("declare i32 @yar_process_exec(ptr)\n");
+        out.push_str("declare i32 @yar_stdio_write(ptr)\n");
+        out.push_str("declare i1 @yar_stdio_is_terminal(i32)\n");
+        out.push_str("declare i32 @yar_fs_copy_file(ptr, ptr)\n");
+        out.push_str("declare i32 @yar_fs_remove_dir(ptr)\n");
+        out.push_str("declare i32 @yar_fs_mode(ptr, ptr)\n");
+        out.push_str("declare i32 @yar_fs_set_mode(ptr, i32)\n");
         out.push_str("declare i32 @yar_env_lookup(ptr, ptr)\n");
         out.push_str("declare ptr @yar_taskgroup_new(i64, ptr)\n");
         out.push_str("declare void @yar_taskgroup_spawn(ptr, ptr, ptr)\n");
@@ -4731,13 +4738,42 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                     format!("ptr {path}"),
                 )
             }
-            "fs.rename" => {
+            "fs.remove_dir" => {
+                let path = self.emit_str_abi_input("fs.remove_dir.path", &args[0]);
+                self.emit_host_status_call(
+                    signature,
+                    "fs.remove_dir",
+                    "yar_fs_remove_dir",
+                    format!("ptr {path}"),
+                )
+            }
+            "fs.mode" => {
+                let path = self.emit_str_abi_input("fs.mode.path", &args[0]);
+                self.emit_host_out_call(
+                    signature,
+                    "fs.mode",
+                    "i32",
+                    "yar_fs_mode",
+                    format!("ptr {path}"),
+                )
+            }
+            "fs.set_mode" => {
+                let path = self.emit_str_abi_input("fs.set_mode.path", &args[0]);
+                self.emit_host_status_call(
+                    signature,
+                    "fs.set_mode",
+                    "yar_fs_set_mode",
+                    format!("ptr {path}, i32 {}", args[1].repr),
+                )
+            }
+            "fs.rename" | "fs.copy_file" => {
+                let function = signature.full_name.replace('.', "_");
                 let from = self.emit_str_abi_input("fs.rename.from", &args[0]);
                 let to = self.emit_str_abi_input("fs.rename.to", &args[1]);
                 self.emit_host_status_call(
                     signature,
                     "fs.rename",
-                    "yar_fs_rename",
+                    &format!("yar_{function}"),
                     format!("ptr {from}, ptr {to}"),
                 )
             }
@@ -4811,13 +4847,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 ))
             }
             "process.run" => {
-                let argv = self.temp("process.run.argv");
-                self.body
-                    .push_str(&format!("  %{argv} = alloca %yar.slice\n"));
-                self.body.push_str(&format!(
-                    "  store %yar.slice {}, ptr %{argv}\n",
-                    args[0].repr
-                ));
+                let command = self.emit_process_command(&args[0])?;
                 let timeout = self.emit_struct_field_extract(
                     "process.run.timeout",
                     &args[1],
@@ -4844,7 +4874,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 ));
                 let status = self.temp("process.run.status");
                 self.body.push_str(&format!(
-                    "  %{status} = call i32 @yar_process_run(ptr %{argv}, i64 {}, i64 {}, i64 {}, ptr {}, ptr %{out})\n",
+                    "  %{status} = call i32 @yar_process_run(ptr {command}, i64 {}, i64 {}, i64 {}, ptr {}, ptr %{out})\n",
                     timeout.repr, max_stdout.repr, max_stderr.repr, cancellation.repr
                 ));
                 let value = self.temp("process.run.value");
@@ -4858,13 +4888,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 )
             }
             "process.run_inherit" => {
-                let argv = self.temp("process.run_inherit.argv");
-                self.body
-                    .push_str(&format!("  %{argv} = alloca %yar.slice\n"));
-                self.body.push_str(&format!(
-                    "  store %yar.slice {}, ptr %{argv}\n",
-                    args[0].repr
-                ));
+                let command = self.emit_process_command(&args[0])?;
                 let out = self.temp("process.run_inherit.out");
                 self.body.push_str(&format!("  %{out} = alloca i32\n"));
                 self.body.push_str(&format!("  store i32 0, ptr %{out}\n"));
@@ -4875,7 +4899,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                     "signal",
                 )?;
                 self.body.push_str(&format!(
-                    "  %{status} = call i32 @yar_process_run_inherit(ptr %{argv}, i64 {}, ptr {}, ptr %{out})\n",
+                    "  %{status} = call i32 @yar_process_run_inherit(ptr {command}, i64 {}, ptr {}, ptr %{out})\n",
                     args[1].repr, cancellation.repr
                 ));
                 let value = self.temp("process.run_inherit.value");
@@ -4886,6 +4910,15 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                     &signature.return_type,
                     &format!("%{status}"),
                     Some(&format!("%{value}")),
+                )
+            }
+            "process.exec" => {
+                let command = self.emit_process_command(&args[0])?;
+                self.emit_host_status_call(
+                    signature,
+                    "process.exec",
+                    "yar_process_exec",
+                    format!("ptr {command}"),
                 )
             }
             "env.lookup" => {
@@ -4907,6 +4940,23 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                     &format!("%{status}"),
                     Some(&format!("%{value}")),
                 )
+            }
+            "stdio.write" => {
+                let message = self.emit_str_abi_input("stdio.write.message", &args[0]);
+                self.emit_host_status_call(
+                    signature,
+                    "stdio.write",
+                    "yar_stdio_write",
+                    format!("ptr {message}"),
+                )
+            }
+            "stdio.is_terminal" => {
+                let value = self.temp("stdio.is_terminal");
+                self.body.push_str(&format!(
+                    "  %{value} = call i1 @yar_stdio_is_terminal(i32 {})\n",
+                    args[0].repr
+                ));
+                Ok(Value::plain("bool".to_string(), format!("%{value}")))
             }
             "stdio.eprint" => {
                 let ptr = self.temp("eprint.ptr");
@@ -5137,6 +5187,16 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
         self.body
             .push_str(&format!("  store %yar.str {}, ptr %{slot}\n", value.repr));
         format!("%{slot}")
+    }
+
+    fn emit_process_command(&mut self, command: &Value) -> Result<String, CodegenError> {
+        let type_ = self.llvm_type(&command.type_)?;
+        let slot = self.temp("process.command");
+        self.body.push_str(&format!(
+            "  %{slot} = alloca {type_}\n  store {type_} {}, ptr %{slot}\n",
+            command.repr
+        ));
+        Ok(format!("%{slot}"))
     }
 
     fn emit_host_status_call(
@@ -5599,6 +5659,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             .to_string();
         let mappings = if is_fs_host_intrinsic(full_name) {
             &[
+                (8, "CrossDevice"),
                 (7, "Closed"),
                 (6, "InvalidArgument"),
                 (4, "InvalidPath"),
@@ -5632,6 +5693,8 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 (2, "Timeout"),
                 (1, "ConnectionRefused"),
             ][..]
+        } else if full_name == "stdio.write" {
+            &[][..]
         } else if is_time_host_intrinsic(full_name) {
             &[(2, "InvalidArgument"), (3, "Canceled"), (1, "Overflow")][..]
         } else {
@@ -6833,6 +6896,8 @@ fn host_error_owner(name: &str) -> Option<&'static str> {
         Some("net")
     } else if is_time_host_intrinsic(name) {
         Some("time")
+    } else if name == "stdio.write" {
+        Some("stdio")
     } else {
         None
     }
@@ -6874,11 +6939,15 @@ fn is_fs_host_intrinsic(name: &str) -> bool {
             | "fs.read_link"
             | "fs.real_path"
             | "fs.file_id"
+            | "fs.copy_file"
+            | "fs.remove_dir"
+            | "fs.mode"
+            | "fs.set_mode"
     )
 }
 
 fn is_process_host_intrinsic(name: &str) -> bool {
-    matches!(name, "process.run" | "process.run_inherit")
+    matches!(name, "process.run" | "process.run_inherit" | "process.exec")
 }
 
 fn is_env_host_intrinsic(name: &str) -> bool {
@@ -7088,6 +7157,7 @@ mod tests {
         "testdata/slices/main.yar",
         "testdata/stdlib_conv/main.yar",
         "testdata/stdlib_crypto/main.yar",
+        "testdata/stdlib_fs_copy/main.yar",
         "testdata/stdlib_fs_links/main.yar",
         "testdata/stdlib_fs_path/main.yar",
         "testdata/stdlib_http/main.yar",
@@ -7097,6 +7167,7 @@ mod tests {
         "testdata/stdlib_io/main.yar",
         "testdata/stdlib_json/main.yar",
         "testdata/stdlib_net/main.yar",
+        "testdata/stdlib_process_command/main.yar",
         "testdata/stdlib_process_env/main.yar",
         "testdata/stdlib_sort/main.yar",
         "testdata/stdlib_sql/main.yar",
@@ -7167,6 +7238,7 @@ mod tests {
                     | "testdata/pointers/main.yar"
                     | "testdata/slices/main.yar"
                     | "testdata/stdlib_conv/main.yar"
+                    | "testdata/stdlib_fs_copy/main.yar"
                     | "testdata/stdlib_fs_links/main.yar"
                     | "testdata/stdlib_fs_path/main.yar"
                     | "testdata/stdlib_http/main.yar"
@@ -7174,6 +7246,7 @@ mod tests {
                     | "testdata/stdlib_io/main.yar"
                     | "testdata/stdlib_json/main.yar"
                     | "testdata/stdlib_net/main.yar"
+                    | "testdata/stdlib_process_command/main.yar"
                     | "testdata/stdlib_process_env/main.yar"
                     | "testdata/stdlib_sort/main.yar"
                     | "testdata/stdlib_strings/main.yar"
@@ -7207,8 +7280,8 @@ fn main() !i32 {
     host_args := process.args()
     limits := process.limits(1000, 64, 64)?
     cancellation := process.cancellation()
-    result := process.run([]str{"tool"}, limits, cancellation)?
-    code := process.run_inherit([]str{"tool"}, 1000, cancellation)?
+    result := process.run(process.Command{argv: []str{"tool"}}, limits, cancellation)?
+    code := process.run_inherit(process.Command{argv: []str{"tool"}}, 1000, cancellation)?
     value := env.lookup("HOME")?
     stdio.eprint(value)
     return result.exit_code + code + len(host_args)
@@ -7222,12 +7295,12 @@ fn main() !i32 {
             "declare i32 @yar_env_lookup(ptr, ptr)",
             "declare void @yar_eprint(ptr, i64)",
             "call void @yar_process_args(ptr %",
-            "call i32 @yar_process_run(ptr %process.run.argv",
+            "call i32 @yar_process_run(ptr %process.command",
             "i64 %process.run.timeout",
             "i64 %process.run.max_stdout",
             "i64 %process.run.max_stderr",
             "ptr %process.run.cancellation",
-            "call i32 @yar_process_run_inherit(ptr %process.run_inherit.argv",
+            "call i32 @yar_process_run_inherit(ptr %process.command",
             "ptr %process.run_inherit.cancellation",
             "call i32 @yar_env_lookup(ptr %",
             "call void @yar_eprint(ptr %",

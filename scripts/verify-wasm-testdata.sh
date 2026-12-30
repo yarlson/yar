@@ -15,9 +15,9 @@ mkdir -p "$work/native" "$work/root/tmp"
 host_target="$(rustc -vV | sed -n 's/^host: //p')"
 cp "$target_dir/release/libyar_runtime.a" "runtime-bundles/$host_target/yar-runtime.toml" "$work/native/"
 
-# These programs open sockets, make symbolic links, or have tasks that must run
-# at the same time.
-unsupported=" concurrency_collection derive_http memory_tasks race stdlib_fs_links stdlib_http stdlib_http_client stdlib_http_tls stdlib_net "
+# These programs open sockets, start programs, make symbolic links, or have tasks
+# that must run at the same time.
+unsupported=" concurrency_collection derive_http memory_tasks race stdlib_fs_copy stdlib_fs_links stdlib_http stdlib_http_client stdlib_http_tls stdlib_net stdlib_process_command "
 
 checked=0
 failed=0

@@ -1,8 +1,16 @@
-use std::{mem::MaybeUninit, ptr, thread};
+use std::{
+    fs::{File, OpenOptions},
+    mem::MaybeUninit,
+    os::fd::AsRawFd,
+    ptr, thread,
+};
 
-/// Lends the terminal on standard input to a child in its own process group. The
+/// Lends the controlling terminal to a child in its own process group. The
 /// kernel stops a process of another group as soon as it reads the terminal.
 pub(crate) struct Terminal {
+    device: File,
+    /// A child that was killed could not turn the echo on again, for example.
+    settings: Option<libc::termios>,
     own_group: i32,
     child_group: i32,
     lent: bool,
@@ -10,12 +18,18 @@ pub(crate) struct Terminal {
 }
 
 impl Terminal {
-    /// Returns `None` when standard input is not the controlling terminal.
+    /// Returns `None` when this process has no controlling terminal.
     pub(crate) fn lend(child_group: i32) -> Option<Self> {
         // SAFETY: getpgrp only reads the state of this process.
         let own_group = unsafe { libc::getpgrp() };
-        foreground_group()?;
+        let device = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .ok()?;
         let mut terminal = Self {
+            settings: read_settings(&device),
+            device,
             own_group,
             child_group,
             lent: false,
@@ -33,7 +47,7 @@ impl Terminal {
             self.take_back();
             // The child can read before it gets the terminal. That is no suspension.
             let too_early = matches!(signal, libc::SIGTTIN | libc::SIGTTOU)
-                && foreground_group() == Some(self.own_group);
+                && self.foreground_group() == Some(self.own_group);
             if !too_early {
                 // SAFETY: group 0 is the group of this process. The kernel ignores
                 // the signal if no shell could continue the group.
@@ -54,11 +68,16 @@ impl Terminal {
         }
     }
 
+    /// The child ended by itself, so it chose the settings that the terminal has.
+    pub(crate) fn keep_settings(&mut self) {
+        self.settings = None;
+    }
+
     fn resume_child(&mut self) {
-        if !self.child_stopped || foreground_group() != Some(self.own_group) {
+        if !self.child_stopped || self.foreground_group() != Some(self.own_group) {
             return;
         }
-        self.lent = set_foreground_group(self.child_group);
+        self.lent = self.set_foreground_group(self.child_group);
         self.child_stopped = false;
         // SAFETY: a negative PID targets only the group of the child.
         unsafe { libc::kill(-self.child_group, libc::SIGCONT) };
@@ -66,8 +85,33 @@ impl Terminal {
 
     fn take_back(&mut self) {
         if self.lent {
-            set_foreground_group(self.own_group);
+            self.set_foreground_group(self.own_group);
             self.lent = false;
+        }
+    }
+
+    fn foreground_group(&self) -> Option<i32> {
+        // SAFETY: tcgetpgrp only reads the state of the terminal.
+        let group = unsafe { libc::tcgetpgrp(self.device.as_raw_fd()) };
+        (group >= 0).then_some(group)
+    }
+
+    /// A background process gets SIGTTOU for this call unless it blocks the signal.
+    fn set_foreground_group(&self, group: i32) -> bool {
+        let mut blocked = MaybeUninit::<libc::sigset_t>::uninit();
+        let mut previous = MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: the signal sets are initialized before they are read, and the mask
+        // of this thread is restored.
+        unsafe {
+            libc::sigemptyset(blocked.as_mut_ptr());
+            libc::sigaddset(blocked.as_mut_ptr(), libc::SIGTTOU);
+            let mask = libc::SIG_BLOCK;
+            if libc::pthread_sigmask(mask, blocked.as_ptr(), previous.as_mut_ptr()) != 0 {
+                return false;
+            }
+            let result = libc::tcsetpgrp(self.device.as_raw_fd(), group);
+            libc::pthread_sigmask(libc::SIG_SETMASK, previous.as_ptr(), ptr::null_mut());
+            result == 0
         }
     }
 
@@ -90,31 +134,26 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        let was_lent = self.lent;
         self.take_back();
-    }
-}
-
-fn foreground_group() -> Option<i32> {
-    // SAFETY: tcgetpgrp only reads the state of the terminal.
-    let group = unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) };
-    (group >= 0).then_some(group)
-}
-
-/// A background process gets SIGTTOU for this call unless it blocks the signal.
-fn set_foreground_group(group: i32) -> bool {
-    let mut blocked = MaybeUninit::<libc::sigset_t>::uninit();
-    let mut previous = MaybeUninit::<libc::sigset_t>::uninit();
-    // SAFETY: the signal sets are initialized before they are read, and the mask
-    // of this thread is restored.
-    unsafe {
-        libc::sigemptyset(blocked.as_mut_ptr());
-        libc::sigaddset(blocked.as_mut_ptr(), libc::SIGTTOU);
-        let mask = libc::SIG_BLOCK;
-        if libc::pthread_sigmask(mask, blocked.as_ptr(), previous.as_mut_ptr()) != 0 {
-            return false;
+        if was_lent && let Some(settings) = &self.settings {
+            // SAFETY: tcgetattr filled the settings of this open terminal.
+            unsafe { libc::tcsetattr(self.device.as_raw_fd(), libc::TCSANOW, settings) };
         }
-        let result = libc::tcsetpgrp(libc::STDIN_FILENO, group);
-        libc::pthread_sigmask(libc::SIG_SETMASK, previous.as_ptr(), ptr::null_mut());
-        result == 0
     }
+}
+
+fn read_settings(device: &File) -> Option<libc::termios> {
+    let mut settings = MaybeUninit::uninit();
+    // SAFETY: tcgetattr fills the settings if it returns 0.
+    unsafe {
+        (libc::tcgetattr(device.as_raw_fd(), settings.as_mut_ptr()) == 0)
+            .then(|| settings.assume_init())
+    }
+}
+
+/// Whether standard input is the controlling terminal.
+pub(crate) fn is_standard_input() -> bool {
+    // SAFETY: tcgetpgrp only reads the state of the terminal.
+    unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) >= 0 }
 }

@@ -130,6 +130,15 @@ while IFS= read -r fixture; do
       cat "$stderr" >&2
       exit 1
     fi
+  elif [ "$fixture" = "testdata/stdlib_process_command/main.yar" ]; then
+    # The program ends as "sh -c 'exit 7'".
+    status=0
+    "$output" >"$stdout" 2>"$stderr" || status=$?
+    if [ "$status" -ne 7 ]; then
+      echo "fixture exited with $status instead of 7: $fixture" >&2
+      cat "$stderr" >&2
+      exit 1
+    fi
   else
     if ! "$output" >"$stdout" 2>"$stderr"; then
       echo "fixture failed: $fixture" >&2

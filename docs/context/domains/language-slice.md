@@ -356,7 +356,7 @@ package (`conv.byte_to_str`, `conv.to_i64`, `conv.to_i32`).
 - `fs.stat` returns `!fs.EntryKind`, where `EntryKind` cases are `File`,
   `Directory`, and `Other`.
 - Host filesystem failures surface through ordinary `error` values using stable
-  names: `NotFound`, `PermissionDenied`, `AlreadyExists`, `InvalidPath`,
+  names: `NotFound`, `PermissionDenied`, `AlreadyExists`, `CrossDevice`, `InvalidPath`,
   `InvalidArgument`, `Closed`, and `IO`.
 - `io` defines stream interfaces (`Reader`, `Writer`, `Closer`,
   `ReadCloser`, `WriteCloser`, and `ReadWriter`) plus `copy`, `read_all`, and
@@ -366,7 +366,8 @@ package (`conv.byte_to_str`, `conv.to_i64`, `conv.to_i32`).
   also require independent bounded stdout/stderr caps.
 - `process.Result` has `exit_code i32`, `stdout str`, and `stderr str`.
 - `env.lookup(str)` returns `!str`.
-- `stdio.eprint(str)` writes to stderr and returns `void`.
+- `stdio.eprint(str)` writes to stderr and returns `void`. `stdio.write(str)`
+  writes to stdout and returns `!void`.
 - `net` provides TCP networking primitives for listening, accepting,
   connecting, reading, writing, closing, inspecting addresses, setting
   per-operation timeouts and fixed deadlines, and DNS resolution. It also

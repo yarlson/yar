@@ -314,7 +314,9 @@ fs.read_dir(path str) ![]fs.DirEntry
 fs.stat(path str) !fs.EntryKind
 fs.mkdir_all(path str) !void
 fs.remove_all(path str) !void
+fs.remove_dir(path str) !void
 fs.rename(from str, to str) !void
+fs.copy(from str, to str) !void
 fs.temp_dir(prefix str) !str
 
 fs.symlink(target str, path str) !void
@@ -322,11 +324,22 @@ fs.read_link(path str) !str
 fs.lstat(path str) !fs.EntryKind
 fs.real_path(path str) !str
 fs.file_id(path str) !str
+
+fs.mode(path str) !i32
+fs.set_mode(path str, mode i32) !void
 ```
 
 - A `fs.DirEntry` has the fields `name str` and `is_dir bool`. `fs.EntryKind` is an enum
   with the cases `File`, `Directory`, `Symlink`, and `Other`.
-- `rename` replaces a file that has the new name.
+- `rename` replaces a file that has the new name. It cannot move anything to another
+  disk, and then returns `CrossDevice`. Use `copy` and `remove_all` in that case.
+- `copy` copies a file, a link, or a directory with everything in it, and keeps the
+  permissions. It returns `AlreadyExists` if something is at `to`, and
+  `InvalidArgument` for a special file such as a socket or if `to` is inside `from`. If it fails halfway, the
+  part it copied stays there.
+- `remove_dir` removes a directory only if it is empty.
+- `mode` returns the Unix permissions as a number, so `rw-r--r--` is 420. Windows only
+  knows whether something is read-only, so `mode` returns 438, or 292 if it is.
 - `symlink` creates a link at `path`, and returns `AlreadyExists` if something is
   there. A relative `target` starts at the directory of the link and does not have
   to exist.
@@ -338,9 +351,10 @@ fs.file_id(path str) !str
 - `file_id` returns the same text for every path to one file, including hard links
   and other spellings on a disk that ignores case. On Windows, two hard links have
   different texts.
-- On WebAssembly, `symlink`, `real_path`, and `file_id` return `IO`.
-- The errors are `NotFound`, `PermissionDenied`, `AlreadyExists`, `InvalidPath`,
-  `InvalidArgument`, `IO`, and `error.Closed`.
+- On WebAssembly, `symlink`, `real_path`, `file_id`, `mode`, and
+  `set_mode` return `IO`, and `copy` works only for files.
+- The errors are `NotFound`, `PermissionDenied`, `AlreadyExists`, `CrossDevice`,
+  `InvalidPath`, `InvalidArgument`, `IO`, and `error.Closed`.
 
 **For testable code**, use the [service](YAR.md#services) `fs.Files` instead of the
 functions above. It has `read_file`, `write_file`, and `remove_all`. Programs provide
@@ -416,9 +430,15 @@ io.close_quiet(c io.Closer) void
 
 ```text
 stdio.eprint(msg str) void
+stdio.write(msg str) !void
+stdio.is_terminal(stream i32) bool
 ```
 
-`eprint` writes to standard error. For standard output, use the builtin `print`.
+`eprint` writes to standard error. For standard output, use the builtin `print`, or
+`write` if you need to know whether the text got there. `write` returns `IO` when it
+didn't, for example because the disk is full or the reader of a pipe is gone.
+`is_terminal` tells whether standard input (0), standard output (1), or standard error
+(2) is connected to a terminal.
 
 ## env
 
@@ -436,7 +456,8 @@ import "std/process"
 
 fn main() !i32 {
     limits := process.limits(5000, 65536, 65536)?
-    result := process.run([]str{"git", "--version"}, limits, process.cancellation())?
+    command := process.Command{argv: []str{"git", "--version"}}
+    result := process.run(command, limits, process.cancellation())?
     print(result.stdout)
     return result.exit_code
 }
@@ -445,22 +466,38 @@ fn main() !i32 {
 ```text
 process.args() []str
 process.limits(timeout_milliseconds i64, max_stdout_bytes i64, max_stderr_bytes i64) !process.Limits
-process.run(argv []str, limits process.Limits, cancellation process.Cancellation) !process.Result
-process.run_inherit(argv []str, timeout_milliseconds i64, cancellation process.Cancellation) !i32
+process.run(command process.Command, limits process.Limits, cancellation process.Cancellation) !process.Result
+process.run_inherit(command process.Command, timeout_milliseconds i64, cancellation process.Cancellation) !i32
+process.exec(command process.Command) !void
 process.cancellation() process.Cancellation
 process.cancel(value process.Cancellation) void
 ```
 
+- A `process.Command` has the fields `argv []str`, `dir str`, `env []str`, and
+  `terminal bool`. Only `argv` is required, and its first element is the program.
+  `dir` is the directory to run in. Each element of `env` sets a variable, as in
+  `"NAME=value"`, or removes one, as in `"NAME"`. The program gets all your other
+  variables.
+- With `terminal: true`, a program that `run` starts can ask a question at the terminal,
+  as `git` and `ssh` do for a password. Without it, such a program fails or waits
+  until the time limit.
+- `exec` replaces your program with the command, so it only returns if the command
+  can't start. On Windows, your program waits for the command and ends with its exit
+  code.
 - `run` collects the output. A `process.Result` has the fields
   `exit_code i32`, `stdout str`, and `stderr str`. `run_inherit` lets the program use
   your input and output, and returns only the exit code. If the input is a terminal,
   the program can read it, and Ctrl-C and Ctrl-Z work as usual.
 - An exit code other than 0 is a result, not an error.
 - The time limit is at least 1 millisecond and at most 24 hours. Each output
-  limit is at most 64 MiB.
+  limit is at most 2147483647 bytes.
 - When a limit is reached, or another task calls `cancel`, the program and its
   children are stopped before the call returns, and the output is lost. A Unix
   program that starts its own session can escape. This is not a sandbox.
+- When the program ends by itself, processes that it started in the background keep
+  running. If one of them still holds the output open, `run` waits for it until the
+  time limit, and then returns the output it has. On Windows, those processes are
+  stopped when the program ends.
 - The errors are `NotFound`, `PermissionDenied`, `InvalidArgument`, `Timeout`,
   `LimitExceeded`, `Cancelled`, and `IO`.
 

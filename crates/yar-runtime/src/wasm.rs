@@ -6,7 +6,7 @@ use std::io::Write;
 use std::os::wasi::ffi::OsStringExt;
 
 use crate::host::{HOST_IO, empty_process_result, write_process_result};
-use crate::{YarProcessResult, YarSlice};
+use crate::{YarCommand, YarProcessResult};
 
 #[link(wasm_import_module = "wasi_snapshot_preview1")]
 unsafe extern "C" {
@@ -41,7 +41,7 @@ pub(crate) unsafe fn yar_runtime_exit_immediately(status: i32) -> ! {
 }
 
 pub(crate) fn process_run(
-    _argv: *const YarSlice,
+    _command: *const YarCommand,
     _timeout_milliseconds: i64,
     _max_stdout_bytes: i64,
     _max_stderr_bytes: i64,
@@ -53,7 +53,7 @@ pub(crate) fn process_run(
 }
 
 pub(crate) fn process_run_inherit(
-    _argv: *const YarSlice,
+    _command: *const YarCommand,
     _timeout_milliseconds: i64,
     _cancel: *mut u8,
     out: *mut i32,
@@ -62,5 +62,9 @@ pub(crate) fn process_run_inherit(
         // SAFETY: out is an out-pointer from generated code.
         unsafe { out.write(0) };
     }
+    HOST_IO
+}
+
+pub(crate) fn process_exec(_command: *const YarCommand) -> i32 {
     HOST_IO
 }
