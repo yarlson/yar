@@ -453,7 +453,8 @@ process.cancel(value process.Cancellation) void
 
 - `run` collects the output. A `process.Result` has the fields
   `exit_code i32`, `stdout str`, and `stderr str`. `run_inherit` lets the program use
-  your input and output, and returns only the exit code.
+  your input and output, and returns only the exit code. If the input is a terminal,
+  the program can read it, and Ctrl-C and Ctrl-Z work as usual.
 - An exit code other than 0 is a result, not an error.
 - The time limit is at least 1 millisecond and at most 24 hours. Each output
   limit is at most 64 MiB.

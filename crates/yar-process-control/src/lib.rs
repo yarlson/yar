@@ -17,7 +17,13 @@ use std::{
 use process_wrap::std::{ChildWrapper, CommandWrap};
 
 #[cfg(unix)]
-use std::os::unix::{io::AsRawFd, process::CommandExt};
+mod terminal;
+
+#[cfg(unix)]
+use std::os::unix::{
+    io::AsRawFd,
+    process::{CommandExt, ExitStatusExt},
+};
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const CAPTURE_CLEANUP_GRACE: Duration = Duration::from_secs(5);
 #[cfg(unix)]
@@ -830,14 +836,26 @@ where
     }
     let controlled = !forward_signals;
     let mut child = spawn(command, deadline, &program, forward_signals, controlled)?;
-    wait(
+    #[cfg(unix)]
+    {
+        child.terminal = child.process_group.and_then(terminal::Terminal::lend);
+    }
+    let result = wait(
         &mut child,
         deadline,
         &program,
         &mut cancelled,
         None,
         controlled,
-    )
+    );
+    #[cfg(unix)]
+    if let Ok(status) = &result
+        && status.signal() == Some(libc::SIGINT)
+        && let Some(terminal) = child.terminal.take()
+    {
+        terminal.pass_on_interrupt();
+    }
+    result
 }
 
 fn spawn(
@@ -911,6 +929,8 @@ fn spawn(
         process_group,
         #[cfg(unix)]
         signals,
+        #[cfg(unix)]
+        terminal: None,
     })
 }
 
@@ -1020,6 +1040,11 @@ fn wait(
                 program: program.to_owned(),
                 timeout: deadline.timeout(),
             });
+        }
+
+        #[cfg(unix)]
+        if let Some(terminal) = &mut child.terminal {
+            terminal.follow_child();
         }
 
         let sleep_for = deadline.remaining(now).unwrap_or(POLL_INTERVAL);
@@ -1311,6 +1336,8 @@ struct ChildGuard {
     process_group: Option<i32>,
     #[cfg(unix)]
     signals: Option<signal_dispatch::Subscription>,
+    #[cfg(unix)]
+    terminal: Option<terminal::Terminal>,
 }
 
 impl ChildGuard {
@@ -1700,6 +1727,22 @@ mod tests {
                 assert_eq!(error.interrupted_signal(), Some(libc::SIGTERM));
                 std::process::exit(128 + libc::SIGTERM);
             }
+            #[cfg(unix)]
+            Ok("terminal") => {
+                let read = |script: &str| {
+                    let mut command = Command::new("sh");
+                    command.args(["-c", script]);
+                    let deadline = Deadline::after(Duration::from_secs(5)).unwrap();
+                    status_with_control(command, deadline, || false)
+                };
+                let status = read("read -r line </dev/tty && test \"$line\" = hello").unwrap();
+                assert!(status.success());
+                // SAFETY: these calls only read the state of this process.
+                assert_eq!(unsafe { libc::tcgetpgrp(0) }, unsafe { libc::getpgrp() });
+                // Ctrl-C, which the test types now, must stop this process too.
+                let _ = read("echo ready >/dev/tty; sleep 30");
+                std::process::exit(3);
+            }
             #[cfg(target_os = "linux")]
             Ok("subreaper-timeout") => {
                 // SAFETY: this affects only the isolated probe process.
@@ -1967,6 +2010,56 @@ mod tests {
         assert_eq!(unsafe { libc::kill(command.id() as i32, libc::SIGTERM) }, 0);
         let status = command.wait().unwrap();
         assert_eq!(status.code(), Some(128 + libc::SIGTERM));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_inherited_terminal_belongs_to_the_child_while_it_runs() {
+        use std::{
+            io::{BufRead, BufReader},
+            os::{
+                fd::{FromRawFd, OwnedFd},
+                unix::process::ExitStatusExt,
+            },
+        };
+
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty writes two descriptors, which this test then owns.
+        let (master, slave) = unsafe {
+            let null = std::ptr::null_mut();
+            assert_eq!(
+                libc::openpty(
+                    &raw mut master,
+                    &raw mut slave,
+                    null,
+                    null.cast(),
+                    null.cast()
+                ),
+                0
+            );
+            (fs::File::from_raw_fd(master), OwnedFd::from_raw_fd(slave))
+        };
+        let mut command = probe_command("terminal");
+        command.stdin(slave).stdout(Stdio::null());
+        // SAFETY: both calls are async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut probe = command.spawn().unwrap();
+        drop(command);
+        (&master).write_all(b"hello\n").unwrap();
+        // Read to the end: macOS keeps the probe until its output is read.
+        for line in BufReader::new(&master).lines().map_while(Result::ok) {
+            if line.contains("ready") {
+                (&master).write_all(&[3]).unwrap();
+            }
+        }
+        assert_eq!(probe.wait().unwrap().signal(), Some(libc::SIGINT));
     }
 
     #[cfg(target_os = "linux")]

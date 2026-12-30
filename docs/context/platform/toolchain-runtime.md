@@ -339,7 +339,10 @@ long long b_len, YarStr *out)` allocates and writes a new string containing the
 - Process launch and waiting use the shared Rust process-control layer. Captured
   runs drain bounded stdout/stderr pipes concurrently. Controlled Unix children
   run in an operation-owned process group; controlled Windows children are
-  assigned to a kill-on-close Job Object before they resume. Environment lookup
+  assigned to a kill-on-close Job Object before they resume. When standard input
+  is the controlling terminal, an inherited run makes the child group the
+  foreground group until it ends, suspends the caller together with the child, and
+  passes on an interrupt that ends the child. Environment lookup
   remains a separate Rust host operation.
 
 ### Networking Runtime
