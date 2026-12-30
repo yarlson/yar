@@ -85,9 +85,11 @@
   and compiler compatibility epoch. They name one safe relative archive and an
   ordered list of validated system libraries. Cross builds require a matching
   explicit or installed bundle.
-- Invokes `clang -Wno-override-module [--target=<triple>] main.ll <archive> -o <output> <bundle-libraries>`.
+- Without `CC`, loads an installed LLVM library and compiles the IR in this process
+  to `main.o`. With `CC`, or without the library, writes `main.ll` for `clang`.
+- Invokes `clang -O2 -Wno-override-module [--target=<triple>] <main.o or main.ll> <archive> -o <output> <bundle-libraries>`.
 - Applies one absolute `YAR_BUILD_TIMEOUT_SECS` deadline (30 seconds by default)
-  across any Cargo runtime build and the clang invocation. Timed tools and their
+  across any Cargo runtime build, LLVM, and the clang invocation. Timed tools and their
   ordinary descendants are terminated before temporary build state is removed.
 - Returns the produced native executable at the requested output path.
 - Cross-compilation requires a `clang` installation that supports the requested

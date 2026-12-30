@@ -452,12 +452,12 @@ impl Deadline {
         self.expires_at.is_some_and(|expires_at| now >= expires_at)
     }
 
-    fn remaining(self, now: Instant) -> Option<Duration> {
+    pub fn remaining(self, now: Instant) -> Option<Duration> {
         self.expires_at
             .map(|expires_at| expires_at.saturating_duration_since(now))
     }
 
-    fn timeout(self) -> Duration {
+    pub fn timeout(self) -> Duration {
         self.timeout.unwrap_or_default()
     }
 }

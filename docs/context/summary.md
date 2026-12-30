@@ -16,7 +16,7 @@
 
 - `check` resolves an entry file or package directory, runs `yar_compiler::check_path`, and stops after semantic checking, printing formatted diagnostics to stderr on failure.
 - `emit-ir` runs the same frontend, explicitly continues through LLVM generation, and writes the IR to stdout.
-- `build` compiles the entry package graph, writes IR and a selected runtime input into a temporary directory, and invokes `clang` to produce a native binary under one configurable build deadline shared with any Cargo runtime build.
+- `build` compiles the entry package graph, makes an object with an installed LLVM library or leaves the IR to `clang`, and invokes `clang` to link a native binary under one configurable build deadline shared with any Cargo runtime build.
 - `run` builds a temporary binary under the build deadline, then executes it without a default runtime deadline; values after `--` are forwarded unchanged and the program inherits stdin, stdout, and stderr.
 - `new` creates a project directory with a manifest, a program, and tests.
 - `check` also type-checks the entry package's `test` blocks; builds omit them.
@@ -89,7 +89,7 @@
 
 - Rust 2024 workspace containing the shipped CLI, compiler rewrite, subprocess-control boundary, and runtime crates
 - Custom lexer, parser, checker, and LLVM IR generator
-- External `clang` invocation for compile and link, overridable via `CC`; cross-compilation targets specified via `YAR_OS` and `YAR_ARCH` environment variables
+- In-process code generation with an installed LLVM library, and external `clang` for linking and as the fallback for code generation, overridable via `CC`; cross-compilation targets specified via `YAR_OS` and `YAR_ARCH` environment variables
 - Rust runtime static library for native linking
 - Embedded Yar standard library compiled through the same frontend as user code
 - Rust tests that validate compiler slices and the runtime crate's exported ABI helpers, plus Rust CLI verifier scripts that native-build and run checked-in `testdata/**/main.yar` fixtures

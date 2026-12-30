@@ -5,17 +5,21 @@ use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::mpsc,
+    thread,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 mod invocation;
 mod language_server;
+mod llvm;
 mod metadata_transaction;
 mod project;
 mod runtime_bundle;
 mod test_cache;
 
 use invocation::Invocation;
+use llvm::Llvm;
 use metadata_transaction::{FileChange, MetadataChanges};
 use project::ProjectPaths;
 use runtime_bundle::RuntimeBundle;
@@ -240,7 +244,8 @@ fn run_test(
     let runtime = runtime_bundle(&target, build_deadline)?;
 
     let fingerprints = tests.fingerprints(&unit);
-    let cache = open_test_cache(&path, &runtime, build_deadline)
+    let llvm = installed_llvm(&target);
+    let cache = open_test_cache(&path, &runtime, llvm.as_ref(), build_deadline)
         .inspect_err(|error| eprintln!("yar: cannot use saved test results: {error}"))
         .ok()
         .flatten();
@@ -263,7 +268,7 @@ fn run_test(
             unit = compile(&cached)?;
         }
         let output = tmp_dir.path().join(format!("test{}", target.exe_suffix()));
-        build_unit(unit, &target, &runtime, &output, build_deadline)?;
+        build_unit(unit, &target, llvm, &runtime, &output, build_deadline)?;
         invoke_program(&output, &[], test_timeout.start()?)
     };
 
@@ -305,11 +310,12 @@ fn require_checked<T>(
     value.ok_or_else(|| CliError::other("compilation stopped without diagnostics"))
 }
 
-/// Opens the saved results for the runtime, the C compiler, and the target of
+/// Opens the saved results for the runtime, LLVM, the C compiler, and the target of
 /// this build. A run with the memory check does not use them.
 fn open_test_cache(
     entry: &Path,
     runtime: &RuntimeBundle,
+    llvm: Option<&Llvm>,
     deadline: Deadline,
 ) -> Result<Option<TestCache>, CliError> {
     if env::var_os(MEMORY_CHECK_ENV).is_some() {
@@ -320,12 +326,21 @@ fn open_test_cache(
     command.arg("--version");
     let version = process_output(command, deadline)?;
     let archive = fs::read(runtime.archive())?;
-    let environment = [cc.as_bytes(), &version.stdout, &archive];
+    let llvm = llvm.map(Llvm::version).unwrap_or_default();
+    let environment = [cc.as_bytes(), &version.stdout, llvm.as_bytes(), &archive];
     Ok(Some(TestCache::open(
         &cache_dir_from_env()?,
         entry,
         &environment,
     )?))
+}
+
+/// A compiler that the user selects with `CC` does all the work.
+fn installed_llvm(target: &Target) -> Option<Llvm> {
+    match env::var_os("CC") {
+        Some(_) => None,
+        None => Llvm::load(target),
+    }
 }
 
 fn c_compiler() -> String {
@@ -608,21 +623,62 @@ fn build_path(
     };
 
     let runtime = runtime_bundle(target, deadline)?;
-    build_unit(unit, target, &runtime, output, deadline)
+    build_unit(
+        unit,
+        target,
+        installed_llvm(target),
+        &runtime,
+        output,
+        deadline,
+    )
 }
 
 fn build_unit(
     unit: Unit,
     target: &Target,
+    llvm: Option<Llvm>,
     runtime: &RuntimeBundle,
     output: &Path,
     deadline: Deadline,
 ) -> Result<(), CliError> {
     let tmp_dir = TempDir::new("yar-rust-build")?;
-    let ir_path = tmp_dir.path().join("main.ll");
-    fs::write(&ir_path, unit.ir)?;
-    invoke_clang(target, &ir_path, runtime, output, deadline)?;
-    Ok(())
+    let input = match llvm {
+        Some(llvm) => {
+            let path = tmp_dir.path().join("main.o");
+            fs::write(&path, compile_with_llvm(llvm, unit.ir, deadline)?)?;
+            path
+        }
+        None => {
+            let path = tmp_dir.path().join("main.ll");
+            fs::write(&path, unit.ir)?;
+            path
+        }
+    };
+    invoke_clang(target, &input, runtime, output, deadline)
+}
+
+/// Runs LLVM in a thread, because nothing can stop it at the deadline.
+fn compile_with_llvm(llvm: Llvm, ir: String, deadline: Deadline) -> Result<Vec<u8>, CliError> {
+    // The main thread, where a C compiler runs LLVM, has at least this much.
+    const STACK_SIZE: usize = 8 << 20;
+    let (sender, receiver) = mpsc::channel();
+    let work = move || {
+        let _ = sender.send(llvm.compile(&ir));
+    };
+    thread::Builder::new().stack_size(STACK_SIZE).spawn(work)?;
+    let object = match deadline.remaining(Instant::now()) {
+        Some(remaining) => receiver.recv_timeout(remaining),
+        None => receiver.recv().map_err(Into::into),
+    };
+    match object {
+        Ok(object) => object.map_err(|error| CliError::other(format!("LLVM failed: {error}"))),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(ProcessError::TimedOut {
+            program: "LLVM".into(),
+            timeout: deadline.timeout(),
+        }
+        .into()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(CliError::other("LLVM stopped")),
+    }
 }
 
 fn parse_single_path(args: &[OsString], usage: &'static str) -> Result<PathBuf, CliError> {
@@ -1097,7 +1153,7 @@ fn build_rust_runtime(root: &Path, deadline: Deadline) -> Result<PathBuf, CliErr
 
 fn invoke_clang(
     target: &Target,
-    ir_path: &Path,
+    input: &Path,
     runtime: &RuntimeBundle,
     output_path: &Path,
     deadline: Deadline,
@@ -1110,7 +1166,7 @@ fn invoke_clang(
     if let Some(triple) = &target.triple {
         args.push(OsString::from(format!("--target={triple}")));
     }
-    args.push(ir_path.as_os_str().to_owned());
+    args.push(input.as_os_str().to_owned());
     args.push(runtime.archive().as_os_str().to_owned());
     args.push(OsString::from("-o"));
     args.push(output_path.as_os_str().to_owned());

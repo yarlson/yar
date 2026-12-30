@@ -15,7 +15,8 @@ updated.
   `@derive(cli)`, `@derive(http)`, and `@derive(sql)`
 - Explicit generic structs and functions
 - Function types and anonymous function literals
-- Native code generation through LLVM IR plus `clang` (overridable via `CC` environment variable)
+- Native code generation through LLVM IR, with an installed LLVM library or with
+  `clang`, which also links (overridable via `CC` environment variable)
 - Cross-compilation via `YAR_OS` and `YAR_ARCH` environment variables, including
   WebAssembly (`wasi`/`wasm`)
 
@@ -2617,7 +2618,7 @@ streams, and its numeric exit status becomes the `yar run` exit status.
 External native-build, test-binary, and Git subprocesses use positive-integer
 second limits from `YAR_BUILD_TIMEOUT_SECS`, `YAR_TEST_TIMEOUT_SECS`, and
 `YAR_GIT_TIMEOUT_SECS`; their defaults are 30, 30, and 300 seconds. One build
-deadline is shared by its Cargo and clang subprocesses, and one Git deadline is
+deadline is shared by LLVM and by its Cargo and clang subprocesses, and one Git deadline is
 shared by all Git subprocesses in a dependency command. The program launched by
 `yar run` has no default deadline. Timed subprocesses use Unix process-group or
 Windows Job Object containment so timeouts terminate ordinary descendants; a

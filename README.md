@@ -391,7 +391,12 @@ The v1 manifest declares `format`, `target`, `runtime_abi`,
 `compiler_compatibility`, `archive`, and `[link].system_libraries`. Library
 names are data, not raw clang arguments; the CLI preserves their declared order.
 
-Override the C compiler if needed:
+If an LLVM library of version 18 or newer is installed, Yar loads it and makes
+the machine code in its own process, and `clang` only links. On macOS this is the
+`llvm` package of Homebrew. On Linux the `clang` package installs it. Without the
+library, and on Windows, `clang` does all the work with the same result.
+
+`CC` selects another C compiler, which then does all the work:
 
 ```bash
 CC=clang-17 ./bin/yar build main.yar
