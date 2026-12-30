@@ -22,7 +22,7 @@ yar run
 Tests live next to the code. A test with parameters runs against generated
 inputs, and a failure is shrunk to a minimal example:
 
-```yar
+```
 package main
 
 fn page_count(rows i32) i32 {
@@ -59,7 +59,7 @@ FAIL: every row has a page
 
 Functions say what they need, and tests replace it. No mocks, no globals:
 
-```yar
+```
 package main
 
 import "std/fs"
@@ -90,7 +90,7 @@ test "greets by name" {
 `race` returns the first result, cancels the other tasks, and waits for them to
 stop:
 
-```yar
+```
 package main
 
 import "std/time"
@@ -120,7 +120,7 @@ fn main() !i32 {
 
 `@derive(json)` writes the encoder and the decoder:
 
-```yar
+```
 package main
 
 import "std/json"
@@ -142,7 +142,7 @@ fn main() !i32 {
 
 Enums are closed. `match` is exhaustive:
 
-```yar
+```
 package main
 
 enum Shape {
@@ -302,7 +302,7 @@ pool, and a store task that owns shared state behind a channel.
 
 Routes name handlers directly and receive decoded path parameters:
 
-```yar
+```
 fn get_todo(req http.Request) !http.Response {
     body := json.Value.Object([]json.Member{
         json.Member{name: "id", value: json.Value.String(req.path_value("id")?)},
@@ -315,7 +315,7 @@ router := http.router([]http.Route{
 })?
 ```
 
-```yar
+```
 package main
 
 import "std/http"
