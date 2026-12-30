@@ -5,10 +5,15 @@ mod host;
 mod map;
 mod memory;
 mod net;
+#[cfg(not(target_family = "wasm"))]
+mod process;
 mod simulation;
 mod string;
 mod string_builder;
+mod tasks;
 mod time;
+#[cfg(target_family = "wasm")]
+mod wasm;
 
 use std::io::{self, Write};
 use std::ptr;
@@ -17,6 +22,12 @@ use std::sync::{Mutex, TryLockError};
 static STDOUT_WRITE: Mutex<()> = Mutex::new(());
 static STDERR_WRITE: Mutex<()> = Mutex::new(());
 
+#[cfg(target_family = "wasm")]
+use wasm as process;
+#[cfg(target_family = "wasm")]
+use wasm::yar_runtime_exit_immediately;
+
+#[cfg(not(target_family = "wasm"))]
 unsafe extern "C" {
     fn yar_runtime_exit_immediately(status: i32) -> !;
 }
@@ -117,7 +128,7 @@ fn write_fatal_message(message: &[u8]) {
     // A fatal path reached while tasks are active must not perform potentially
     // blocking OS output before whole-process termination. Single-threaded
     // failures preserve the ordinary diagnostic contract.
-    if concurrency::unjoined_tasks() != 0 {
+    if !cfg!(target_family = "wasm") && concurrency::unjoined_tasks() != 0 {
         return;
     }
     let _guard = match STDERR_WRITE.try_lock() {
@@ -505,7 +516,7 @@ pub extern "C" fn yar_process_run(
     out: *mut YarProcessResult,
 ) -> i32 {
     require_abi_out(out);
-    host::process_run(
+    process::process_run(
         argv,
         timeout_milliseconds,
         max_stdout_bytes,
@@ -523,7 +534,7 @@ pub extern "C" fn yar_process_run_inherit(
     out: *mut i32,
 ) -> i32 {
     require_abi_out(out);
-    host::process_run_inherit(argv, timeout_milliseconds, cancel, out)
+    process::process_run_inherit(argv, timeout_milliseconds, cancel, out)
 }
 
 #[unsafe(no_mangle)]

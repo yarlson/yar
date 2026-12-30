@@ -494,15 +494,26 @@ impl Generator<'_> {
                 main.return_type
             )));
         }
-        Ok(r#"define i32 @main(i32 %argc, ptr %argv) {
+        let symbol = self.main_symbol();
+        Ok(format!(
+            r#"define i32 @{symbol}(i32 %argc, ptr %argv) {{
 entry:
   call void @yar_set_args(i32 %argc, ptr %argv)
   %main.value = call i32 @yar.main()
   call void @yar_main_exit()
   ret i32 %main.value
-}
+}}
 "#
-        .to_string())
+        ))
+    }
+
+    /// The WASI libc calls `main` by the name that C compilers give it there.
+    fn main_symbol(&self) -> &'static str {
+        if self.is_wasm() {
+            "__main_argc_argv"
+        } else {
+            "main"
+        }
     }
 
     fn emit_errorable_main_wrapper(&mut self, main: &Signature) -> Result<String, CodegenError> {
@@ -514,10 +525,11 @@ entry:
         }
 
         let result_type = result_type_name(&main.return_type);
+        let symbol = self.main_symbol();
         let mut out = String::new();
         writeln!(
             &mut out,
-            r#"define i32 @main(i32 %argc, ptr %argv) {{
+            r#"define i32 @{symbol}(i32 %argc, ptr %argv) {{
 entry:
   call void @yar_set_args(i32 %argc, ptr %argv)
   %main.result = call {result_type} @yar.main()
@@ -1110,6 +1122,15 @@ main.err:
         Ok(format!("{{ i32, [{payload_words} x i64] }}"))
     }
 
+    fn pointer_size(&self) -> i32 {
+        if self.is_wasm() { 4 } else { 8 }
+    }
+
+    fn is_wasm(&self) -> bool {
+        self.target_triple
+            .is_some_and(|triple| triple.starts_with("wasm32"))
+    }
+
     fn type_size(&self, type_: &str) -> Result<i32, CodegenError> {
         if let Some(inner) = type_.strip_prefix('!') {
             if inner == "void" {
@@ -1124,23 +1145,18 @@ main.err:
             "str" => return Ok(16),
             _ => {}
         }
+        let pointer = self.pointer_size();
         if parse_slice_type(type_).is_some() {
-            return Ok(16);
+            return Ok(pointer + 8);
         }
-        if parse_function_type(type_).is_some() {
-            return Ok(16);
+        if parse_function_type(type_).is_some() || self.info.interfaces.contains_key(type_) {
+            return Ok(pointer * 2);
         }
-        if parse_pointer_type(type_).is_some() {
-            return Ok(8);
-        }
-        if parse_map_type(type_).is_some() {
-            return Ok(8);
-        }
-        if parse_chan_type(type_).is_some() {
-            return Ok(8);
-        }
-        if self.info.interfaces.contains_key(type_) {
-            return Ok(16);
+        if parse_pointer_type(type_).is_some()
+            || parse_map_type(type_).is_some()
+            || parse_chan_type(type_).is_some()
+        {
+            return Ok(pointer);
         }
         if let Some((len, element_type)) = parse_array_type(type_) {
             let len = i32::try_from(len).map_err(|_| CodegenError::unsupported("array size"))?;
@@ -1191,7 +1207,7 @@ main.err:
             || parse_chan_type(type_).is_some()
             || self.info.interfaces.contains_key(type_)
         {
-            return Ok(8);
+            return Ok(self.pointer_size());
         }
         if let Some((_, element_type)) = parse_array_type(type_) {
             return self.type_align(&element_type);
@@ -5999,8 +6015,8 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
     }
 
     fn closure_env_size(&self, captures: &[CaptureInfo]) -> Result<i32, CodegenError> {
-        let mut size = GLUE_FIELDS as i32 * 8;
-        let mut align = 8_i32;
+        let mut align = self.generator.pointer_size();
+        let mut size = GLUE_FIELDS as i32 * align;
         for capture in captures {
             let field_align = self.type_align(&capture.type_)?;
             size = align_to(size, field_align)?;
@@ -7061,6 +7077,7 @@ mod tests {
         "testdata/string_ops/main.yar",
         "testdata/structs_and_loops/main.yar",
         "testdata/syntax_surface/main.yar",
+        "testdata/tasks_in_turn/main.yar",
         "testdata/test_blocks/main.yar",
         "testdata/test_blocks_fail/main.yar",
         "testdata/testing_basic/main.yar",

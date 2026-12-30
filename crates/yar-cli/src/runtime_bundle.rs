@@ -297,6 +297,7 @@ system_libraries = ["m", "m", "dl"]
                 "x86_64-pc-windows-gnu",
                 &["kernel32", "ntdll", "userenv", "ws2_32", "dbghelp"][..],
             ),
+            ("wasm32-wasip1", &[][..]),
         ] {
             let archive = bundle_dir(target).join("libyar_runtime.a");
             fs::write(&archive, b"archive").unwrap();

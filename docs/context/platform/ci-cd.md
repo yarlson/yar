@@ -27,6 +27,9 @@ workspace:
   with the Rust runtime. It skips fixtures whose purpose is panic, unhandled
   error, or failing-test behavior, and provides the required argv/env setup for
   the process/environment fixture.
+- `./scripts/verify-wasm-testdata.sh` builds each fixture for WebAssembly, runs it
+  in Node.js, and compares the output with the native program. Its list of
+  unsupported fixtures must stay exact. Releases do not contain this bundle.
 - Linux runners install `clang` explicitly because native Yar build, run, and
   test coverage invokes the compiler through the external C toolchain.
 - The GoReleaser snapshot job installs Zig and `cargo-zigbuild`, then validates

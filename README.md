@@ -612,6 +612,7 @@ Set `YAR_OS` and `YAR_ARCH` to build for a different platform:
 ```bash
 YAR_OS=linux YAR_ARCH=amd64 yar build main.yar
 YAR_OS=windows YAR_ARCH=amd64 yar build main.yar -o main.exe
+YAR_OS=wasi YAR_ARCH=wasm yar build main.yar -o main.wasm
 ```
 
 Supported targets:
@@ -623,6 +624,7 @@ Supported targets:
 | `linux`   | `amd64`    |
 | `linux`   | `arm64`    |
 | `windows` | `amd64`    |
+| `wasi`    | `wasm`     |
 
 Cross-compilation requires a `clang` that can target the requested platform
 (appropriate sysroot and system libraries) and a matching runtime bundle. For
@@ -631,6 +633,20 @@ example, `YAR_RUNTIME_BUNDLE=/opt/yar-runtime` selects one validated bundle.
 The Windows target and release compiler use `x86_64-pc-windows-gnu`. Host ABIs
 outside the exact supported little-endian Darwin and GNU triples are rejected
 rather than treated as bundle-compatible.
+
+The WebAssembly target needs `wasm-ld` on `PATH`. Releases do not contain its
+runtime bundle yet. Build it from a source checkout, then select it:
+
+```bash
+rustup target add wasm32-wasip1
+./scripts/build-release-runtime.sh wasm32-wasip1
+export YAR_RUNTIME_BUNDLE=$PWD/dist/runtime/wasm32-wasip1
+```
+
+A WebAssembly program has no threads, sockets, child processes, or file locks, so
+`std/sql` opens only `:memory:` there. Its tasks run
+one after the other, and a program that must switch between started tasks stops
+with a runtime failure.
 
 ## Documentation
 

@@ -926,7 +926,11 @@ impl Target {
     }
 
     fn exe_suffix(&self) -> &'static str {
-        if self.os == "windows" { ".exe" } else { "" }
+        match self.os.as_str() {
+            "windows" => ".exe",
+            "wasi" => ".wasm",
+            _ => "",
+        }
     }
 }
 
@@ -963,12 +967,13 @@ fn target_triple(os: &str, arch: &str) -> Option<&'static str> {
         ("linux", "amd64") => Some("x86_64-unknown-linux-gnu"),
         ("linux", "arm64") => Some("aarch64-unknown-linux-gnu"),
         ("windows", "amd64") => Some("x86_64-pc-windows-gnu"),
+        ("wasi", "wasm") => Some("wasm32-wasip1"),
         _ => None,
     }
 }
 
 fn supported_targets() -> &'static str {
-    "darwin/amd64, darwin/arm64, linux/amd64, linux/arm64, windows/amd64"
+    "darwin/amd64, darwin/arm64, linux/amd64, linux/arm64, windows/amd64, wasi/wasm"
 }
 
 #[cfg(test)]
@@ -984,10 +989,10 @@ mod target_tests {
 }
 
 fn default_output_name(target: &Target) -> &'static str {
-    if target.os == "windows" {
-        "a.exe"
-    } else {
-        "a.out"
+    match target.os.as_str() {
+        "windows" => "a.exe",
+        "wasi" => "a.wasm",
+        _ => "a.out",
     }
 }
 
@@ -1112,6 +1117,16 @@ fn invoke_clang(
     match target.os.as_str() {
         "darwin" => args.push(OsString::from("-Wl,-dead_strip")),
         "linux" => args.push(OsString::from("-Wl,--gc-sections")),
+        // The runtime archive holds the WASI libc and the entry point. The stack
+        // is as large as on native targets and comes first, so an overflow traps.
+        "wasi" => args.extend(
+            [
+                "-nostdlib",
+                "-Wl,-z,stack-size=8388608",
+                "-Wl,--stack-first",
+            ]
+            .map(OsString::from),
+        ),
         _ => {}
     }
     runtime.append_library_args(&mut args);

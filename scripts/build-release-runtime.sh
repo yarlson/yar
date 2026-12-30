@@ -55,7 +55,11 @@ case "$target" in
     ;;
 esac
 
-cargo zigbuild -p yar-runtime --release --target "$target"
+if [ "$target" = wasm32-wasip1 ]; then
+  cargo build -p yar-runtime --release --target "$target"
+else
+  cargo zigbuild -p yar-runtime --release --target "$target"
+fi
 
 out_dir="dist/runtime/$target"
 native_output="$(cargo rustc -p yar-runtime --release --target "$target" -- --print native-static-libs 2>&1)" || {
@@ -70,6 +74,10 @@ declared_libraries="$(
     sed 's/^/-l/' |
     paste -sd ' ' -
 )"
+if [ "$target" = wasm32-wasip1 ]; then
+  # The archive holds this library, so the manifest declares none.
+  declared_libraries="-lc"
+fi
 if [ -z "$native_libraries" ] || [ "$native_libraries" != "$declared_libraries" ]; then
   echo "runtime bundle libraries for $target do not match rustc" >&2
   echo "declared: $declared_libraries" >&2

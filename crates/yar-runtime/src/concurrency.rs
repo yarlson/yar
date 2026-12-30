@@ -4,12 +4,13 @@ use std::ptr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::YarSlice;
 use crate::memory::{self, DropFn};
 use crate::simulation;
+use crate::tasks::{self, Started};
 
 type TaskEntry = extern "C" fn(*mut u8, *mut u8);
 
@@ -32,6 +33,9 @@ pub(crate) struct Scope {
     finished: Condvar,
     finished_count: AtomicUsize,
     parent: Option<Arc<Scope>>,
+    /// The first task to finish cancels the others. No other thread can do it.
+    #[cfg(target_family = "wasm")]
+    race: AtomicBool,
 }
 
 impl Scope {
@@ -42,6 +46,8 @@ impl Scope {
             finished: Condvar::new(),
             finished_count: AtomicUsize::new(0),
             parent: current_scope(),
+            #[cfg(target_family = "wasm")]
+            race: AtomicBool::new(false),
         })
     }
 
@@ -73,6 +79,19 @@ impl Scope {
             *first = Some(index);
             self.finished.notify_all();
         }
+        #[cfg(target_family = "wasm")]
+        {
+            drop(first);
+            if self.race.load(Ordering::SeqCst) {
+                self.cancel();
+            }
+        }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn is_in_race(&self) -> bool {
+        self.race.load(Ordering::SeqCst)
+            || self.parent.as_ref().is_some_and(|scope| scope.is_in_race())
     }
 
     fn wait_for_first(&self) -> usize {
@@ -84,10 +103,7 @@ impl Scope {
             if let Some(index) = *first {
                 return index;
             }
-            first = self
-                .finished
-                .wait(first)
-                .unwrap_or_else(|err| err.into_inner());
+            first = tasks::wait(&self.finished, &self.first_finished, first);
         }
     }
 
@@ -122,11 +138,17 @@ pub(crate) fn current_scope() -> Option<Arc<Scope>> {
     CURRENT_SCOPE.with_borrow(Clone::clone)
 }
 
+#[cfg(target_family = "wasm")]
+pub(crate) fn enter_scope(scope: Option<Arc<Scope>>) {
+    CURRENT_SCOPE.set(scope);
+}
+
 pub(crate) fn task_canceled() -> bool {
     CURRENT_SCOPE.with_borrow(|scope| scope.as_ref().is_some_and(|scope| scope.is_canceled()))
 }
 
 /// Sleeps for the span and returns false if the task was canceled first.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn sleep(span: Duration) -> bool {
     let Some(scope) = current_scope() else {
         thread::sleep(span);
@@ -151,6 +173,37 @@ pub(crate) fn sleep(span: Duration) -> bool {
     }
 }
 
+/// Runs the tasks that have not started, then sleeps for the rest of the span.
+/// Returns false if the task was canceled first.
+#[cfg(target_family = "wasm")]
+pub(crate) fn sleep(span: Duration) -> bool {
+    thread_local! {
+        static SLEEPERS: RefCell<Vec<Instant>> = const { RefCell::new(Vec::new()) };
+    }
+    let Some(scope) = current_scope() else {
+        thread::sleep(span);
+        return true;
+    };
+    let wake = Instant::now() + span;
+    SLEEPERS.with_borrow_mut(|sleepers| sleepers.push(wake));
+    while Instant::now() < wake && !scope.is_canceled() && tasks::run_next() {}
+    let wakes_first = SLEEPERS.with_borrow_mut(|sleepers| {
+        sleepers.pop();
+        sleepers.iter().all(|other| *other >= wake)
+    });
+    if scope.is_canceled() {
+        return false;
+    }
+    // The task below this one on the stack would go on first and could win.
+    if scope.is_in_race() && !(wakes_first && simulation::none_ready()) {
+        super::runtime_fail(
+            b"runtime failure: this race must switch between tasks, and WebAssembly has no threads\n",
+        );
+    }
+    thread::sleep(wake.saturating_duration_since(Instant::now()));
+    true
+}
+
 struct TaskgroupState {
     scope: Arc<Scope>,
     elem_size: usize,
@@ -159,7 +212,7 @@ struct TaskgroupState {
 }
 
 struct Task {
-    thread: JoinHandle<()>,
+    started: Started,
     context: usize,
     result: usize,
 }
@@ -252,22 +305,21 @@ pub(crate) fn taskgroup_spawn(group: *mut u8, entry: *mut u8, ctx: *mut u8) {
     let scope = Arc::clone(&state.scope);
     let index = state.tasks.len();
     let task = simulation::add_task();
-    let thread = thread::Builder::new()
-        .spawn(move || {
-            simulation::enter_task(task);
-            CURRENT_SCOPE.set(Some(Arc::clone(&scope)));
-            entry(context as *mut u8, result_address as *mut u8);
-            scope.finish(index);
-            simulation::end_task();
-        })
-        .unwrap_or_else(|_| {
-            if !remove_unjoined_tasks(&UNJOINED_TASKS, 1) {
-                super::runtime_fail(b"runtime failure: task accounting corrupted\n");
-            }
-            super::runtime_fail(b"runtime failure: cannot spawn task\n")
-        });
+    let started = tasks::start(move || {
+        simulation::enter_task(task);
+        CURRENT_SCOPE.set(Some(Arc::clone(&scope)));
+        entry(context as *mut u8, result_address as *mut u8);
+        scope.finish(index);
+        simulation::end_task();
+    })
+    .unwrap_or_else(|_| {
+        if !remove_unjoined_tasks(&UNJOINED_TASKS, 1) {
+            super::runtime_fail(b"runtime failure: task accounting corrupted\n");
+        }
+        super::runtime_fail(b"runtime failure: cannot spawn task\n")
+    });
     state.tasks.push(Task {
-        thread,
+        started,
         context,
         result: result_address,
     });
@@ -288,6 +340,8 @@ pub(crate) fn race_wait(group: *mut u8) -> YarSlice {
         super::runtime_fail(b"runtime failure: race has no tasks\n");
     };
     let scope = Arc::clone(&state.scope);
+    #[cfg(target_family = "wasm")]
+    scope.race.store(true, Ordering::SeqCst);
     let winner = simulation::blocking(
         move || scope.has_finished(),
         || state.scope.wait_for_first(),
@@ -428,7 +482,7 @@ fn lock_when<'a>(
             || {
                 let mut state = channel.state.lock().unwrap_or_else(|err| err.into_inner());
                 while !is_ready(&state) && !task_canceled() {
-                    state = changed.wait(state).unwrap_or_else(|err| err.into_inner());
+                    state = tasks::wait(changed, &channel.state, state);
                 }
             },
         );
@@ -518,6 +572,7 @@ pub(crate) fn chan_close(handle: *mut u8) {
 /// Returns whether a validated boolean channel has been closed without
 /// consuming a buffered value. Process cancellation uses channel closure as a
 /// level-triggered signal so every observer sees the same state.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn cancellation_requested(handle: *mut u8) -> Option<bool> {
     let channel = channel_from_ptr(handle)?;
     let state = channel.state.lock().unwrap_or_else(|err| err.into_inner());
@@ -566,9 +621,7 @@ fn join_all(tasks: Vec<Task>) -> Vec<*mut u8> {
     tasks
         .into_iter()
         .map(|task| {
-            task.thread
-                .join()
-                .unwrap_or_else(|_| super::runtime_fail(b"runtime failure: task panicked\n"));
+            task.started.join();
             // SAFETY: the task consumed the context values and has ended.
             unsafe { memory::free(task.context as *mut u8) };
             task.result as *mut u8

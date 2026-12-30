@@ -60,14 +60,14 @@
 - Implemented by the Rust CLI and links the Rust runtime static library
   directly.
 - Accepts one entry file or package directory and an optional `-o` output path.
-  The default output path is `a.out` on Unix and `a.exe` on Windows or when
-  `YAR_OS=windows` is set. Relative output paths remain relative to the
+  The default output path is `a.out` on Unix, `a.exe` on Windows or when
+  `YAR_OS=windows` is set, and `a.wasm` when `YAR_OS=wasi` is set. Relative output paths remain relative to the
   invocation directory.
 - Resolves the build target from `YAR_OS` and `YAR_ARCH` environment variables.
   If neither is set, the host platform is used. If both are set, the compiler
   maps the pair to an LLVM target triple and passes `--target=<triple>` to
   `clang`. Supported targets: `darwin/amd64`, `darwin/arm64`, `linux/amd64`,
-  `linux/arm64`, `windows/amd64`. The Windows target uses the GNU triple
+  `linux/arm64`, `windows/amd64`, `wasi/wasm`. The Windows target uses the GNU triple
   `x86_64-pc-windows-gnu`, matching the Rust release runtime archive.
 - Runs `yar_compiler::compile_path`, which composes the checked-program frontend
   with LLVM generation, and aborts on diagnostics or code-generation failure.
