@@ -263,13 +263,52 @@ fn main() !i32 {
 }
 ```
 
+## Developer experience
+
+**Nothing to set up.** `yar new` gives you a project with a program and tests.
+There is no build file to write and no test library to choose.
+
+**Errors say what to do.** These are real messages:
+
+```text
+main.yar:10:5: match on "main.Status" is not exhaustive; missing main.Status.Late
+main.yar:10:5: function "wait" needs service "time.Clock"; add it to needs or bind it with provide
+main.yar:3:8: standard library package "strings" must be imported as "std/strings"
+```
+
+**A short wait.** On an Apple silicon Mac, `yar check` takes about 10 ms for the
+program from `yar new`, and about 0.1 s for the API at the top of this page. A
+full optimized build of that API takes about 3 s, because it includes the
+database and TLS.
+
+**Tests run only when they must.** `yar test` skips a test that passed when no code
+that it can reach has changed:
+
+```console
+$ yar test
+PASS: greets by name (cached)
+PASS: keeps every name intact (cached)
+
+2 passed, 0 failed
+```
+
+**Your editor knows Yar:**
+
+| Tool | What you get |
+| --- | --- |
+| `yar lsp` | Errors while you type, hover text, definitions, references, and completion, in any editor with language server support. It is part of `yar`. |
+| [JetBrains plugin](https://github.com/yarlson/yar-plugin) | Highlighting, completion, navigation, rename, formatting, and run buttons for IntelliJ IDEA. |
+| [Tree-sitter grammar](https://github.com/yarlson/tree-sitter-yar) | Highlighting, folding, and indentation for Neovim, and a parser for other tools. |
+
+See [Editors](docs/cli.md#editors) for the setup. The JetBrains plugin is not in
+the Marketplace yet, so you build it from source.
+
 ## What comes with it
 
 - **A standard library** with HTTP, TLS, JSON, SQL, files, processes, time, and
   command-line parsing. It is written in Yar.
 - **One tool**, `yar`, that creates, builds, runs, and tests projects, and manages
   Git dependencies with a lock file.
-- **A language server**, `yar lsp`, for your editor.
 - **Six platforms:** macOS and Linux on amd64 and arm64, Windows on amd64, and
   WebAssembly.
 
