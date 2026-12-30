@@ -1,23 +1,17 @@
-# YAR Language Design
+# How Yar is designed
 
-This directory contains language identity, future planning, decision rationale,
-and proposal records. It does not replace the current public reference.
+These pages are for people who want to change the language. To learn what Yar does
+today, read [the language reference](../YAR.md).
 
-## Start here
+- [Vision](vision.md): what Yar wants to be, and what it does not
+- [Process](process.md): how a change becomes part of the language
+- [Roadmap](roadmap.md): ideas for the future, without a promise
+- [Decisions](decisions.md): why things are the way they are
+- [Proposal template](proposal-template.md): where a new feature starts
+- [Architecture](../context/context-map.md): how the compiler and the runtime work
 
-- [Current public language reference](../YAR.md)
-- [Design vision](vision.md)
-- [Design process and document ownership](process.md)
-- [Future-only roadmap](roadmap.md)
-- [Decision rationale](decisions.md)
-- [Proposal template](proposal-template.md)
-- [Contributor-facing current context](../context/context-map.md)
-- [The Yar Code](the-yar-code.md)
-
-Code and executable tests are the behavioral authority. `docs/YAR.md` owns
-public current behavior, `docs/context/` owns current internal behavior, and
-`LLM.txt` is a derived compact mirror. Proposals preserve design and evidence;
-their status does not prove implementation.
+A proposal records a design and its reasons. It can be out of date: the code and
+its tests decide what Yar does.
 
 ## Proposal states
 

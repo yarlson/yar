@@ -71,7 +71,7 @@ Record Accepted, Rejected, Deferred, or Withdrawn with a concise rationale.
 - runtime and platform changes as applicable
 - positive, negative, boundary, and failure-path tests
 - representative `testdata/` update when behavior changes
-- `docs/YAR.md` update for public current behavior
+- `docs/YAR.md`, `docs/stdlib.md`, or `docs/cli.md` update for public behavior
 - affected `docs/context/` updates for internal current behavior
 - `LLM.txt` derived-reference update
 - `decisions.md` update when decision rationale changes
