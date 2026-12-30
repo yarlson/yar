@@ -100,7 +100,7 @@ Then download Yar. This is for a Mac with Apple silicon:
 
 ```bash
 mkdir -p ~/.yar
-curl -fsSL https://github.com/yarlson/yar/releases/download/v0.1.0/yar_0.1.0_darwin_arm64.tar.gz | tar xz -C ~/.yar
+curl -fsSL https://github.com/yarlson/yar/releases/download/v0.1.1/yar_0.1.1_darwin_arm64.tar.gz | tar xz -C ~/.yar
 export PATH="$HOME/.yar:$PATH"
 ```
 
