@@ -1198,18 +1198,29 @@ fn invoke_clang(
     args.push(OsString::from("-o"));
     args.push(output_path.as_os_str().to_owned());
     match target.os.as_str() {
-        "darwin" => args.push(OsString::from("-Wl,-dead_strip")),
-        "linux" => args.push(OsString::from("-Wl,--gc-sections")),
+        // Apple's linker ignores -s, so it takes the options for local and debug symbols.
+        "darwin" => args.extend(
+            [
+                "-Wl,-dead_strip",
+                "-Wl,-exported_symbol,_main",
+                "-Wl,-x",
+                "-Wl,-S",
+            ]
+            .map(OsString::from),
+        ),
+        "linux" => args.extend(["-Wl,--gc-sections", "-s"].map(OsString::from)),
         // The runtime archive holds the WASI libc and the entry point. The stack
         // is as large as on native targets and comes first, so an overflow traps.
         "wasi" => args.extend(
             [
                 "-nostdlib",
+                "-s",
                 "-Wl,-z,stack-size=8388608",
                 "-Wl,--stack-first",
             ]
             .map(OsString::from),
         ),
+        "windows" => args.push(OsString::from("-s")),
         _ => {}
     }
     runtime.append_library_args(&mut args);

@@ -38,6 +38,7 @@
   operations, enum match lowering with payload constructors, and
   stdlib-internal builtins.
 - Every native build uses `-O2`, so tests run the code that ships.
+- The link removes unused code and all symbols. macOS exports only `_main`.
 - macOS and Linux links remove unused code. TLS, cryptography, and SQL are Yar
   packages, so only programs that import them contain them.
 - Bounds, nil, and division checks are `yar_inline.*` functions in the generated

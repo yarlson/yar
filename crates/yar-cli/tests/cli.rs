@@ -544,6 +544,27 @@ fn main() i32 {
     assert_eq!(output.status.code(), Some(3));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_built_program_has_no_symbols() {
+    let dir = temp_dir("yar-cli-symbols");
+    let runtime_bundle = build_runtime_bundle(&dir);
+    let program = dir.join("program");
+    let built = Command::new(env!("CARGO_BIN_EXE_yar"))
+        .arg("build")
+        .arg(fixture("testdata/hello/main.yar"))
+        .arg("-o")
+        .arg(&program)
+        .env("YAR_RUNTIME_BUNDLE", &runtime_bundle)
+        .status()
+        .unwrap();
+    assert!(built.success());
+
+    let content = fs::read(&program).unwrap();
+    assert!(!content.windows(9).any(|text| text == b"yar_print"));
+    assert!(Command::new(&program).status().unwrap().success());
+}
+
 #[test]
 fn run_forwards_arguments_after_the_delimiter_verbatim() {
     let dir = temp_dir("yar-cli-run-arguments");

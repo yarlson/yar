@@ -102,6 +102,8 @@ Before you read or write a .yar file, run `yar docs`.
 
 - `yar run` gives your program its own arguments after `--`, and exits with the
   status of your program.
+- The executable has no debug information and no names of your functions, which keeps
+  it small.
 - `yar build` writes `a.out` when you give no `-o`. On Windows this is `a.exe`, and
   for WebAssembly it is `a.wasm`.
 - `yar test` exits with 0 when every test passes, and with 1 otherwise.
