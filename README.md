@@ -98,7 +98,7 @@ Yar requires `clang` for linking. It comes with the Xcode command line tools on 
 
 ```bash
 mkdir -p ~/.yar
-curl -fsSL https://github.com/yarlson/yar/releases/download/v0.1.8/yar_0.1.8_darwin_arm64.tar.gz | tar xz -C ~/.yar
+curl -fsSL https://github.com/yarlson/yar/releases/download/v0.2.0/yar_0.2.0_darwin_arm64.tar.gz | tar xz -C ~/.yar
 export PATH="$HOME/.yar:$PATH"
 ```
 
