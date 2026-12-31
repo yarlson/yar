@@ -13,7 +13,7 @@ use std::{
 use crate::{
     ast::*,
     checker::{
-        Info, SERVICE_LOCAL_PREFIX, Signature, function_literal_key, parse_array_type,
+        Info, SERVICE_LOCAL_PREFIX, Signature, TYPE_TASK, function_literal_key, parse_array_type,
         parse_chan_type, parse_function_type, parse_map_type, parse_pointer_type, parse_slice_type,
     },
     diag::List,
@@ -42,6 +42,7 @@ impl Info {
             || parse_pointer_type(type_).is_some()
             || parse_map_type(type_).is_some()
             || parse_function_type(type_).is_some()
+            || type_ == TYPE_TASK
             || self.interfaces.contains_key(type_)
         {
             return true;
@@ -507,17 +508,19 @@ impl Checker<'_> {
             Statement::Expr(stmt) => {
                 self.read(&stmt.expr);
             }
-            Statement::Spawn(stmt) => {
-                let Expression::Call(call) = &stmt.call else {
-                    return;
-                };
-                if !matches!(call.callee, Expression::Ident(_)) {
-                    self.take(&call.callee);
-                }
-                for arg in &call.args {
-                    self.take(arg);
-                }
-            }
+            Statement::Spawn(stmt) => self.spawn(stmt),
+        }
+    }
+
+    fn spawn(&mut self, stmt: &SpawnStmt) {
+        let Expression::Call(call) = &stmt.call else {
+            return;
+        };
+        if !matches!(call.callee, Expression::Ident(_)) {
+            self.take(&call.callee);
+        }
+        for arg in &call.args {
+            self.take(arg);
         }
     }
 
@@ -1049,6 +1052,7 @@ impl Checker<'_> {
                     self.take(&pair.value);
                 }
             }
+            Expression::Spawn(expr) => self.spawn(expr),
             Expression::Taskgroup(expr) => {
                 let loops = std::mem::take(&mut self.loops);
                 self.block(&expr.body);

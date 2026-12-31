@@ -325,6 +325,16 @@ pub extern "C" fn yar_taskgroup_spawn(group: *mut u8, entry: *mut u8, ctx: *mut 
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn yar_task_start(entry: *mut u8, ctx: *mut u8) -> *mut u8 {
+    concurrency::task_start(entry, ctx)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn yar_task_release(task: *mut u8) {
+    concurrency::task_release(task);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn yar_taskgroup_wait(group: *mut u8, out: *mut YarSlice) {
     require_abi_out(out);
     write_abi_out(out, concurrency::taskgroup_wait(group));

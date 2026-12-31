@@ -135,8 +135,12 @@ taskgroup — A structured-concurrency expression `taskgroup []R { ... }` that
 spawns calls, waits for them to finish, and yields a result slice in spawn
 order.
 
-spawn — A statement inside a taskgroup body that starts one concurrent call
-whose return shape must match the taskgroup element type.
+spawn — Starts one concurrent call. A statement inside a taskgroup body adds a
+task to the group, and its return shape must match the taskgroup element type. An
+expression gives a `task` value.
+
+task — A builtin type whose value owns a running task. Dropping it cancels the task
+and waits for its end.
 
 channel — A bounded builtin `chan[T]` value used for FIFO communication
 between tasks.

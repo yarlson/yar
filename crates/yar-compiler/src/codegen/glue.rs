@@ -4,6 +4,7 @@
 //! tracking which paths moved it.
 
 use super::*;
+use crate::checker::TYPE_TASK;
 
 /// A closure environment and an interface table start with the drop function,
 /// the clone function, and the size of the data.
@@ -97,6 +98,17 @@ impl Generator<'_> {
                 (Glue::Drop, "str") => "call void @yar_str_release(ptr %data)",
                 (Glue::Drop, _) => "call void @yar_chan_release(ptr %data)",
             });
+            return Ok(());
+        }
+        if type_ == TYPE_TASK {
+            match kind {
+                Glue::Drop => {
+                    body.line("%data = load ptr, ptr %value");
+                    body.line("call void @yar_task_release(ptr %data)");
+                }
+                // Only the original value owns the task.
+                Glue::Clone => body.line("store ptr null, ptr %value"),
+            }
             return Ok(());
         }
         if let Some(element) = parse_slice_type(type_) {

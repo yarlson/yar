@@ -100,6 +100,7 @@ again, that creates a new variable and leaves the outer one alone.
 | `[]T` | an empty slice |
 | interface | a nil interface; a method call on it stops the program |
 | `chan[T]` | a closed channel |
+| `task` | no task |
 | array, struct | the zero value of every part |
 
 Maps, enums, function values, and errors have no zero value and must be initialized
@@ -489,7 +490,7 @@ memory.
 | --- | --- |
 | `bool`, `i32`, `i64`, `error` | copied |
 | `str`, `chan[T]` | shared; the last owner frees the data |
-| slices, maps, pointers, interfaces, function values | moved |
+| slices, maps, pointers, interfaces, function values, tasks | moved |
 | arrays, structs, enums | moved if any part moves, and otherwise copied |
 
 ```
@@ -756,6 +757,54 @@ fn main() !i32 {
   that it started are canceled too. A task that only computes runs to its end.
 - The type is that of one task, and cannot be `void`. Use `!void`. A race without
   a task stops the program.
+
+### Background tasks
+
+Outside a group, `spawn` gives a value of the type `task` that owns the new task. When
+that value goes out of scope, the task is canceled, and the program waits until it ends.
+So a background task stops at each `return` and at each error that leaves the block.
+
+```
+import "std/time"
+
+fn report(started str) void {
+    for {
+        time.sleep(time.nanoseconds(1000000000)) or |err| {
+            print("report stopped\n")
+            return
+        }
+        print("still running since ${started}\n")
+    }
+}
+
+struct Server {
+    name str
+    reporting task
+}
+
+fn new_server(name str) Server {
+    return Server{name: name, reporting: spawn report("noon")}
+}
+
+fn main() !i32 {
+    server := new_server("api")
+    time.sleep(time.nanoseconds(1500000000))?
+    print("${server.name} is done\n")
+    return 0                                 // cancels the report and waits for it
+}
+```
+
+- The task must return `void`. Send its results and errors through a channel.
+- The rules for the call, the arguments, and the captures are those of a taskgroup.
+- A canceled task acts as in a race. It can still receive the values that are in a
+  channel, so a task that writes a log can write the rest of it. A task that only
+  computes delays the end of its owner.
+- Assigning a new task to a variable or field cancels the old one. The new task starts
+  first.
+- A `task` moves like a slice: return it, or store it in a struct or a collection.
+- A `clone` of a value with a task does not own the task, and its end cancels nothing.
+  Use a clone to let other tasks work with such a value.
+- A task that a canceled task started is canceled too.
 
 ### Channels
 

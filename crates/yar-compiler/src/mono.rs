@@ -294,10 +294,18 @@ impl Monomorphizer {
             Statement::Expr(stmt) => Statement::Expr(Box::new(ExprStmt {
                 expr: self.rewrite_expr(&stmt.expr, subst),
             })),
-            Statement::Spawn(stmt) => Statement::Spawn(Box::new(SpawnStmt {
-                spawn_pos: stmt.spawn_pos.clone(),
-                call: self.rewrite_expr(&stmt.call, subst),
-            })),
+            Statement::Spawn(stmt) => Statement::Spawn(Box::new(self.rewrite_spawn(stmt, subst))),
+        }
+    }
+
+    fn rewrite_spawn(
+        &mut self,
+        stmt: &SpawnStmt,
+        subst: Option<&BTreeMap<String, TypeRef>>,
+    ) -> SpawnStmt {
+        SpawnStmt {
+            spawn_pos: stmt.spawn_pos.clone(),
+            call: self.rewrite_expr(&stmt.call, subst),
         }
     }
 
@@ -327,6 +335,7 @@ impl Monomorphizer {
                     body: self.rewrite_block(&expr.body, subst),
                 }))
             }
+            Expression::Spawn(expr) => Expression::Spawn(Box::new(self.rewrite_spawn(expr, subst))),
             Expression::Taskgroup(expr) => Expression::Taskgroup(Box::new(TaskgroupExpr {
                 taskgroup_pos: expr.taskgroup_pos.clone(),
                 race: expr.race,
@@ -714,7 +723,7 @@ fn diagnostic_name(name: &str) -> &str {
 fn is_builtin_type(name: &str) -> bool {
     matches!(
         name,
-        "void" | "noreturn" | "bool" | "i32" | "i64" | "str" | "error"
+        "void" | "noreturn" | "bool" | "i32" | "i64" | "str" | "error" | "task"
     )
 }
 

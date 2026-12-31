@@ -202,6 +202,10 @@
 - `yar_race_wait(void *group, YarSlice *out)` waits for the first task, cancels
   and joins the others, and writes a one-element slice with the first result. A
   group without tasks is a runtime failure.
+- `yar_task_start(void *entry, void *ctx)` starts a task without a result and returns
+  a handle that owns it.
+- `yar_task_release(void *task)` cancels the task, joins it, and frees the handle. It
+  ignores null, and stops the program when a task releases itself.
 - `yar_chan_new(int64_t elem_size, int32_t capacity, void (*drop)(void *))`
   allocates a bounded FIFO channel. `yar_retain` adds an owner, and
   `yar_chan_release` removes one and frees the channel after the last.

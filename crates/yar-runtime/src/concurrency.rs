@@ -33,9 +33,10 @@ pub(crate) struct Scope {
     finished: Condvar,
     finished_count: AtomicUsize,
     parent: Option<Arc<Scope>>,
-    /// The first task to finish cancels the others. No other thread can do it.
+    /// The tasks must run at the same time as others, and the first one to finish
+    /// cancels the scope. No other thread can do it.
     #[cfg(target_family = "wasm")]
-    race: AtomicBool,
+    needs_switch: AtomicBool,
 }
 
 impl Scope {
@@ -47,7 +48,7 @@ impl Scope {
             finished_count: AtomicUsize::new(0),
             parent: current_scope(),
             #[cfg(target_family = "wasm")]
-            race: AtomicBool::new(false),
+            needs_switch: AtomicBool::new(false),
         })
     }
 
@@ -60,6 +61,14 @@ impl Scope {
             scope = current.parent.as_deref();
         }
         false
+    }
+
+    fn is_inside(&self, other: &Scope) -> bool {
+        std::ptr::eq(self, other)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.is_inside(other))
     }
 
     fn has_finished(&self) -> bool {
@@ -82,16 +91,19 @@ impl Scope {
         #[cfg(target_family = "wasm")]
         {
             drop(first);
-            if self.race.load(Ordering::SeqCst) {
+            if self.needs_switch.load(Ordering::SeqCst) {
                 self.cancel();
             }
         }
     }
 
     #[cfg(target_family = "wasm")]
-    fn is_in_race(&self) -> bool {
-        self.race.load(Ordering::SeqCst)
-            || self.parent.as_ref().is_some_and(|scope| scope.is_in_race())
+    fn must_switch(&self) -> bool {
+        self.needs_switch.load(Ordering::SeqCst)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|scope| scope.must_switch())
     }
 
     fn wait_for_first(&self) -> usize {
@@ -195,9 +207,9 @@ pub(crate) fn sleep(span: Duration) -> bool {
         return false;
     }
     // The task below this one on the stack would go on first and could win.
-    if scope.is_in_race() && !(wakes_first && simulation::none_ready()) {
+    if scope.must_switch() && !(wakes_first && simulation::none_ready()) {
         super::runtime_fail(
-            b"runtime failure: this race must switch between tasks, and WebAssembly has no threads\n",
+            b"runtime failure: this program must switch between tasks, and WebAssembly has no threads\n",
         );
     }
     sleep_until(wake);
@@ -337,6 +349,34 @@ pub(crate) fn taskgroup_spawn(group: *mut u8, entry: *mut u8, ctx: *mut u8) {
     });
 }
 
+/// Starts a task that the returned handle owns.
+pub(crate) fn task_start(entry: *mut u8, ctx: *mut u8) -> *mut u8 {
+    let group = taskgroup_new(0, None);
+    // An endless task would keep its owner from running.
+    #[cfg(target_family = "wasm")]
+    if let Some(state) = &*taskgroup_from_ptr(group)
+        .state
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+    {
+        state.scope.needs_switch.store(true, Ordering::SeqCst);
+    }
+    taskgroup_spawn(group, entry, ctx);
+    group
+}
+
+/// Cancels the task and waits for its end.
+pub(crate) fn task_release(task: *mut u8) {
+    let Some(mut state) = take_taskgroup(task) else {
+        return;
+    };
+    if current_scope().is_some_and(|scope| scope.is_inside(&state.scope)) {
+        super::runtime_fail(b"runtime failure: a task cannot wait for its own end\n");
+    }
+    state.scope.cancel();
+    join_tasks(&mut state);
+}
+
 pub(crate) fn taskgroup_wait(group: *mut u8) -> YarSlice {
     match take_taskgroup(group) {
         Some(state) => collect_results(state),
@@ -353,7 +393,7 @@ pub(crate) fn race_wait(group: *mut u8) -> YarSlice {
     };
     let scope = Arc::clone(&state.scope);
     #[cfg(target_family = "wasm")]
-    scope.race.store(true, Ordering::SeqCst);
+    scope.needs_switch.store(true, Ordering::SeqCst);
     let winner = simulation::blocking(
         move || scope.has_finished(),
         || state.scope.wait_for_first(),

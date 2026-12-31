@@ -14,8 +14,8 @@ use crate::{
     ast::*,
     checker::{
         CaptureInfo, EnumCaseInfo, EnumInfo, FunctionLiteralInfo, Info, InterfaceMethodInfo,
-        Signature, const_integer_expression, function_literal_key, infer_untyped_integer_type,
-        is_untyped_integer_expression,
+        Signature, TYPE_TASK, const_integer_expression, function_literal_key,
+        infer_untyped_integer_type, is_untyped_integer_expression,
     },
     fingerprint::FAILURE_TEXT_PREFIX,
     ownership::replaced_part,
@@ -394,6 +394,8 @@ impl Generator<'_> {
         out.push_str("declare ptr @yar_taskgroup_new(i64, ptr)\n");
         out.push_str("declare void @yar_taskgroup_spawn(ptr, ptr, ptr)\n");
         out.push_str("declare void @yar_taskgroup_wait(ptr, ptr)\n");
+        out.push_str("declare ptr @yar_task_start(ptr, ptr)\n");
+        out.push_str("declare void @yar_task_release(ptr)\n");
         out.push_str("declare void @yar_race_wait(ptr, ptr)\n");
         out.push_str("declare ptr @yar_chan_new(i64, i32, ptr)\n");
         out.push_str("declare i32 @yar_chan_send(ptr, ptr)\n");
@@ -1155,6 +1157,7 @@ main.err:
             "i32" | "error" => return Ok(4),
             "i64" => return Ok(8),
             "str" => return Ok(16),
+            TYPE_TASK => return Ok(self.pointer_size()),
             _ => {}
         }
         let pointer = self.pointer_size();
@@ -1210,6 +1213,7 @@ main.err:
             "bool" => return Ok(1),
             "i32" | "error" => return Ok(4),
             "i64" | "str" => return Ok(8),
+            TYPE_TASK => return Ok(self.pointer_size()),
             _ => {}
         }
         if parse_slice_type(type_).is_some()
@@ -1261,6 +1265,7 @@ main.err:
             "i64" => Ok("i64".to_string()),
             "str" => Ok("%yar.str".to_string()),
             "error" => Ok("i32".to_string()),
+            TYPE_TASK => Ok("ptr".to_string()),
             other => {
                 if parse_pointer_type(other).is_some() {
                     return Ok("ptr".to_string());
@@ -1561,14 +1566,33 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             .taskgroup
             .clone()
             .ok_or_else(|| CodegenError::unsupported("spawn outside taskgroup"))?;
-        let Expression::Call(call) = &statement.call else {
+        let (wrapper, ctx) = self.emit_task_call(&statement.call)?;
+        self.body.push_str(&format!(
+            "  call void @yar_taskgroup_spawn(ptr {}, ptr {wrapper}, ptr {ctx})\n",
+            taskgroup.handle
+        ));
+        Ok(())
+    }
+
+    fn emit_owned_task(&mut self, call: &Expression) -> Result<Value, CodegenError> {
+        let (wrapper, ctx) = self.emit_task_call(call)?;
+        let task = self.temp("task");
+        self.body.push_str(&format!(
+            "  %{task} = call ptr @yar_task_start(ptr {wrapper}, ptr {ctx})\n"
+        ));
+        Ok(Value::plain(TYPE_TASK.to_string(), format!("%{task}")))
+    }
+
+    /// Returns the entry function of a task and the context for it.
+    fn emit_task_call(&mut self, call: &Expression) -> Result<(String, String), CodegenError> {
+        let Expression::Call(call) = call else {
             return Err(CodegenError::unsupported("spawn non-call"));
         };
 
         if let Some(callee_type) = self.expression_type_hint(&call.callee)
             && let Some(function_type) = parse_function_type(&callee_type)
         {
-            return self.emit_spawn_closure_call(&taskgroup, call, &function_type);
+            return self.emit_spawn_closure_call(call, &function_type);
         }
 
         let Expression::Ident(callee) = &call.callee else {
@@ -1583,15 +1607,14 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 CodegenError::unsupported(format!("unknown spawn function {:?}", callee.name))
             })?
             .clone();
-        self.emit_spawn_function_call(&taskgroup, call, &signature)
+        self.emit_spawn_function_call(call, &signature)
     }
 
     fn emit_spawn_function_call(
         &mut self,
-        taskgroup: &TaskgroupContext,
         call: &CallExpr,
         signature: &Signature,
-    ) -> Result<(), CodegenError> {
+    ) -> Result<(String, String), CodegenError> {
         if signature.params.len() != call.args.len() {
             return Err(CodegenError::unsupported(format!(
                 "spawn call arity for {:?}",
@@ -1626,20 +1649,14 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
                 value.repr
             ));
         }
-        self.body.push_str(&format!(
-            "  call void @yar_taskgroup_spawn(ptr {}, ptr @{}, ptr {ctx})\n",
-            taskgroup.handle,
-            function_symbol(&wrapper_name)
-        ));
-        Ok(())
+        Ok((format!("@{}", function_symbol(&wrapper_name)), ctx))
     }
 
     fn emit_spawn_closure_call(
         &mut self,
-        taskgroup: &TaskgroupContext,
         call: &CallExpr,
         function_type: &FunctionType,
-    ) -> Result<(), CodegenError> {
+    ) -> Result<(String, String), CodegenError> {
         if function_type.params.len() != call.args.len() {
             return Err(CodegenError::unsupported("spawn function value call arity"));
         }
@@ -1679,12 +1696,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             self.emit_task_context_store(&ctx_type, &ctx, idx + 1, &expected, &value)?;
         }
 
-        self.body.push_str(&format!(
-            "  call void @yar_taskgroup_spawn(ptr {}, ptr @{}, ptr {ctx})\n",
-            taskgroup.handle,
-            function_symbol(&wrapper_name)
-        ));
-        Ok(())
+        Ok((format!("@{}", function_symbol(&wrapper_name)), ctx))
     }
 
     fn emit_task_context_store(
@@ -2388,6 +2400,10 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             Expression::SliceLiteral(expr) => self.emit_slice_literal(expr),
             Expression::MapLiteral(expr) => self.emit_map_literal(expr),
             Expression::FunctionLiteral(expr) => self.emit_function_literal(expr),
+            Expression::Spawn(expr) => {
+                let value = self.emit_owned_task(&expr.call)?;
+                self.adopt(value)
+            }
             Expression::Taskgroup(expr) => {
                 let value = self.emit_taskgroup(expr)?;
                 self.adopt(value)
@@ -6168,7 +6184,7 @@ impl<'a, 'g> FunctionEmitter<'a, 'g> {
             other if parse_map_type(other).is_some() => {
                 Ok(Value::plain(type_.to_string(), "null".to_string()))
             }
-            other if parse_chan_type(other).is_some() => {
+            other if other == TYPE_TASK || parse_chan_type(other).is_some() => {
                 Ok(Value::plain(type_.to_string(), "null".to_string()))
             }
             other => Err(CodegenError::unsupported(format!(
@@ -6557,6 +6573,7 @@ fn collect_function_literals_from_expression<'a>(
             literals.push(expr);
             collect_function_literals_from_block(&expr.body, literals);
         }
+        Expression::Spawn(expr) => collect_function_literals_from_expression(&expr.call, literals),
         Expression::Taskgroup(expr) => collect_function_literals_from_block(&expr.body, literals),
         Expression::Unary(expr) => collect_function_literals_from_expression(&expr.inner, literals),
         Expression::Binary(expr) => {
@@ -6782,6 +6799,9 @@ fn collect_map_result_types_from_expression(
             }
             collect_map_result_types_from_type_ref(&expr.return_type, result_types);
             collect_map_result_types_from_block(&expr.body, result_types);
+        }
+        Expression::Spawn(expr) => {
+            collect_map_result_types_from_expression(&expr.call, result_types)
         }
         Expression::Taskgroup(expr) => {
             collect_map_result_types_from_type_ref(&expr.result_type, result_types);
@@ -7065,6 +7085,7 @@ fn expression_name(expression: &Expression) -> &'static str {
         Expression::TypeApplication(_) => "type application",
         Expression::Call(_) => "call",
         Expression::FunctionLiteral(_) => "function literal",
+        Expression::Spawn(_) => "spawn",
         Expression::Taskgroup(_) => "taskgroup",
         Expression::Unary(_) => "unary expression",
         Expression::Binary(_) => "binary expression",
@@ -7152,6 +7173,7 @@ mod tests {
         "testdata/pointer_escape/main.yar",
         "testdata/pointers/main.yar",
         "testdata/race/main.yar",
+        "testdata/tasks_owned/main.yar",
         "testdata/services/main.yar",
         "testdata/shadowing/main.yar",
         "testdata/slices/main.yar",

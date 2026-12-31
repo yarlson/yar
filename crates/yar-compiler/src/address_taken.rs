@@ -97,6 +97,7 @@ fn collect_from_expression(expression: &Expression, locals: &mut ChangedLocals) 
         }
         // Each function literal receives its own emitter and analysis pass.
         Expression::FunctionLiteral(_) => {}
+        Expression::Spawn(expression) => collect_from_expression(&expression.call, locals),
         Expression::Taskgroup(expression) => collect_from_block(&expression.body, locals),
         Expression::Unary(expression) => {
             if expression.operator == Kind::Amp

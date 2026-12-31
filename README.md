@@ -225,9 +225,9 @@ test "greets by name" {
 
 ### Concurrency
 
-Tasks run inside a `taskgroup` or `race` block and cannot outlive it. A `taskgroup`
-collects every result, while a `race` returns the first one and cancels the remaining
-tasks.
+Every task has an owner and cannot outlive it. A `taskgroup` collects the result of every
+task, while a `race` returns the first one and cancels the remaining tasks. Elsewhere,
+`t := spawn poll()` starts a background task that is canceled when `t` goes out of scope.
 
 ```
 import "std/time"

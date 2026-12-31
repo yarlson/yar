@@ -439,6 +439,8 @@ pub enum Expression {
     Call(Box<CallExpr>),
     FunctionLiteral(Box<FunctionLiteralExpr>),
     Taskgroup(Box<TaskgroupExpr>),
+    /// A task that its value owns. In a taskgroup, `spawn` is a statement.
+    Spawn(Box<SpawnStmt>),
     Unary(Box<UnaryExpr>),
     Binary(Box<BinaryExpr>),
     Group(Box<GroupExpr>),
@@ -468,6 +470,7 @@ impl Expression {
             Expression::Call(expr) => expr.callee.pos(),
             Expression::FunctionLiteral(expr) => expr.fn_pos.clone(),
             Expression::Taskgroup(expr) => expr.taskgroup_pos.clone(),
+            Expression::Spawn(expr) => expr.spawn_pos.clone(),
             Expression::Unary(expr) => expr.op_pos.clone(),
             Expression::Binary(expr) => expr.left.pos(),
             Expression::Group(expr) => expr.inner.pos(),

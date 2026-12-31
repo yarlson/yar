@@ -79,6 +79,17 @@ function literals so the checker can validate the complete boundary. Bare
 host-intrinsic spawns additionally require a task wrapper; currently only
 `fs.read_file` provides one.
 
+### Every task has an owner
+
+Status: accepted
+
+A task belongs to a taskgroup, a race, or a value of the type `task`. There is no
+detached task, because nothing would stop it, and its errors would be lost. Without
+owned tasks, a library that works in the background had to take the work of its caller
+as a function, which could not use `return` and `?` of that caller. A drop already runs
+at each exit from a scope, so it is the place to cancel and join. A clone does not own
+the task: two owners would make the end of the task depend on the last of them.
+
 ### Runtime handles are validated registry IDs
 
 Status: accepted

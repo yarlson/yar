@@ -55,7 +55,9 @@ const KEYWORDS: &[&str] = &[
     "true",
     "var",
 ];
-const TYPES: &[&str] = &["bool", "error", "i32", "i64", "noreturn", "str", "void"];
+const TYPES: &[&str] = &[
+    "bool", "error", "i32", "i64", "noreturn", "str", "task", "void",
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NameKind {
@@ -829,6 +831,7 @@ impl<'a> Resolver<'a> {
             Expression::FunctionLiteral(expr) => {
                 self.function(&expr.params, &expr.return_type, &expr.body);
             }
+            Expression::Spawn(expr) => self.expression(&expr.call),
             Expression::Taskgroup(expr) => {
                 self.type_ref(&expr.result_type);
                 self.block(&expr.body);

@@ -1087,25 +1087,33 @@ impl<'a> PackageLowerer<'a> {
                 expr: self.rewrite_expr(package, &stmt.expr, type_params),
             })),
             Statement::Spawn(stmt) => {
-                let mut call = self.rewrite_expr(package, &stmt.call, type_params);
-                if let (Expression::Call(source), Expression::Call(call)) = (&stmt.call, &mut call)
-                {
-                    // A task owns its arguments, and a service stays bound.
-                    for service in call.args.iter_mut().skip(source.args.len()) {
-                        *service = Expression::Call(Box::new(CallExpr {
-                            callee: Expression::Ident(Box::new(IdentExpr {
-                                name: "clone".to_string(),
-                                name_pos: service.pos(),
-                            })),
-                            args: vec![service.clone()],
-                        }));
-                    }
-                }
-                Statement::Spawn(Box::new(SpawnStmt {
-                    spawn_pos: stmt.spawn_pos.clone(),
-                    call,
-                }))
+                Statement::Spawn(Box::new(self.rewrite_spawn(package, stmt, type_params)))
             }
+        }
+    }
+
+    fn rewrite_spawn(
+        &mut self,
+        package: &Package,
+        stmt: &SpawnStmt,
+        type_params: Option<&BTreeSet<String>>,
+    ) -> SpawnStmt {
+        let mut call = self.rewrite_expr(package, &stmt.call, type_params);
+        if let (Expression::Call(source), Expression::Call(call)) = (&stmt.call, &mut call) {
+            // A task owns its arguments, and a service stays bound.
+            for service in call.args.iter_mut().skip(source.args.len()) {
+                *service = Expression::Call(Box::new(CallExpr {
+                    callee: Expression::Ident(Box::new(IdentExpr {
+                        name: "clone".to_string(),
+                        name_pos: service.pos(),
+                    })),
+                    args: vec![service.clone()],
+                }));
+            }
+        }
+        SpawnStmt {
+            spawn_pos: stmt.spawn_pos.clone(),
+            call,
         }
     }
 
@@ -1146,6 +1154,9 @@ impl<'a> PackageLowerer<'a> {
                     return_is_bang: expr.return_is_bang,
                     body,
                 }))
+            }
+            Expression::Spawn(expr) => {
+                Expression::Spawn(Box::new(self.rewrite_spawn(package, expr, type_params)))
             }
             Expression::Taskgroup(expr) => Expression::Taskgroup(Box::new(TaskgroupExpr {
                 taskgroup_pos: expr.taskgroup_pos.clone(),
@@ -1746,7 +1757,7 @@ fn canonical_function_name(graph: &PackageGraph, package: &Package, name: &str) 
 fn is_builtin_type(name: &str) -> bool {
     matches!(
         name,
-        "void" | "noreturn" | "bool" | "i32" | "i64" | "str" | "error"
+        "void" | "noreturn" | "bool" | "i32" | "i64" | "str" | "error" | "task"
     )
 }
 

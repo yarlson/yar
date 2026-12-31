@@ -2311,6 +2311,47 @@ fn race_returns_the_first_result_and_cancels_the_others() {
 }
 
 #[test]
+fn a_task_ends_with_the_value_that_owns_it() {
+    let output = yar_in(&fixture("testdata/tasks_owned"), &["run"]);
+
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "-- scope\nfirst started\nsecond started\nfirst and second\nsecond canceled\n\
+         first canceled\n\
+         -- error\nearly started\nfailed\nearly canceled\n\
+         -- assignment\nold started\nnew started\nold canceled\n\
+         -- clone\nnew copied\nnew canceled\nreplaced\n\
+         -- collection\nsame started\nsame started\nsame started\nsame canceled\n\
+         same canceled\nsame canceled\n\
+         -- interface and closure\nnamed started\nnamed\ncaptured started\ncaptured\n\
+         captured canceled\nnamed canceled\n\
+         -- buffered values\nwrote 5 lines\n\
+         -- service\nticked\n\
+         -- other tasks\nshared started\nshared canceled\n"
+    );
+}
+
+#[test]
+fn a_task_that_owns_itself_stops_the_program() {
+    let dir = temp_dir("yar-cli-task-owns-itself");
+    fs::write(
+        dir.join("main.yar"),
+        "package main\n\nfn wait(own chan[task], done chan[bool]) void {\n    \
+         if true {\n        self := chan_recv(own) or |err| {\n            return\n        }\n    }\n    \
+         chan_close(done)\n}\n\nfn main() i32 {\n    own := chan_new[task](1)\n    \
+         done := chan_new[bool](1)\n    chan_send(own, spawn wait(own, done)) or |err| {}\n    \
+         chan_recv(done) or |err| {\n        return 0\n    }\n    return 0\n}\n",
+    )
+    .unwrap();
+
+    assert!(yar_in(&dir, &["check"]).status.success());
+    let output = yar_in(&dir, &["run"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+}
+
+#[test]
 fn new_creates_a_project_that_passes_its_tests_and_runs() {
     let dir = temp_dir("yar-cli-new");
 

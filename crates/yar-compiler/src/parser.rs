@@ -826,7 +826,7 @@ impl Parser<'_> {
             Kind::Continue => Some(self.parse_continue()),
             Kind::Return => Some(self.parse_return()),
             Kind::Match => Some(self.parse_match()),
-            Kind::Spawn => Some(self.parse_spawn()),
+            Kind::Spawn => Some(Statement::Spawn(Box::new(self.parse_spawn()))),
             Kind::LBrace => Some(Statement::Block(Box::new(self.parse_block()))),
             Kind::Ident if self.peek().kind == Kind::ColonAssign => Some(self.parse_short_decl()),
             Kind::Ident if self.current().text == "provide" && self.peek().kind == Kind::LBrace => {
@@ -1071,13 +1071,13 @@ impl Parser<'_> {
         }))
     }
 
-    fn parse_spawn(&mut self) -> Statement {
+    fn parse_spawn(&mut self) -> SpawnStmt {
         let spawn_tok = self.expect(Kind::Spawn, "expected spawn");
         let call = self.parse_expression();
-        Statement::Spawn(Box::new(SpawnStmt {
+        SpawnStmt {
             spawn_pos: spawn_tok.pos,
             call,
-        }))
+        }
     }
 
     fn parse_match(&mut self) -> Statement {
@@ -1449,6 +1449,7 @@ impl Parser<'_> {
             }
             Kind::Fn => self.parse_function_literal(),
             Kind::Taskgroup => self.parse_taskgroup_expr(),
+            Kind::Spawn => Expression::Spawn(Box::new(self.parse_spawn())),
             Kind::LBracket => self.parse_sequence_literal(),
             Kind::Map => self.parse_map_literal(),
             _ => {

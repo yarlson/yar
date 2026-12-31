@@ -128,13 +128,13 @@ test "an empty text is an error" {
 | `P{1, 2}`, `P{x}`, `[]P{{x: 1}}` | `P{x: 1, y: 2}`, `[]P{P{x: 1, y: 2}}` |
 | `id(1)` for a generic `id[T]` | `id[i32](1)`; type arguments are never inferred |
 | `m[k]` as a plain value, `m[k] += 1` | `m[k]?`, or `if has(m, k)`, then `m[k] = seen + 1` |
-| `defer`, `async`/`await`, `go f()`, `c <- v` | values free themselves; `taskgroup`, `race`, `spawn`, `chan_send(c, v)?` |
+| `defer`, `async`/`await`, `go f()`, `c <- v` | values free themselves; `taskgroup`, `race`, `t := spawn f()`, `chan_send(c, v)?` |
 | `/* ... */`, `` `raw` ``, `impl`, `class`, `const fn` | `//` comments, `"..."` with escapes, methods as `fn (p P) name() i32` |
 
 ### Rules that the compiler enforces
 
 - **Parameters borrow.** To return or store a borrowed slice, map, or pointer, use `clone(value)`, or declare the parameter with `move`: `fn new_team(move members []str) Team`.
-- **Assignment moves** slices, maps, pointers, interfaces, function values, and structs that contain them. `str`, integers, `bool`, and channels stay usable.
+- **Assignment moves** slices, maps, pointers, interfaces, function values, tasks, and structs that contain them. `str`, integers, `bool`, and channels stay usable.
 - **`append` returns the slice.** Assign it to the same place: `s.items = append(s.items, x)`. A function that must grow the slice of its caller takes a pointer to the struct that owns it.
 - **A slice such as `s[0:2]`, and the name in a `match` case, is a view.** Do not use it after its owner changes.
 - **Receivers match exactly.** Make a value with pointer methods as `c := &Counter{count: 0}`. Call a value method on a pointer as `(*c).label()`. If a method has the receiver `*T`, then `&T{...}` satisfies the interface and `T{...}` does not.
@@ -182,8 +182,10 @@ fn main() i32 {
 }
 ```
 
-- Results come in the order of the `spawn` lines. `spawn` works only inside
-  `taskgroup` or `race`.
+- Results come in the order of the `spawn` lines.
+- For a task in the background, keep the value of `spawn`: `t := spawn poll(jobs)`. Its
+  type is `task`, and the called function returns `void`. The task is canceled when `t`
+  goes out of scope, so store it in a struct or return it to let it run longer.
 - To call a method or a builtin function in a task, wrap it:
   `spawn fn() i32 { return s.count() }()`.
 - Tasks cannot share a slice, map, or pointer. Let one task own the data, and send

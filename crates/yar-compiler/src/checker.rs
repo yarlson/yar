@@ -26,6 +26,8 @@ const TYPE_I32: &str = "i32";
 const TYPE_I64: &str = "i64";
 const TYPE_STR: &str = "str";
 const TYPE_ERROR: &str = "error";
+/// A running task. Dropping it cancels the task and waits for its end.
+pub(crate) const TYPE_TASK: &str = "task";
 const TYPE_NIL: &str = "nil";
 const TYPE_UNTYPED_INT: &str = "untyped-int";
 const BUILTIN_ERROR_CLOSED: &str = "error.Closed";
@@ -1382,6 +1384,7 @@ impl Checker {
             Expression::Propagate(expr) => self.check_propagate(expr),
             Expression::Handle(expr) => self.check_handle(expr),
             Expression::FunctionLiteral(expr) => self.check_function_literal(expr),
+            Expression::Spawn(expr) => self.check_owned_task(expr),
             Expression::Taskgroup(expr) => self.check_taskgroup(expr),
             Expression::TypeApplication(expr) => {
                 self.diag.add(
@@ -1793,8 +1796,10 @@ impl Checker {
         type_: &str,
         visiting: &mut BTreeSet<Type>,
     ) -> Option<Type> {
-        if matches!(type_, TYPE_BOOL | TYPE_I32 | TYPE_I64 | TYPE_STR)
-            || parse_pointer_type(type_).is_some()
+        if matches!(
+            type_,
+            TYPE_BOOL | TYPE_I32 | TYPE_I64 | TYPE_STR | TYPE_TASK
+        ) || parse_pointer_type(type_).is_some()
             || parse_slice_type(type_).is_some()
             || parse_chan_type(type_).is_some()
             || self.info.interfaces.contains_key(type_)
@@ -2363,7 +2368,7 @@ impl Checker {
         let Some(group) = self.current_taskgroup_or_enclosing() else {
             self.diag.add(
                 stmt.spawn_pos.clone(),
-                "spawn is only valid inside a taskgroup body",
+                "a task needs an owner: put spawn inside a taskgroup, or keep its value as in t := spawn f()",
             );
             self.check_expression(&stmt.call);
             return;
@@ -2406,6 +2411,26 @@ impl Checker {
                 ),
             );
         }
+    }
+
+    fn check_owned_task(&mut self, expr: &SpawnStmt) -> ExprType {
+        let Expression::Call(call) = &expr.call else {
+            self.diag
+                .add(expr.spawn_pos.clone(), "spawn requires a call expression");
+            self.check_expression(&expr.call);
+            return ExprType::invalid();
+        };
+        let result = self.check_call(call, CallUse::Spawn);
+        if result.errorable || result.base != TYPE_VOID {
+            self.diag.add(
+                expr.call.pos(),
+                format!(
+                    "a task outside a taskgroup must return void, got {}; send a result through a channel",
+                    format_expr_type(&result)
+                ),
+            );
+        }
+        ExprType::plain(TYPE_TASK)
     }
 
     fn check_spawn_closure_captures(
@@ -2496,7 +2521,7 @@ impl Checker {
     ) -> Option<TaskShareSafetyViolation> {
         if matches!(
             type_,
-            TYPE_BOOL | TYPE_I32 | TYPE_I64 | TYPE_STR | TYPE_ERROR
+            TYPE_BOOL | TYPE_I32 | TYPE_I64 | TYPE_STR | TYPE_ERROR | TYPE_TASK
         ) {
             return None;
         }
@@ -4244,7 +4269,14 @@ pub(crate) fn is_builtin_function(name: &str) -> bool {
 fn is_builtin_type(name: &str) -> bool {
     matches!(
         name,
-        TYPE_VOID | TYPE_NORETURN | TYPE_BOOL | TYPE_I32 | TYPE_I64 | TYPE_STR | TYPE_ERROR
+        TYPE_VOID
+            | TYPE_NORETURN
+            | TYPE_BOOL
+            | TYPE_I32
+            | TYPE_I64
+            | TYPE_STR
+            | TYPE_ERROR
+            | TYPE_TASK
     )
 }
 
@@ -5584,7 +5616,10 @@ fn main() i32 {
         );
 
         let (_info, diagnostics) = check_program(&invalid);
-        assert_has(&diagnostics, "spawn is only valid inside a taskgroup body");
+        assert_has(
+            &diagnostics,
+            "a task needs an owner: put spawn inside a taskgroup, or keep its value as in t := spawn f()",
+        );
         assert_has(&diagnostics, "spawn requires a call expression");
         assert_has(&diagnostics, "spawned call must return str, got i32");
         assert_has(
@@ -5631,6 +5666,63 @@ fn main() i32 {
         );
         assert_has(&diagnostics, "channel element type \"!i32\" is not allowed");
         assert_has(&diagnostics, "channel element type \"!str\" is not allowed");
+    }
+
+    #[test]
+    fn checks_tasks_that_a_value_owns() {
+        let (_info, diagnostics) = check_program(&parse_ok(
+            r#"
+package main
+
+struct Job {
+    running task
+}
+
+fn work() void {
+    return
+}
+
+fn count() i32 {
+    return 1
+}
+
+fn start() Job {
+    return Job{running: spawn work()}
+}
+
+fn main() i32 {
+    var none task
+    job := start()
+    job.running = spawn fn() void {
+        return
+    }()
+    taskgroup []void {
+        spawn fn(other Job) void {
+            return
+        }(job)
+        inner := spawn work()
+    }
+    bad := spawn count()
+    f := fn() void {
+        return
+    }
+    captured := spawn fn() void {
+        f()
+    }()
+    return 0
+}
+"#,
+        ));
+        assert_eq!(
+            diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "a task outside a taskgroup must return void, got i32; send a result through a channel",
+                "spawned closure capture \"f\" cannot cross a task boundary: type \"fn() void\" is not share-safe",
+            ]
+        );
     }
 
     #[test]

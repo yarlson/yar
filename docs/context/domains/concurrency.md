@@ -4,8 +4,8 @@
 
 - `taskgroup []R { ... }` is an expression that runs spawned calls
   concurrently and yields a result slice in spawn order.
-- `spawn call(...)` is a statement valid only inside the lexical body of a
-  `taskgroup`.
+- `spawn call(...)` as a statement is valid only inside the lexical body of a
+  `taskgroup`. As an expression it is valid everywhere, and gives a `task`.
 - `chan[T]` is a builtin bounded channel type.
 - Channel builtins are `chan_new[T](capacity)`, `chan_send(ch, value)`,
   `chan_recv(ch)`, and `chan_close(ch)`.
@@ -31,8 +31,8 @@
   all bodies.
 - Spawn result types are unrestricted by share-safety because results become
   visible to the parent only after the taskgroup joins.
-- `spawn` is rejected outside a taskgroup body.
-- `spawn` is also rejected inside a function literal nested under a taskgroup
+- A `spawn` statement is rejected outside a taskgroup body.
+- A `spawn` statement is also rejected inside a function literal nested under a taskgroup
   body. A nested closure may create and use its own inner taskgroup instead.
 - `return` is rejected inside a taskgroup body in the current implementation.
 - A `noreturn` expression statement is rejected inside a taskgroup body because
@@ -60,6 +60,20 @@
 - Results: `sleep` gives `time.Canceled`; channel and socket operations give
   `error.Closed`; child processes are terminated.
 - Cancellation never stops a thread. A task that only computes delays the join.
+
+## Owned Tasks
+
+- `task` is a builtin move-only type. `yar_task_start` makes a taskgroup with one
+  `void` task, and the value is a pointer to that group.
+- The drop glue calls `yar_task_release`, which cancels the scope, joins the task,
+  and frees the group. The null value owns no task.
+- The clone glue stores null, so a clone never owns the task. Interface values and
+  closures can hide a task from the checker, and their clone glue acts the same.
+- The scope of the task is a child of the scope of the task that started it.
+- A `task` can enter another task. A task that drops its own handle would wait for
+  itself, so `yar_task_release` stops the program in that case.
+- On WebAssembly, an owned task has the limits of a race: a sleep that would keep its
+  owner from running is a fatal error.
 
 ## Value Boundary
 

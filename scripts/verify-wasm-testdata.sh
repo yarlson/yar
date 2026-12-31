@@ -17,7 +17,7 @@ cp "$target_dir/release/libyar_runtime.a" "runtime-bundles/$host_target/yar-runt
 
 # These programs open sockets, start programs, make symbolic links, or have tasks
 # that must run at the same time.
-unsupported=" concurrency_collection derive_http memory_tasks race stdlib_fs_copy stdlib_fs_links stdlib_http stdlib_http_client stdlib_http_tls stdlib_net stdlib_process_command "
+unsupported=" concurrency_collection derive_http memory_tasks race stdlib_fs_copy stdlib_fs_links stdlib_http stdlib_http_client stdlib_http_tls stdlib_net stdlib_process_command tasks_owned "
 
 checked=0
 failed=0

@@ -124,9 +124,9 @@
   literals, so the checker and codegen only handle closures.
 - Function literals have explicit function types and lower to closure values
   carrying a code pointer plus an optional captured environment.
-- `taskgroup` is an expression, `spawn` is a statement valid only inside a
-  taskgroup body, and `spawn` is rejected inside function literals nested under
-  a taskgroup body. `return` and same-function `?` propagation are rejected in
+- `taskgroup` is an expression. A `spawn` statement is valid only inside a
+  taskgroup body, and not inside function literals nested under it. A `spawn`
+  expression gives a `task`, which cancels and joins the task when it is dropped. `return` and same-function `?` propagation are rejected in
   taskgroup bodies so every accepted path reaches the join.
 - Spawn targets are named functions or immediately called inline literals.
   Their arguments and captures move into the task; task results

@@ -245,6 +245,25 @@ fn bit_surface() i32 {
     return value
 }
 
+struct Background {
+    running task
+}
+
+fn background_surface() i32 {
+    done := chan_new[i32](1)
+    work := Background{running: spawn send(done, 4)}
+    work.running = spawn fn() void {
+        send(done, 5)
+    }()
+    return chan_recv(done) or |err| {
+        return 0
+    }
+}
+
+fn send(done chan[i32], value i32) void {
+    chan_send(done, value) or |err| {}
+}
+
 fn main() i32 {
     no_result()
     cafe := 1
@@ -300,6 +319,9 @@ fn main() i32 {
     }
     if ownership_surface() != 6 {
         return 13
+    }
+    if background_surface() == 0 {
+        return 17
     }
     print(" surface ok\n")
     return 0
