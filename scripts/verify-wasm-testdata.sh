@@ -17,7 +17,7 @@ cp "$target_dir/release/libyar_runtime.a" "runtime-bundles/$host_target/yar-runt
 
 # These programs open sockets, start programs, make symbolic links, or have tasks
 # that must run at the same time.
-unsupported=" concurrency_collection derive_http memory_tasks race stdlib_fs_copy stdlib_fs_links stdlib_http stdlib_http_client stdlib_http_tls stdlib_net stdlib_process_command tasks_owned "
+unsupported=" concurrency_collection derive_http memory_tasks race stdlib_fs_copy stdlib_fs_links stdlib_fs_memory stdlib_http stdlib_http_client stdlib_http_tls stdlib_net stdlib_process_command tasks_owned "
 
 checked=0
 failed=0
@@ -54,9 +54,11 @@ done
 cat >"$work/main.yar" <<'EOF'
 package main
 
+import "std/fs"
 import "std/sql"
+import "std/time"
 
-fn main() !i32 {
+fn main() !i32 needs { fs.Write, time.Clock } {
     sql.open("/tmp/data.db")?
     return 0
 }

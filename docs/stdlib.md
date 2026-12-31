@@ -20,6 +20,11 @@ In the lists on this page, `!T` means that a call can fail, as described in
 `NotFound` in the section on `fs` is `fs.NotFound`. The exception is `error.Closed`,
 which all packages share.
 
+A name with two dots, such as `fs.Read.read_file`, belongs to a [service](YAR.md#services).
+`main`, tests, and `pub` functions that use it, also through other functions, list the
+service: `needs { fs.Read }`. A list at the end of a signature on this page means the same
+for its callers.
+
 | Package | Use it for |
 | --- | --- |
 | **Text and data** | |
@@ -34,8 +39,8 @@ which all packages share.
 | [`fs`](#fs) | files and directories |
 | [`path`](#path) | file paths |
 | [`io`](#io) | interfaces for streams |
-| [`stdio`](#stdio) | standard error |
-| [`env`](#env) | environment variables |
+| [`stdio`](#stdio) | output as a service |
+| [`env`](#env) | environment variables and arguments |
 | [`process`](#process) | run other programs |
 | [`time`](#time) | clocks, durations, dates |
 | **Network and storage** | |
@@ -230,6 +235,7 @@ become the help text.
 
 ```
 import "std/cli"
+import "std/env"
 
 // Prints a greeting.
 @derive(cli)
@@ -242,10 +248,10 @@ struct Greet {
     others []str
 }
 
-fn main() i32 {
+fn main() i32 needs { env.Read } {
     args := cli.args()
     options := greet_from_args(args) or |err| {
-        return args.report()
+        return cli.report(args)
     }
     print("hello ${options.name}\n")
     return 0
@@ -277,7 +283,7 @@ options:
 
 - The function `greet_from_args(args *cli.Args) !Greet` has the struct name in
   snake case. It is `pub` when the struct is.
-- `args.report()` prints the help and returns 0, or prints what is wrong to
+- `cli.report(args)` prints the help and returns 0, or prints what is wrong to
   standard error and returns 2.
 - `dry_run` becomes `--dry-run`. `--` ends the options. `-5` is a value.
 
@@ -285,7 +291,7 @@ Without the derive, describe the arguments, call `parse`, and read the values. F
 `cli.from` parses a given list of arguments instead of the real ones.
 
 ```text
-cli.args() *cli.Args
+cli.args() *cli.Args needs { env.Read }
 cli.from(move argv []str) *cli.Args
 Args.describe(move about str) void
 Args.argument(move name str, move kind str, move help str) void
@@ -300,7 +306,7 @@ Args.as_i32(name str, index i32) !i32
 Args.as_i64(name str, index i32) !i64
 Args.usage() str
 Args.help() str
-Args.report() i32
+cli.report(args *cli.Args) i32 needs { stdio.Out }
 ```
 
 `parse` returns `Help` for `--help` or `-h`, and `Usage` for wrong arguments.
@@ -308,32 +314,36 @@ Args.report() i32
 ## fs
 
 ```text
-fs.read_file(path str) !str
-fs.write_file(path str, data str) !void
-fs.read_dir(path str) ![]fs.DirEntry
-fs.stat(path str) !fs.EntryKind
-fs.mkdir_all(path str) !void
-fs.remove_all(path str) !void
-fs.remove_dir(path str) !void
-fs.rename(from str, to str) !void
-fs.copy(from str, to str) !void
-fs.temp_dir(prefix str) !str
+fs.Read.read_file(path str) !str
+fs.Read.read_dir(path str) ![]fs.DirEntry
+fs.Read.stat(path str) !fs.EntryKind
+fs.Read.lstat(path str) !fs.EntryKind
+fs.Read.read_link(path str) !str
+fs.Read.real_path(path str) !str
+fs.Read.file_id(path str) !str
+fs.Read.mode(path str) !i32
 
-fs.symlink(target str, path str) !void
-fs.read_link(path str) !str
-fs.lstat(path str) !fs.EntryKind
-fs.real_path(path str) !str
-fs.file_id(path str) !str
+fs.Write.write_file(path str, data str) !void
+fs.Write.mkdir_all(path str) !void
+fs.Write.remove_all(path str) !void
+fs.Write.remove_dir(path str) !void
+fs.Write.rename(from str, to str) !void
+fs.Write.copy_file(from str, to str) !void
+fs.Write.symlink(target str, path str) !void
+fs.Write.set_mode(path str, mode i32) !void
+fs.Write.temp_dir(prefix str) !str
 
-fs.mode(path str) !i32
-fs.set_mode(path str, mode i32) !void
+fs.copy(from str, to str) !void needs { fs.Read, fs.Write }
+fs.memory() fs.Memory
 ```
 
+- `fs.Read` cannot change anything. `fs.Write` changes files, and through `copy_file` and
+  `open_shared` it can also see their content.
 - A `fs.DirEntry` has the fields `name str` and `is_dir bool`. `fs.EntryKind` is an enum
   with the cases `File`, `Directory`, `Symlink`, and `Other`.
 - `rename` replaces a file that has the new name. It cannot move anything to another
   disk, and then returns `CrossDevice`. Use `copy` and `remove_all` in that case.
-- `copy` copies a file, a link, or a directory with everything in it, and keeps the
+- `copy_file` copies one file or link. `copy` copies a file, a link, or a directory with everything in it, and keeps the
   permissions. It returns `AlreadyExists` if something is at `to`, and
   `InvalidArgument` for a special file such as a socket or if `to` is inside `from`. If it fails halfway, the
   part it copied stays there.
@@ -356,27 +366,45 @@ fs.set_mode(path str, mode i32) !void
 - The errors are `NotFound`, `PermissionDenied`, `AlreadyExists`, `CrossDevice`,
   `InvalidPath`, `InvalidArgument`, `IO`, and `error.Closed`.
 
-**For testable code**, use the [service](YAR.md#services) `fs.Files` instead of the
-functions above. It has `read_file`, `write_file`, and `remove_all`. Programs provide
-`fs.disk()`, and tests provide `fs.memory()`, an empty in-memory file system.
+**In tests**, `fs.memory()` is an empty file system without a disk. It is both an `fs.Read`
+and an `fs.Write`, tasks can share it, and `sql.open` works on it:
+
+```
+import "std/fs"
+
+fn save(name str) !void {
+    fs.Write.write_file("users/" + name, "new")?
+}
+
+test "saves a user" {
+    files := fs.memory()
+    provide { fs.Read = files, fs.Write = files } {
+        save("ada")?
+        assert fs.Read.read_file("users/ada")? == "new"
+    }
+}
+```
+
+Relative paths start at `/`. Unlike a disk, it creates the missing directories above a new
+file, and it does not check permissions.
 
 **To read or write a file in parts**, open it first. `read` returns an empty string at
 the end of the file, and `write` returns the number of bytes it wrote. You can't pass a
 `fs.File` to another task.
 
 ```text
-fs.open_read(path str) !fs.File
-fs.open_write(path str) !fs.File
+fs.Read.open_read(path str) !fs.File
+fs.Write.open_write(path str) !fs.File
 File.read(max_bytes i32) !str
 File.write(data str) !i32
 File.close() !void
 ```
 
-**To share an open file between tasks**, use `fs.open_shared`, which creates the
+**To share an open file between tasks**, use `fs.Write.open_shared`, which creates the
 file if it does not exist:
 
 ```text
-fs.open_shared(path str) !fs.SharedFile
+fs.Write.open_shared(path str) !fs.SharedFile
 SharedFile.read_at(offset i64, max_bytes i32) !str
 SharedFile.append(data str) !void
 SharedFile.truncate(size i64) !void
@@ -429,46 +457,70 @@ io.close_quiet(c io.Closer) void
 ## stdio
 
 ```text
-stdio.eprint(msg str) void
-stdio.write(msg str) !void
-stdio.is_terminal(stream i32) bool
+stdio.Out.print(msg str) void
+stdio.Out.eprint(msg str) void
+stdio.Out.write(msg str) !void
+
+stdio.capture() stdio.Capture
+Capture.out() !str
+Capture.err() !str
 ```
 
-`eprint` writes to standard error. For standard output, use the builtin `print`, or
-`write` if you need to know whether the text got there. `write` returns `IO` when it
-didn't, for example because the disk is full or the reader of a pipe is gone.
-`is_terminal` tells whether standard input (0), standard output (1), or standard error
-(2) is connected to a terminal.
+The builtin `print(msg)` is `stdio.Out.print(msg)`. `eprint` writes to standard error.
+`write` is for when you need to know whether the text got there. It returns `IO` when it
+didn't, for example because the disk is full or the reader of a pipe is gone. `main` and
+tests always have `stdio.Out` and don't list it.
+
+`capture` is an `stdio.Out` for tests that keeps the text:
+
+```
+import "std/stdio"
+
+fn greet(name str) void {
+    print("hello ${name}\n")
+}
+
+test "greets" {
+    out := stdio.capture()
+    provide { stdio.Out = out } {
+        greet("Ada")
+    }
+    assert out.out()? == "hello Ada\n"
+}
+```
 
 ## env
 
 ```text
-env.lookup(name str) !str
+env.Read.lookup(name str) !str
+env.Read.args() []str
+env.Read.is_terminal(stream i32) bool
 ```
 
 `lookup` returns `NotFound` when the variable isn't set. Its other errors are
-`InvalidArgument`, `PermissionDenied`, and `IO`.
+`InvalidArgument`, `PermissionDenied`, and `IO`. `args` returns the name of the program and
+then its arguments; [`cli`](#cli) reads them for you. `is_terminal` tells whether standard
+input (0), standard output (1), or standard error (2) is connected to a terminal.
 
 ## process
 
 ```
 import "std/process"
 
-fn main() !i32 {
+fn main() !i32 needs { process.Run } {
     limits := process.limits(5000, 65536, 65536)?
     command := process.Command{argv: []str{"git", "--version"}}
-    result := process.run(command, limits, process.cancellation())?
+    result := process.Run.run(command, limits, process.cancellation())?
     print(result.stdout)
     return result.exit_code
 }
 ```
 
 ```text
-process.args() []str
 process.limits(timeout_milliseconds i64, max_stdout_bytes i64, max_stderr_bytes i64) !process.Limits
-process.run(command process.Command, limits process.Limits, cancellation process.Cancellation) !process.Result
-process.run_inherit(command process.Command, timeout_milliseconds i64, cancellation process.Cancellation) !i32
-process.exec(command process.Command) !void
+process.Run.run(command process.Command, limits process.Limits, cancellation process.Cancellation) !process.Result
+process.Run.run_inherit(command process.Command, timeout_milliseconds i64, cancellation process.Cancellation) !i32
+process.Run.exec(command process.Command) !void
 process.cancellation() process.Cancellation
 process.cancel(value process.Cancellation) void
 ```
@@ -509,20 +561,20 @@ for measuring elapsed time within one process. A `time.Duration` is a length of 
 ```
 import "std/time"
 
-fn main() !i32 {
-    start := time.instant()
-    time.sleep(time.milliseconds(5)?)?
-    elapsed := time.instant_difference(time.instant(), start)?
+fn main() !i32 needs { time.Clock } {
+    start := time.Clock.instant()
+    time.Clock.sleep(time.milliseconds(5)?)?
+    elapsed := time.instant_difference(time.Clock.instant(), start)?
     print("${time.duration_nanoseconds(elapsed) / 1000000} ms\n")
-    print(time.format_rfc3339(time.now()?) + "\n")
+    print(time.format_rfc3339(time.Clock.now()?) + "\n")
     return 0
 }
 ```
 
 ```text
-time.now() !time.Timestamp
-time.instant() time.Instant
-time.sleep(duration time.Duration) !void
+time.Clock.now() !time.Timestamp
+time.Clock.instant() time.Instant
+time.Clock.sleep(duration time.Duration) !void
 
 time.nanoseconds(value i64) time.Duration
 time.microseconds(value i64) !time.Duration
@@ -562,26 +614,24 @@ time.parse_rfc3339(value str) !time.Timestamp
 
 ### Time in tests
 
-`time.Clock` is a [service](YAR.md#services) with `now` and `sleep`. Programs provide
-`time.system_clock()`, and tests can provide `time.simulated_clock(start)`, which advances
-without waiting:
+Tests can provide `time.simulated_clock(start)`, which advances without waiting:
 
 ```
 import "std/time"
 
 error TooSlow
 
-fn download() !str needs { time.Clock } {
+fn download() !str {
     time.Clock.sleep(time.hours(2)?)?
     return "data"
 }
 
-fn give_up() !str needs { time.Clock } {
+fn give_up() !str {
     time.Clock.sleep(time.hours(1)?)?
     return error.TooSlow
 }
 
-fn fetch() !str needs { time.Clock } {
+fn fetch() !str {
     return race !str {
         spawn download()
         spawn give_up()
@@ -615,7 +665,7 @@ This package provides an HTTP/1.1 server, router, and client with TLS.
 import "std/http"
 import "std/net"
 
-fn main() !i32 {
+fn main() !i32 needs { net.Listen } {
     router := http.router([]http.Route{
         http.route("GET", "/users/{id}", get_user)?,
     })?
@@ -641,7 +691,7 @@ that each call `accept` on the same server and have their own router, as
 [`examples/todo_api`](../examples/todo_api/) does.
 
 ```text
-http.listen(addr net.Addr, limits http.Limits) !http.Server
+http.listen(addr net.Addr, limits http.Limits) !http.Server needs { net.Listen }
 http.default_limits() http.Limits
 http.limits(max_head_bytes i32, max_body_bytes i32, read_timeout_millis i32, write_timeout_millis i32) !http.Limits
 Server.accept() !http.Connection
@@ -672,7 +722,7 @@ import "std/net"
 
 fn https_server() !http.Server {
     server := http.listen(net.Addr{host: "", port: 443}, http.default_limits())?
-    server.use_certificate(fs.read_file("chain.pem")?, fs.read_file("key.pem")?)?
+    server.use_certificate(fs.Read.read_file("chain.pem")?, fs.Read.read_file("key.pem")?)?
     return server
 }
 ```
@@ -755,24 +805,25 @@ Router.serve(req http.Request) !http.Response
 
 ```
 import "std/http"
+import "std/net"
 
-fn main() !i32 {
+fn main() !i32 needs { net.Connect } {
     page := http.get("https://example.com/")?
     print("${page.status()} ${len(page.body())}\n")
 
     request := http.client_request("PUT", "http://localhost:8080/todos/1", "{}")?
     request = request.with_header("content-type", "application/json")?
-    updated := request.send(http.limits(32768, 1048576, 10000, 2000)?)?
+    updated := http.send(request, http.limits(32768, 1048576, 10000, 2000)?)?
     return updated.status()
 }
 ```
 
 ```text
-http.get(url str) !http.Response
-http.post(url str, content_type str, body str) !http.Response
+http.get(url str) !http.Response needs { net.Connect }
+http.post(url str, content_type str, body str) !http.Response needs { net.Connect }
 http.client_request(method str, url str, body str) !http.ClientRequest
 ClientRequest.with_header(name str, value str) !http.ClientRequest
-ClientRequest.send(limits http.Limits) !http.Response
+http.send(request http.ClientRequest, limits http.Limits) !http.Response needs { net.Connect }
 ```
 
 - A status such as 404 is a response, not an error.
@@ -842,10 +893,12 @@ fn title_of(id i64) !str {
   request that does not fit gets 400, 404, 405, or 415.
 
 ```text
-http.client(base str) !http.Client
+http.client(base str) !http.Client needs { net.Connect }
 Client.with_header(name str, value str) !http.Client
 Client.with_limits(limits http.Limits) http.Client
 ```
+
+The client keeps the `net.Connect` that it was made with, so its methods need no service.
 
 The package also exports a few names, such as `http.Call`, that exist only for the code
 the derive writes, so don't use them directly.
@@ -867,10 +920,10 @@ bodies.
 This package provides TCP connections with optional TLS 1.3.
 
 ```text
-net.listen_stream(host str, port i32) !net.Listener
-net.connect_stream(host str, port i32) !net.Conn
-net.connect_stream_within(host str, port i32, timeout_millis i32) !net.Conn
-net.resolve(host str, port i32) !net.Addr
+net.Connect.connect_stream(host str, port i32) !net.Conn
+net.Connect.connect_stream_within(host str, port i32, timeout_millis i32) !net.Conn
+net.Connect.resolve(host str, port i32) !net.Addr
+net.Listen.listen_stream(host str, port i32) !net.Listener
 
 Listener.accept() !net.Conn
 Listener.use_certificate(certificate str, key str) !void
@@ -905,7 +958,9 @@ Conn.set_write_deadline_after(millis i32) !void
 on you use only the connection it returns. The server has to have a valid certificate for
 `server_name`. On a listener, `use_certificate` turns on TLS for the connections it
 accepts. It takes the PEM text of the certificate chain and of the private key, and the
-handshake happens during the first `read` or `write`. TLS doesn't work on Windows yet.
+handshake happens during the first `read` or `write`. TLS doesn't work on Windows yet. The
+root certificates, the time, and the random bytes that TLS uses are a part of the
+connection, and need no other service.
 
 The errors are `ConnectionRefused`, `ConnectionReset`, `AddrInUse`, `Timeout`,
 `NotFound` for an unknown host, `PermissionDenied`, `InvalidArgument`,
@@ -917,7 +972,9 @@ The errors are `ConnectionRefused`, `ConnectionReset`, `AddrInUse`, `Timeout`,
 This package is an embedded SQL database that stores its data in a single file.
 
 ```
+import "std/fs"
 import "std/sql"
+import "std/time"
 
 @derive(sql)
 struct Todo {
@@ -927,7 +984,7 @@ struct Todo {
     priority *i32
 }
 
-fn main() !i32 {
+fn main() !i32 needs { fs.Write, time.Clock } {
     db := sql.open(":memory:")?
     db.script("create table todos (id integer primary key, title text not null, done boolean not null default false, priority integer)")?
     db.execute("insert into todos (title) values (?)", []sql.Value{sql.text("ship it")})?
@@ -942,7 +999,7 @@ fn main() !i32 {
 ```
 
 ```text
-sql.open(path str) !sql.Database
+sql.open(path str) !sql.Database needs { fs.Write, time.Clock }
 Database.script(sql str) !void
 Database.execute(sql str, params []sql.Value) !i64
 Database.query(sql str, params []sql.Value) ![]sql.Row
@@ -953,7 +1010,7 @@ Database.close() !void
 ```
 
 - `open` creates the file if it does not exist. `:memory:` is a database without a
-  file.
+  file. The database keeps the services that it was opened with.
 - `script` runs any number of statements, and all of them work or none does.
 - `execute` returns the number of changed rows. `query_one` returns the first row
   or `NoRows`.
@@ -1055,7 +1112,7 @@ This package contains the cryptography used by Yar's TLS, written in Yar.
 All keys, hashes, and other values are raw bytes in a `str`, not hexadecimal text.
 
 ```text
-crypto.random(count i32) !str
+crypto.Random.bytes(count i32) !str
 crypto.equal(a str, b str) bool
 crypto.sha256(data str) str
 crypto.sha384(data str) str
@@ -1073,6 +1130,7 @@ crypto.ecdsa_public(curve crypto.Curve, secret str) !str
 crypto.rsa_key(modulus str, exponent str) !crypto.RSAKey
 RSAKey.verify_pkcs1(hash crypto.Hash, digest str, signature str) !void
 RSAKey.verify_pss(hash crypto.Hash, digest_value str, signature str) !void
+RSAKey.sign_pss(digest_value str, salt str) !str
 crypto.certificates_from_pem(text str) ![]crypto.Certificate
 crypto.private_key_from_pem(text str) !crypto.PrivateKey
 crypto.verify_server(chain []crypto.Certificate, roots []crypto.Certificate, name str, now i64) !void
@@ -1081,11 +1139,12 @@ crypto.verify_server(chain []crypto.Certificate, roots []crypto.Certificate, nam
 - `equal` takes the same time for every content. Use it to compare secrets.
 - `seal` encrypts and `open` decrypts, with `Cipher.ChaCha20Poly1305` or
   `Cipher.AES128GCM`. Never use a nonce twice with one key.
+- `sign_pss` signs a SHA-256 digest. Its salt is 32 bytes from `Random`.
 - The curves are `Curve.P256` and `Curve.P384`.
 - A wrong signature or changed data is `InvalidSignature`. A certificate gives
   `InvalidCertificate` when it is malformed and `UntrustedCertificate` when it is
   not valid for the name, the time, or the roots. A wrong key is `InvalidKey`.
-- `random` needs `/dev/urandom` and returns `RandomUnavailable` without it, as on
+- `Random.bytes` needs `/dev/urandom` and returns `RandomUnavailable` without it, as on
   Windows.
 
 ## testing

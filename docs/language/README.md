@@ -76,3 +76,4 @@ can be out of date. What Yar really does is decided by the code and its tests.
 | 0048 | [Bit Operators](proposals/0048-bit-operators.md) | accepted | implemented |
 | 0049 | [WebAssembly Target](proposals/0049-webassembly-target.md) | accepted | implemented |
 | 0050 | [Owned Tasks](proposals/0050-owned-tasks.md) | accepted | implemented |
+| 0051 | [Strict Services](proposals/0051-strict-services.md) | accepted | implemented |

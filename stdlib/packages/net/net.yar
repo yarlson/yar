@@ -90,28 +90,58 @@ fn set_write_deadline_after(conn i64, millis i32) !void {
     panic("net.set_write_deadline_after intrinsic")
 }
 
-pub fn resolve(host str, port i32) !Addr {
-    panic("net.resolve intrinsic")
+// Connect opens connections to other computers. `main` and tests that list it get
+// the real one.
+pub interface Connect {
+    // resolve returns the first address of a host.
+    resolve(host str, port i32) !Addr
+    connect_stream(host str, port i32) !Conn
+    connect_stream_within(host str, port i32, timeout_millis i32) !Conn
 }
 
-pub fn listen_stream(host str, port i32) !Listener {
+// Listen accepts connections from other computers. `main` and tests that list it
+// get the real one.
+pub interface Listen {
+    // listen_stream takes a free port when the port is 0.
+    listen_stream(host str, port i32) !Listener
+}
+
+struct SystemConnect {}
+
+pub fn system_connect() Connect {
+    return SystemConnect{}
+}
+
+fn (c SystemConnect) resolve(host str, port i32) !Addr {
+    return resolve(host, port)
+}
+
+fn (c SystemConnect) connect_stream(host str, port i32) !Conn {
+    return plain(connect(host, port, 0)?)
+}
+
+fn (c SystemConnect) connect_stream_within(host str, port i32, timeout_millis i32) !Conn {
+    if timeout_millis < 1 {
+        return error.InvalidArgument
+    }
+    return plain(connect(host, port, timeout_millis)?)
+}
+
+struct SystemListen {}
+
+pub fn system_listen() Listen {
+    return SystemListen{}
+}
+
+fn (l SystemListen) listen_stream(host str, port i32) !Listener {
     handle := listen(host, port)?
     identity := chan_new[Identity](1)
     chan_send(identity, Identity{enabled: false, key: crypto.PrivateKey.EC{curve: crypto.Curve.P256, secret: ""}, chain: []str{}})?
     return Listener{handle: handle, identity: identity}
 }
 
-pub fn connect_stream(host str, port i32) !Conn {
-    handle := connect(host, port, 0)?
-    return plain(handle)
-}
-
-pub fn connect_stream_within(host str, port i32, timeout_millis i32) !Conn {
-    if timeout_millis < 1 {
-        return error.InvalidArgument
-    }
-    handle := connect(host, port, timeout_millis)?
-    return plain(handle)
+fn resolve(host str, port i32) !Addr {
+    panic("net.resolve intrinsic")
 }
 
 pub fn (l Listener) accept() !Conn {

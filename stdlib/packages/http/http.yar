@@ -68,8 +68,8 @@ pub fn limits(
     }
 }
 
-pub fn listen(addr net.Addr, limits Limits) !Server {
-    listener := net.listen_stream(addr.host, addr.port)?
+pub fn listen(addr net.Addr, limits Limits) !Server needs { net.Listen } {
+    listener := net.Listen.listen_stream(addr.host, addr.port)?
     return Server{listener: listener, limits: limits}
 }
 

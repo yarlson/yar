@@ -21,46 +21,65 @@ pub enum EntryKind {
     Symlink
 }
 
+// File is an open file with a position. It is for one task.
 pub struct File {
     handle i64
+    // Only for a file of memory().
+    open chan[OpenFile]
 }
 
-pub fn read_file(path str) !str {
+pub fn (f File) read(max_bytes i32) !str {
+    if f.handle == in_memory() {
+        return read_open(f, max_bytes)
+    }
+    return read_handle(f.handle, max_bytes)
+}
+
+pub fn (f File) write(data str) !i32 {
+    if f.handle == in_memory() {
+        return write_open(f, data)
+    }
+    return write_handle(f.handle, data)
+}
+
+pub fn (f File) close() !void {
+    if f.handle == in_memory() {
+        return close_open(f)
+    }
+    close_handle(f.handle)?
+}
+
+// The handle of a file that is not on a disk.
+fn in_memory() i64 {
+    return -1
+}
+
+fn read_file(path str) !str {
     panic("fs.read_file intrinsic")
 }
 
-pub fn write_file(path str, data str) !void {
+fn write_file(path str, data str) !void {
     panic("fs.write_file intrinsic")
 }
 
-pub fn read_dir(path str) ![]DirEntry {
+fn read_dir(path str) ![]DirEntry {
     panic("fs.read_dir intrinsic")
 }
 
-pub fn stat(path str) !EntryKind {
+fn stat(path str) !EntryKind {
     panic("fs.stat intrinsic")
 }
 
-pub fn mkdir_all(path str) !void {
+fn mkdir_all(path str) !void {
     panic("fs.mkdir_all intrinsic")
 }
 
-pub fn remove_all(path str) !void {
+fn remove_all(path str) !void {
     panic("fs.remove_all intrinsic")
 }
 
-pub fn temp_dir(prefix str) !str {
+fn temp_dir(prefix str) !str {
     panic("fs.temp_dir intrinsic")
-}
-
-pub fn open_read(path str) !File {
-    handle := open_read_handle(path)?
-    return File{handle: handle}
-}
-
-pub fn open_write(path str) !File {
-    handle := open_write_handle(path)?
-    return File{handle: handle}
 }
 
 fn open_read_handle(path str) !i64 {
@@ -81,17 +100,4 @@ fn write_handle(handle i64, data str) !i32 {
 
 fn close_handle(handle i64) !void {
     panic("fs.close_handle intrinsic")
-}
-
-pub fn (f File) read(max_bytes i32) !str {
-    return read_handle(f.handle, max_bytes)
-}
-
-pub fn (f File) write(data str) !i32 {
-    return write_handle(f.handle, data)
-}
-
-pub fn (f File) close() !void {
-    close_handle(f.handle)?
-    return
 }

@@ -24,15 +24,15 @@ struct ResponseHead {
     content_length str
 }
 
-pub fn get(url str) !Response {
+pub fn get(url str) !Response needs { net.Connect } {
     request := client_request("GET", url, "")?
-    return request.send(default_limits())
+    return send(request, default_limits())
 }
 
-pub fn post(url str, content_type str, body str) !Response {
+pub fn post(url str, content_type str, body str) !Response needs { net.Connect } {
     request := client_request("POST", url, body)?
     request = request.with_header("content-type", content_type)?
-    return request.send(default_limits())
+    return send(request, default_limits())
 }
 
 pub fn client_request(method str, url str, body str) !ClientRequest {
@@ -111,8 +111,8 @@ pub fn (move r ClientRequest) with_header(name str, value str) !ClientRequest {
     return r
 }
 
-pub fn (r ClientRequest) send(limits Limits) !Response {
-    conn := net.connect_stream_within(r.host, r.port, limits.write_timeout_millis)?
+pub fn send(r ClientRequest, limits Limits) !Response needs { net.Connect } {
+    conn := net.Connect.connect_stream_within(r.host, r.port, limits.write_timeout_millis)?
     if r.secure {
         conn = secure(conn, r.host, limits) or |err| {
             close_quiet(conn)

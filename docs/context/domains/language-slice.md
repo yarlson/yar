@@ -23,8 +23,9 @@
   parameters.
 - Functions and methods have positional parameters and an explicit return type.
 - A function may list service interfaces after its return type with
-  `needs { ... }`.
-- `test "name" (inputs) { ... }` blocks may appear in any file. Only the entry
+  `needs { ... }`. `pub` functions, `main`, and tests must list each service that
+  they use; it is inferred for other functions.
+- `test "name" (inputs) needs { ... } { ... }` blocks may appear in any file. Only the entry
   package's blocks run.
 - `@derive(json)` may precede a struct declaration.
 - `@derive(http)` and `@status` may precede an interface, and `@get`, `@post`,
@@ -271,8 +272,7 @@
   taskgroup element type exactly, including `!T` vs `T`.
 - A spawn target must be a named function or an immediately called inline
   function literal; arbitrary function values, builtins, and methods cannot be
-  spawned. Direct host intrinsics need task-wrapper support, currently limited
-  to `fs.read_file`; an inline literal can wrap other host calls.
+  spawned.
 - Spawn arguments and inline-literal captures move into the task. Interfaces,
   function values, and file resource structs cannot cross the boundary.
 - Spawn results do not need to be share-safe because the taskgroup exposes
@@ -347,13 +347,13 @@ package (`conv.byte_to_str`, `conv.to_i64`, `conv.to_i32`).
   `strings([]str)`, `i32s([]i32)`, and `i64s([]i64)`.
 - `path` is pure Yar code and provides `clean`, `join`, `dir`, `base`, and
   `ext` for host-style path manipulation.
-- `fs` provides explicit-error text file and directory operations: `read_file`,
-  `write_file`, `read_dir`, `stat`, `mkdir_all`, `remove_all`, and `temp_dir`.
-  It also provides streaming `File` handles through `open_read`, `open_write`,
+- `fs` provides explicit-error text file and directory operations as the services
+  `fs.Read` and `fs.Write`, and `fs.memory()` as both of them without a disk.
+  They also provide streaming `File` handles through `open_read`, `open_write`,
   and `read` / `write` / `close` methods.
-- `fs.read_dir` returns `[]fs.DirEntry`, where `DirEntry` has `name str` and
+- `fs.Read.read_dir` returns `[]fs.DirEntry`, where `DirEntry` has `name str` and
   `is_dir bool`.
-- `fs.stat` returns `!fs.EntryKind`, where `EntryKind` cases are `File`,
+- `fs.Read.stat` returns `!fs.EntryKind`, where `EntryKind` cases are `File`,
   `Directory`, and `Other`.
 - Host filesystem failures surface through ordinary `error` values using stable
   names: `NotFound`, `PermissionDenied`, `AlreadyExists`, `CrossDevice`, `InvalidPath`,
@@ -361,12 +361,12 @@ package (`conv.byte_to_str`, `conv.to_i64`, `conv.to_i32`).
 - `io` defines stream interfaces (`Reader`, `Writer`, `Closer`,
   `ReadCloser`, `WriteCloser`, and `ReadWriter`) plus `copy`, `read_all`, and
   `close_quiet`.
-- `process.args()` returns `[]str`. Child execution requires explicit
+- `env.Read.args()` returns `[]str`. Child execution requires explicit
   source-level timeouts and a share-safe cancellation signal; captured runs
   also require independent bounded stdout/stderr caps.
 - `process.Result` has `exit_code i32`, `stdout str`, and `stderr str`.
-- `env.lookup(str)` returns `!str`.
-- `stdio.eprint(str)` writes to stderr and returns `void`. `stdio.write(str)`
+- `env.Read.lookup(str)` returns `!str`.
+- `stdio.Out.eprint(str)` writes to stderr and returns `void`. `stdio.Out.write(str)`
   writes to stdout and returns `!void`.
 - `net` provides TCP networking primitives for listening, accepting,
   connecting, reading, writing, closing, inspecting addresses, setting

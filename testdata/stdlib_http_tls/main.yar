@@ -48,7 +48,7 @@ fn get(url str) !str {
 
 // Reads one line over a connection without TLS.
 fn plain(port i32, message str) !str {
-    conn := net.connect_stream("127.0.0.1", port)?
+    conn := net.Connect.connect_stream("127.0.0.1", port)?
     conn.write(message)?
     conn.set_read_deadline(5000)?
     reply := conn.read(100)?
@@ -60,7 +60,7 @@ fn plain(port i32, message str) !str {
 }
 
 // Without the test issuer in SSL_CERT_FILE, a client must not trust the server.
-fn main() !i32 {
+fn main() !i32 needs { net.Connect, net.Listen } {
     server := listen()?
     port := server.addr()?.port
     results := taskgroup []!str {
@@ -72,7 +72,7 @@ fn main() !i32 {
     return 0
 }
 
-test "serves https" {
+test "serves https" needs { net.Connect, net.Listen } {
     server := listen()?
     port := server.addr()?.port
     body := strings.repeat("0123456789", 15000)
@@ -95,7 +95,7 @@ fn post(url str, body str) !str {
     return http.post(url, "text/plain", body)?.body()
 }
 
-test "refuses a client without TLS" {
+test "refuses a client without TLS" needs { net.Connect, net.Listen } {
     server := listen()?
     port := server.addr()?.port
     results := taskgroup []!str {
@@ -108,7 +108,7 @@ test "refuses a client without TLS" {
 }
 
 fn connect_silently(port i32, connected chan[i32], done chan[i32]) !str {
-    conn := net.connect_stream("127.0.0.1", port)?
+    conn := net.Connect.connect_stream("127.0.0.1", port)?
     chan_send(connected, 1)?
     chan_recv(done)?
     conn.close()?
@@ -131,7 +131,7 @@ fn serve_after_silent(server http.Server, done chan[i32]) !str {
     return "served"
 }
 
-test "a silent client blocks neither accept nor the server for ever" {
+test "a silent client blocks neither accept nor the server for ever" needs { net.Connect, net.Listen } {
     server := listen()?
     port := server.addr()?.port
     connected := chan_new[i32](1)
@@ -153,7 +153,7 @@ fn certificate_error(server http.Server, chain str, secret str) str {
     return "ok"
 }
 
-test "a certificate can be replaced, and a bad one changes nothing" {
+test "a certificate can be replaced, and a bad one changes nothing" needs { net.Connect, net.Listen } {
     server := listen()?
     port := server.addr()?.port
     assert certificate_error(server, certificate(), certificate()) == "error.InvalidCertificate"
@@ -169,7 +169,7 @@ test "a certificate can be replaced, and a bad one changes nothing" {
 }
 
 fn secure_listener() !net.Listener {
-    listener := net.listen_stream("127.0.0.1", 0)?
+    listener := net.Listen.listen_stream("127.0.0.1", 0)?
     listener.use_certificate(certificate(), key())?
     return listener
 }
@@ -213,7 +213,7 @@ fn greet(listener net.Listener, data str) !str {
 }
 
 fn connect(port i32, name str) !net.Conn {
-    conn := net.connect_stream("127.0.0.1", port)?
+    conn := net.Connect.connect_stream("127.0.0.1", port)?
     return conn.start_tls(name) or |err| {
         conn.close()?
         return err
@@ -232,7 +232,7 @@ fn answer(port i32, data str) !str {
     return greeting + results[1]?
 }
 
-test "both sides read and write at the same time" {
+test "both sides read and write at the same time" needs { net.Connect, net.Listen } {
     listener := secure_listener()?
     port := listener.addr()?.port
     data := strings.repeat("0123456789abcdef", 100000)
@@ -263,7 +263,7 @@ fn connect_error(port i32, name str) !str {
     return "connected"
 }
 
-test "a certificate for another name is refused" {
+test "a certificate for another name is refused" needs { net.Connect, net.Listen } {
     listener := secure_listener()?
     port := listener.addr()?.port
     names := []str{"example.com", "127.0.0.1"}
@@ -282,15 +282,15 @@ test "a certificate for another name is refused" {
 // the certificate, and returns when the client ended its side without a reset.
 fn delay_end(listener net.Listener, port i32) !str {
     client := listener.accept()?
-    server := net.connect_stream("127.0.0.1", port)?
+    server := net.Connect.connect_stream("127.0.0.1", port)?
     server.write(client.read(65536)?)?
-    time.sleep(time.milliseconds(500)?)?
+    time.Clock.sleep(time.milliseconds(500)?)?
     flight := server.read(65536)?
     client.write(flight[:len(flight) - 10])?
-    time.sleep(time.milliseconds(200)?)?
+    time.Clock.sleep(time.milliseconds(200)?)?
     client.write(flight[len(flight) - 10:])?
     // The reset of a closed client arrives during this sleep.
-    time.sleep(time.milliseconds(100)?)?
+    time.Clock.sleep(time.milliseconds(100)?)?
     ending := drain(client) or |err| {
         client.close()?
         server.close()?
@@ -307,9 +307,9 @@ fn drain(conn net.Conn) !str {
     return "ended"
 }
 
-test "a refused server learns the reason while it still sends" {
+test "a refused server learns the reason while it still sends" needs { net.Connect, net.Listen, time.Clock } {
     listener := secure_listener()?
-    proxy := net.listen_stream("127.0.0.1", 0)?
+    proxy := net.Listen.listen_stream("127.0.0.1", 0)?
     port := listener.addr()?.port
     proxy_port := proxy.addr()?.port
     results := taskgroup []!str {
@@ -345,7 +345,7 @@ fn cut(client net.Conn, server net.Conn, arrived chan[bool], done chan[bool]) !s
 
 fn relay(listener net.Listener, port i32, arrived chan[bool], done chan[bool]) !str {
     client := listener.accept()?
-    server := net.connect_stream("127.0.0.1", port)?
+    server := net.Connect.connect_stream("127.0.0.1", port)?
     results := taskgroup []!str {
         spawn cut(client, server, arrived, done)
         spawn forward(client, server)
@@ -375,9 +375,9 @@ fn send_half(listener net.Listener, done chan[bool]) !str {
     return "sent"
 }
 
-test "data without the end marker is not complete" {
+test "data without the end marker is not complete" needs { net.Connect, net.Listen } {
     listener := secure_listener()?
-    middle := net.listen_stream("127.0.0.1", 0)?
+    middle := net.Listen.listen_stream("127.0.0.1", 0)?
     server_port := listener.addr()?.port
     middle_port := middle.addr()?.port
     arrived := chan_new[bool](1)

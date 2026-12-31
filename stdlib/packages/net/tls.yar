@@ -399,7 +399,7 @@ fn refuse(h *Handshake, code i32) !void {
 }
 
 fn random(count i32) !str {
-    return crypto.random(count) or |err| {
+    return crypto.system_random().bytes(count) or |err| {
         return error.IO
     }
 }
@@ -508,7 +508,7 @@ fn run_client(h *Handshake, session Session, server_name str) !void {
     }
     h.transcript += next
     chain := read_chain(next[4:])?
-    now := time.timestamp_unix_nanoseconds(time.now()?) / 1000000000
+    now := time.timestamp_unix_nanoseconds(time.system_clock().now()?) / 1000000000
     crypto.verify_server(chain, roots, server_name, now) or |err| {
         return error.UntrustedCertificate
     }
@@ -607,7 +607,7 @@ fn trusted_roots() ![]crypto.Certificate {
         "/etc/ssl/ca-bundle.pem",
         "/etc/ssl/cert.pem",
     }
-    chosen := env.lookup("SSL_CERT_FILE") or |err| {
+    chosen := env.system_read().lookup("SSL_CERT_FILE") or |err| {
         for i := 0; i < len(paths); i += 1 {
             if can_read(paths[i]) {
                 return read_roots(paths[i])
@@ -619,7 +619,7 @@ fn trusted_roots() ![]crypto.Certificate {
 }
 
 fn can_read(path str) bool {
-    file := fs.open_read(path) or |err| {
+    file := fs.system_read().open_read(path) or |err| {
         return false
     }
     file.close() or |err| {
@@ -629,7 +629,7 @@ fn can_read(path str) bool {
 }
 
 fn read_roots(path str) ![]crypto.Certificate {
-    text := fs.read_file(path) or |err| {
+    text := fs.system_read().read_file(path) or |err| {
         return error.IO
     }
     return crypto.certificates_from_pem(text) or |err| {
@@ -804,7 +804,7 @@ fn sign(key crypto.PrivateKey, digest str) !str {
         return crypto.ecdsa_to_der(crypto.sign_ecdsa(ec.curve, ec.secret, digest)?)
     }
     case crypto.PrivateKey.RSA(rsa) {
-        return rsa.key.sign_pss(digest)
+        return rsa.key.sign_pss(digest, random(32)?)
     }
     }
 }
@@ -1000,6 +1000,6 @@ fn try_end(handle i64, session Session) !bool {
 }
 
 fn give_up() !bool {
-    time.sleep(time.milliseconds(200)?)?
+    time.system_clock().sleep(time.milliseconds(200)?)?
     return false
 }

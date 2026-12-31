@@ -452,7 +452,7 @@ fn check_values(db *State, ctx *Context, t i32, values []Value) !void {
     if len(table.checks) == 0 {
         return
     }
-    blank := State{}
+    blank := State{clock: clone(db.clock)}
     alone := Context{}
     push_source(&alone, Source{name: "", table: -1, rows: []Row{Row{columns: []str{}, values: clone(values)}}, current: 0})
     for i := 0; i < len(table.checks); i += 1 {

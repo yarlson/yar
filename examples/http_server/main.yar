@@ -10,7 +10,7 @@ fn handle(req http.Request) !http.Response {
     return http.text(404, "not found\n")
 }
 
-fn main() !i32 {
+fn main() !i32 needs { net.Listen } {
     server := http.listen(
         net.Addr{host: "127.0.0.1", port: 8080},
         http.default_limits(),

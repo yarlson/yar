@@ -350,25 +350,27 @@ An interface lists methods, and any type that has all of them with the same sign
 satisfies it without an explicit declaration.
 
 ```
+import "std/stdio"
+
 interface Writer {
     write(text str) !void
 }
 
 struct Console {
     prefix str
+    out stdio.Out
 }
 
 fn (c Console) write(text str) !void {
-    print(c.prefix + text + "\n")
-    return
+    return c.out.write(c.prefix + text + "\n")
 }
 
 fn greet(out Writer) !void {
     return out.write("hello")
 }
 
-fn main() !i32 {
-    greet(Console{prefix: "> "})?
+fn main() !i32 needs { stdio.Out } {
+    greet(Console{prefix: "> ", out: clone(stdio.Out)})?
     return 0
 }
 ```
@@ -641,47 +643,81 @@ method for every `Pair[A, B]`, write a function instead.
 
 ## Services
 
-A function declares external dependencies, such as files or a clock, with `needs`, and its
-caller binds an implementation with `provide`. A test can therefore run the same function
-against an in-memory file system.
+Code reaches files, the network, the clock, other programs, the environment, random bytes,
+and the output only through services. A signature lists them with `needs`, and the compiler
+rejects a signature that leaves one out. A test replaces a service with `provide`.
 
 ```
 import "std/fs"
 
-fn greeting() str needs { fs.Files } {
-    name := fs.Files.read_file("name.txt") or |err| {
-        return "hello, stranger"
+fn load(path str) str {                    // the compiler works out fs.Read
+    text := fs.Read.read_file(path) or |err| {
+        return "stranger"
     }
-    return "hello, ${name}"
+    return text
 }
 
-fn main() i32 {
-    provide { fs.Files = fs.disk() } {
-        print("${greeting()}\n")
-    }
+pub fn greeting() str needs { fs.Read } {
+    return "hello, ${load("name.txt")}"
+}
+
+fn main() i32 needs { fs.Read } {          // main gets the real files
+    print("${greeting()}\n")
     return 0
 }
 
 test "greets by name" {
-    provide { fs.Files = fs.memory() } {
-        fs.Files.write_file("name.txt", "Ada")?
+    files := fs.memory()
+    provide { fs.Read = files, fs.Write = files } {
+        fs.Write.write_file("name.txt", "Ada")?
         assert greeting() == "hello, Ada"
     }
 }
 ```
 
-- A service is an interface, one of yours or one from the library. In a function
-  that needs it, its name is the value.
-- A call compiles only where every needed service is available: inside
-  `provide`, or in a function that lists the same service in its own `needs`.
-- An inner `provide` replaces an outer one for its block.
-- `main` and methods cannot have `needs`. An exported function can need only
-  exported interfaces.
-- Where its services are available, such a function can be a function value. The
-  value keeps the services.
-- `spawn` can start such a function, and the task gets a copy of each service.
-  This needs an interface whose types hold only plain values and channels.
-  `time.Clock` works, and `fs.Files` does not.
+| Service | What it reaches |
+| --- | --- |
+| [`fs.Read`](stdlib.md#fs), [`fs.Write`](stdlib.md#fs) | files: looking at them, and changing them |
+| [`time.Clock`](stdlib.md#time) | the time, and sleeping |
+| [`net.Connect`](stdlib.md#net), [`net.Listen`](stdlib.md#net) | other computers: outgoing and incoming connections |
+| [`process.Run`](stdlib.md#process) | other programs |
+| [`env.Read`](stdlib.md#env) | environment variables, arguments, and whether there is a terminal |
+| [`stdio.Out`](stdlib.md#stdio) | standard output and standard error |
+| [`crypto.Random`](stdlib.md#crypto) | random bytes |
+
+**Who writes `needs`:**
+
+- A `pub` function, `main`, and a test must list every service that they use, also
+  through the functions that they call. The error shows the complete list and how the
+  function gets there: `function "greeting" must declare needs { fs.Read }: greeting ->
+  load -> fs.Read`.
+- A private function can leave `needs` out, and the compiler works it out. If you write
+  it, it must be complete.
+- `main` and tests receive the real library services that they list. Nothing else can
+  make one, so the list of `main` is the limit for the whole program. A test takes the
+  list after its name and inputs: `test "reads" needs { fs.Read } { ... }`.
+- `print(x)` uses `stdio.Out`, so a `pub` function that prints lists it. `main` and tests
+  always have it and don't list it.
+
+**How to use a service:**
+
+- A service is an interface, one of yours or one from the library. Its name is the
+  value: `fs.Read.read_file("a")`.
+- `provide { Service = value } { ... }` binds a service for a block and replaces an outer
+  one. `main` and tests must bind your own interfaces this way.
+- A method cannot use a service by name and cannot have `needs`. Give the struct a field
+  for it, such as `clock time.Clock`, and fill it with `clone(time.Clock)`, or take the
+  service as a parameter. In a method, `provide { time.Clock = s.clock } { ... }` lets
+  you call functions that need it.
+- A function value keeps the services that it uses, and its type does not show them. The
+  same is true for a value such as an open file or a database. So a function can reach
+  what its `needs` lists and what its caller hands to it.
+- A task gets a copy of each service. This needs an interface whose types hold only plain
+  values, channels, and other such services. All library services do.
+- An exported function can need only exported interfaces.
+
+`needs` says what code can reach, not that its result is correct. A function without it
+can still run forever, use all memory, or stop the program.
 
 ## Concurrency
 
@@ -711,12 +747,12 @@ fn main() i32 {
   without a result, and `[]!T` for tasks that can fail. Handle each `!T` after
   the group.
 - `spawn` takes a call of a named function, or a function literal that you call
-  on the spot: `spawn fn() void { ... }()`. Use a literal for methods, builtin
-  functions, and most calls into the standard library.
+  on the spot: `spawn fn() void { ... }()`. Use a literal for methods, services, and
+  builtin functions.
 - A task owns its arguments and captures, so two tasks never share a slice, map,
   or pointer. Use `clone` to give each task a copy.
 - Function values and `fs.File` cannot enter a task. An interface can, if all its
-  types hold only plain values and channels.
+  types hold only plain values, channels, and other such interfaces.
 - In the group itself, you cannot use `return`, `?`, or a `break` out of the
   group, because it must wait for its tasks.
 
@@ -730,16 +766,16 @@ import "std/time"
 error Timeout
 
 fn fetch(name str, delay i64) !str {
-    time.sleep(time.milliseconds(delay)?)?
+    time.Clock.sleep(time.milliseconds(delay)?)?
     return name
 }
 
 fn limit(delay i64) !str {
-    time.sleep(time.milliseconds(delay)?)?
+    time.Clock.sleep(time.milliseconds(delay)?)?
     return error.Timeout
 }
 
-fn main() !i32 {
+fn main() !i32 needs { time.Clock } {
     winner := race !str {
         spawn fetch("primary", 5000)
         spawn fetch("replica", 10)
@@ -769,7 +805,7 @@ import "std/time"
 
 fn report(started str) void {
     for {
-        time.sleep(time.nanoseconds(1000000000)) or |err| {
+        time.Clock.sleep(time.nanoseconds(1000000000)) or |err| {
             print("report stopped\n")
             return
         }
@@ -786,9 +822,9 @@ fn new_server(name str) Server {
     return Server{name: name, reporting: spawn report("noon")}
 }
 
-fn main() !i32 {
+fn main() !i32 needs { time.Clock } {
     server := new_server("api")
-    time.sleep(time.nanoseconds(1500000000))?
+    time.Clock.sleep(time.nanoseconds(1500000000))?
     print("${server.name} is done\n")
     return 0                                 // cancels the report and waits for it
 }
@@ -942,7 +978,7 @@ fn test_page_count(t *testing.T) void {
 
 | Function | Meaning |
 | --- | --- |
-| `print(text str) void` | Write to standard output. |
+| `print(text str) void` | Write to standard output, through [`stdio.Out`](#services). |
 | `panic(text str) noreturn` | Write to standard error and exit with status 1. |
 | `to_str(value) str` | Text of an `i32`, `i64`, `bool`, `str`, or `error`. |
 | `clone(value T) T` | An independent copy. |

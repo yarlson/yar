@@ -1,5 +1,6 @@
 package sql
 
+import "std/fs"
 import "std/time"
 
 // Database is one open database. Tasks can share it: its State goes from one to
@@ -12,11 +13,12 @@ pub struct Database {
 
 // open creates the file when it does not exist. The path ":memory:" gives an empty
 // database without a file. All tables are in memory, and the file has their changes.
-pub fn open(path str) !Database {
+// The database keeps the services that it was opened with.
+pub fn open(path str) !Database needs { fs.Write, time.Clock } {
     if path == "" {
         return error.InvalidArgument
     }
-    state := State{path: path, has_file: path != ":memory:", crc: checksum_table()}
+    state := State{files: clone(fs.Write), clock: clone(time.Clock), path: path, has_file: path != ":memory:", crc: checksum_table()}
     if state.has_file {
         load(&state)?
         catch_up(&state, false) or |err| {
@@ -40,8 +42,9 @@ fn take(db Database) !State {
             chan_send(db.state, state)?
             return error.Closed
         }
+        clock := clone(state.clock)
         chan_send(db.state, state)?
-        time.sleep(time.nanoseconds(1000000))?
+        clock.sleep(time.nanoseconds(1000000))?
     }
     state := chan_recv(db.state)?
     state.message = "a transaction is open for more than 5 seconds"

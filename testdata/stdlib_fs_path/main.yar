@@ -21,16 +21,16 @@ fn kind_code(kind fs.EntryKind) i32 {
 }
 
 fn fails(path str) i32 {
-    fs.read_file(path) or |err| {
+    fs.Read.read_file(path) or |err| {
         return 1
     }
     return 0
 }
 
-fn main() !i32 {
-    root := fs.temp_dir("yar-fs-path-")?
+fn main() !i32 needs { fs.Read, fs.Write } {
+    root := fs.Write.temp_dir("yar-fs-path-")?
     nested := path.join([]str{root, "nested", "deeper"})
-    fs.mkdir_all(nested)?
+    fs.Write.mkdir_all(nested)?
 
     file_path := path.join([]str{nested, "sample.yar"})
     cleaned := path.clean(path.join([]str{root, "nested", ".", "deeper", "..", "deeper", "sample.yar"}))
@@ -47,23 +47,23 @@ fn main() !i32 {
         return 1
     }
 
-    fs.write_file(file_path, "hello from fs")?
-    data := fs.read_file(file_path)?
+    fs.Write.write_file(file_path, "hello from fs")?
+    data := fs.Read.read_file(file_path)?
     if data != "hello from fs" {
         return 1
     }
 
-    file_kind := fs.stat(file_path)?
+    file_kind := fs.Read.stat(file_path)?
     if kind_code(file_kind) != 1 {
         return 1
     }
 
-    dir_kind := fs.stat(nested)?
+    dir_kind := fs.Read.stat(nested)?
     if kind_code(dir_kind) != 2 {
         return 1
     }
 
-    entries := fs.read_dir(nested)?
+    entries := fs.Read.read_dir(nested)?
     found_file := false
     i := 0
     for i < len(entries) {
@@ -82,7 +82,7 @@ fn main() !i32 {
         return 1
     }
 
-    fs.remove_all(root)?
+    fs.Write.remove_all(root)?
     if fails(root) != 1 {
         return 1
     }

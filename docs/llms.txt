@@ -73,25 +73,24 @@ fn describe(order Order) str {
     }
 }
 
-fn report(path str) !str needs { fs.Files } {
-    entries := count_words(fs.Files.read_file(path)?)?
+pub fn report(path str) !str needs { fs.Read } {
+    entries := count_words(fs.Read.read_file(path)?)?
     return "${len(entries)} words, ${describe(Order.Top{limit: 3})}"
 }
 
-fn main() i32 {
-    provide { fs.Files = fs.disk() } {
-        text := report("notes.txt") or |err| {
-            print("cannot report: ${err}\n")
-            return 1
-        }
-        print(text + "\n")
+fn main() i32 needs { fs.Read } {
+    text := report("notes.txt") or |err| {
+        print("cannot report: ${err}\n")
+        return 1
     }
+    print(text + "\n")
     return 0
 }
 
 test "counts each word" {
-    provide { fs.Files = fs.memory() } {
-        fs.Files.write_file("a.txt", "b a b")?
+    files := fs.memory()
+    provide { fs.Read = files, fs.Write = files } {
+        fs.Write.write_file("a.txt", "b a b")?
         assert report("a.txt")? == "2 words, top 3"
     }
     assert count_words("b a b")?[1].count == 2
@@ -128,6 +127,7 @@ test "an empty text is an error" {
 | `P{1, 2}`, `P{x}`, `[]P{{x: 1}}` | `P{x: 1, y: 2}`, `[]P{P{x: 1, y: 2}}` |
 | `id(1)` for a generic `id[T]` | `id[i32](1)`; type arguments are never inferred |
 | `m[k]` as a plain value, `m[k] += 1` | `m[k]?`, or `if has(m, k)`, then `m[k] = seen + 1` |
+| `fs.read_file(p)`, `time.sleep(d)`, `time.now()`, `os.args` | `fs.Read.read_file(p)`, `time.Clock.sleep(d)`, `time.Clock.now()`, `env.Read.args()`; list the service in `needs` of `main`, tests, and `pub` functions |
 | `defer`, `async`/`await`, `go f()`, `c <- v` | values free themselves; `taskgroup`, `race`, `t := spawn f()`, `chan_send(c, v)?` |
 | `/* ... */`, `` `raw` ``, `impl`, `class`, `const fn` | `//` comments, `"..."` with escapes, methods as `fn (p P) name() i32` |
 
@@ -154,9 +154,22 @@ test "an empty text is an error" {
 | `cannot use ? in a function that cannot return an error` | Return `!T`, or handle the error with `or`. |
 | `or handler for a value result must terminate control flow` | End the block with `return`, `break`, or `continue`. |
 | `type "C" has no method "m"` | Check the receiver: `C` and `*C` have different methods. |
-| `function "f" needs service "fs.Files"` | Add `needs { fs.Files }` to the caller, or call it inside `provide`. |
+| `function "f" must declare needs { fs.Read }` | Write that list after the result type: `fn f() i32 needs { fs.Read } {`. Import the package of each service. |
+| `fs.read_file is not available` | Call `fs.Read.read_file`. The same is true for the clock, the network, programs, and the environment. |
+| `a method cannot use service "time.Clock"` | Store the service in the struct: `clock time.Clock`, filled with `clone(time.Clock)`. |
+| `service "main.Mailer" has no provider here` | Bind your own interface: `provide { Mailer = value } { ... }`. |
 | `error "X" is not declared in package "main"` | Add `error X` at the top level. An error of a library is `fs.NotFound`, not `error.NotFound`. |
 | `has no accessible zero value` | Give a value, such as `map[str]i32{}`. |
+
+### Services
+
+- Files, the clock, the network, programs, the environment, and output are services. Call
+  them by the name of the service: `fs.Write.write_file(path, text)?`.
+- `main`, tests, and `pub` functions list all services that they use, also through other
+  functions: `fn main() !i32 needs { fs.Read, time.Clock } {`. For a private function, leave
+  the list out.
+- `main` and tests get the real services that they list. `print` needs no entry there, but a
+  `pub` function that prints lists `stdio.Out`.
 
 ### Tasks
 
@@ -195,8 +208,8 @@ fn main() i32 {
 
 - Use an enum with `match` for a closed set of choices, and leave out `else`, so
   that the compiler finds each place to change.
-- Put files and the clock behind `needs`, so that a test can use `fs.memory()` and
-  `time.simulated_clock(...)`.
+- Let most functions compute, and keep services near `main`. In a test, use
+  `fs.memory()`, `time.simulated_clock(...)`, and `stdio.capture()`.
 - Before you write a parser, a router, an SQL mapper, or argument handling, look at
   `@derive(json)`, `@derive(http)`, `@derive(sql)`, and `@derive(cli)`.
 - Always pass values to SQL as parameters.

@@ -129,7 +129,7 @@ test "real work holds the clock" {
 }
 
 fn real_work() !str {
-    time.sleep(time.milliseconds(30)?)?
+    time.Clock.sleep(time.milliseconds(30)?)?
     return "worked"
 }
 

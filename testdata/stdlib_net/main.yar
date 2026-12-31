@@ -16,8 +16,8 @@ fn write_all(conn net.Conn, data str) !void {
     return
 }
 
-fn main() !i32 {
-    listener := net.listen_stream("127.0.0.1", 0)?
+fn main() !i32 needs { net.Connect, net.Listen } {
+    listener := net.Listen.listen_stream("127.0.0.1", 0)?
     addr := listener.addr()?
 
     results := taskgroup []!i32 {
@@ -29,7 +29,7 @@ fn main() !i32 {
         return 1
     }
 
-    resolved := net.resolve("127.0.0.1", 80)?
+    resolved := net.Connect.resolve("127.0.0.1", 80)?
     if resolved.host != "127.0.0.1" {
         listener.close()?
         return 1
@@ -54,7 +54,7 @@ fn serve(listener net.Listener) !i32 {
 }
 
 fn exchange(port i32) !i32 {
-    conn := net.connect_stream("127.0.0.1", port)?
+    conn := net.Connect.connect_stream("127.0.0.1", port)?
     write_all(conn, "hello")?
     reply := conn.read(4096)?
     if reply != "world" {

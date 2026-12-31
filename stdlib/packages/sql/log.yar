@@ -311,7 +311,7 @@ fn lock(db *State) !void {
             db.locked = true
             return
         }
-        time.sleep(time.nanoseconds(1000000))?
+        db.clock.sleep(time.nanoseconds(1000000))?
     }
     db.message = "another connection writes for more than 5 seconds"
     return error.Busy
@@ -328,7 +328,7 @@ fn unlock(db *State) void {
 }
 
 fn open_file(db *State) !void {
-    file := fs.open_shared(db.path) or |err| {
+    file := db.files.open_shared(db.path) or |err| {
         db.message = "cannot open ${db.path}: ${err}"
         return error.CannotOpen
     }
@@ -401,7 +401,7 @@ fn catch_up(db *State, for_write bool) !void {
         // replace it stopped too early.
         old := log_file(db)
         generation := db.generation
-        next := fs.open_shared(db.path) or |err| {
+        next := db.files.open_shared(db.path) or |err| {
             return io_error(db, "open", err)
         }
         db.file = &next
@@ -512,10 +512,10 @@ fn live_rows(db *State) i64 {
 // compact writes a new file with only the live rows and puts it at the path.
 fn compact(db *State) !void {
     path := db.path + "-new"
-    file := fs.open_shared(path)?
+    file := db.files.open_shared(path)?
     size := write_live(db, file) or |err| {
         file.close()?
-        fs.remove_all(path)?
+        db.files.remove_all(path)?
         return err
     }
     mark := make_record(db, "M")
@@ -524,7 +524,7 @@ fn compact(db *State) !void {
         file.close()?
         return err
     }
-    fs.rename(path, db.path) or |err| {
+    db.files.rename(path, db.path) or |err| {
         log_file(db).truncate(db.offset)?
         file.close()?
         return err

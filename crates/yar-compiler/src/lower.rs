@@ -3,11 +3,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     ast::*,
     checker::{SERVICE_LOCAL_PREFIX, is_builtin_function},
-    derive::from_json_name,
+    compile::TEST_RUNNER_FILE,
+    derive::{from_json_name, snake_case},
     diag::{Diagnostic, List},
     symbol::canonical_decl_name,
     token::Position,
 };
+
+/// The service that `print` writes to.
+const PRINT_SERVICE: &str = "stdio.Out";
+/// Starts the names of the library functions that only the library, `main`, and
+/// tests can reach.
+const SYSTEM_PREFIX: &str = "system_";
 
 pub fn lower_package_graph(graph: &PackageGraph) -> (Program, Vec<Diagnostic>) {
     let mut lowerer = PackageLowerer::new(graph);
@@ -37,16 +44,33 @@ pub fn lower_package_graph(graph: &PackageGraph) -> (Program, Vec<Diagnostic>) {
             .cloned(),
     );
 
-    for path in package_order {
-        let Some(package) = graph.packages.get(&path) else {
-            continue;
-        };
+    let packages = package_order
+        .iter()
+        .filter_map(|path| graph.packages.get(path))
+        .collect::<Vec<_>>();
+    for package in &packages {
         program.enums.extend(lowerer.lower_enums(package));
         program.interfaces.extend(lowerer.lower_interfaces(package));
         program.structs.extend(lowerer.lower_structs(package));
         program.errors.extend(lowerer.lower_errors(package));
-        program.functions.extend(lowerer.lower_functions(package));
     }
+
+    // Each round adds the services that callees turned out to need, so the
+    // last round has them all, also through recursion.
+    lowerer.index_needs(&packages);
+    let reported = lowerer.diag.len();
+    loop {
+        lowerer.diag.truncate(reported);
+        lowerer.needs_changed = false;
+        program.functions = packages
+            .iter()
+            .flat_map(|package| lowerer.lower_functions(package))
+            .collect();
+        if !lowerer.needs_changed {
+            break;
+        }
+    }
+    lowerer.check_needs(&packages);
 
     (program, lowerer.diag.items())
 }
@@ -62,7 +86,24 @@ struct PackageLowerer<'a> {
     local_scopes: Vec<BTreeSet<String>>,
     /// Canonical names of the service interfaces bound at this point.
     services: Vec<String>,
+    /// The services that each function uses and does not bind itself, by
+    /// canonical name.
+    needs: BTreeMap<FunctionId, Vec<String>>,
+    needs_changed: bool,
+    /// Where a function first uses a service, and the callee that needs it.
+    uses: BTreeMap<(FunctionId, String), (Position, Option<FunctionId>)>,
+    current: Current,
     diag: List,
+}
+
+type FunctionId = (PackageId, String);
+
+/// The function whose body is being lowered.
+#[derive(Default)]
+struct Current {
+    id: FunctionId,
+    is_root: bool,
+    is_method: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,6 +123,10 @@ impl<'a> PackageLowerer<'a> {
             imports: BTreeMap::new(),
             local_scopes: Vec::new(),
             services: Vec::new(),
+            needs: BTreeMap::new(),
+            needs_changed: false,
+            uses: BTreeMap::new(),
+            current: Current::default(),
             diag: List::default(),
         }
     }
@@ -624,40 +669,42 @@ impl<'a> PackageLowerer<'a> {
                     function_scope.insert(receiver.name.clone());
                 }
                 let mut params = self.lower_params(package, &decl.params, Some(&type_params));
-                if !decl.needs.is_empty() && package.id == self.graph.entry && decl.name == "main" {
-                    self.diag.add(
-                        decl.name_pos.clone(),
-                        "main cannot need services; bind them with provide",
-                    );
-                }
-                self.services.clear();
-                for need in &decl.needs {
-                    let Some(service) = self.service_type(package, need) else {
-                        continue;
-                    };
-                    if self.services.contains(&service.name) {
-                        self.diag.add(
-                            need.pos.clone(),
-                            format!("service {:?} is already declared", need.name),
-                        );
-                        continue;
-                    }
-                    self.services.push(service.name.clone());
-                    params.push(Param {
+                self.current = Current {
+                    id: function_id(package, decl),
+                    is_root: self.is_root(package, decl),
+                    is_method: decl.receiver.is_some(),
+                };
+                let id = self.current.id.clone();
+                self.services = if self.current.is_method {
+                    Vec::new()
+                } else {
+                    self.needs.get(&id).cloned().unwrap_or_default()
+                };
+                if !self.current.is_root {
+                    params.extend(self.services.iter().map(|service| Param {
                         moved: false,
-                        name: service_local(&service.name),
-                        name_pos: need.pos.clone(),
-                        type_ref: service,
-                    });
+                        name: service_local(service),
+                        name_pos: decl.name_pos.clone(),
+                        type_ref: TypeRef::named(service, decl.name_pos.clone()),
+                    }));
                 }
                 self.local_scopes.push(function_scope);
-                let body = self.rewrite_block(package, &decl.body, Some(&type_params));
+                let mut body = self.rewrite_block(package, &decl.body, Some(&type_params));
                 self.local_scopes.pop();
                 self.services.clear();
+                if self.current.is_root {
+                    let services = self.needs.get(&id).cloned().unwrap_or_default();
+                    let bindings = services
+                        .iter()
+                        .filter_map(|service| self.system_binding(service, &decl.name_pos))
+                        .collect::<Vec<_>>();
+                    body.stmts.splice(0..0, bindings);
+                }
 
                 FunctionDecl {
                     exported: decl.exported,
                     host_intrinsic: decl.host_intrinsic,
+                    root: decl.root,
                     name,
                     name_pos: decl.name_pos.clone(),
                     type_params: decl.type_params.clone(),
@@ -674,6 +721,222 @@ impl<'a> PackageLowerer<'a> {
                 }
             })
             .collect()
+    }
+
+    /// `main` and tests: they receive the real services that they list.
+    fn is_root(&self, package: &Package, decl: &FunctionDecl) -> bool {
+        decl.root
+            || (package.id == self.graph.entry && decl.receiver.is_none() && decl.name == "main")
+    }
+
+    /// Starts with the services that signatures declare.
+    fn index_needs(&mut self, packages: &[&Package]) {
+        for package in packages {
+            for decl in &package.functions {
+                let mut services = Vec::new();
+                for need in &decl.needs {
+                    let Some(service) = self.service_type(package, need) else {
+                        continue;
+                    };
+                    if services.contains(&service.name) {
+                        self.diag.add(
+                            need.pos.clone(),
+                            format!("service {:?} is already declared", need.name),
+                        );
+                        continue;
+                    }
+                    services.push(service.name);
+                }
+                if decl.receiver.is_none() {
+                    self.needs.insert(function_id(package, decl), services);
+                }
+            }
+        }
+    }
+
+    /// Reports the signatures that hide a service. The compiler works out the
+    /// services of a private function that lists none.
+    fn check_needs(&mut self, packages: &[&Package]) {
+        for package in packages {
+            for decl in &package.functions {
+                let is_root = self.is_root(package, decl);
+                if decl.receiver.is_some() || !(decl.exported || is_root || !decl.needs.is_empty())
+                {
+                    continue;
+                }
+                let id = function_id(package, decl);
+                let declared = decl
+                    .needs
+                    .iter()
+                    .filter_map(|need| self.service_name(package, need))
+                    .collect::<Vec<_>>();
+                let mut hidden = Vec::new();
+                for service in self.needs.get(&id).cloned().unwrap_or_default() {
+                    let is_declared = declared.contains(&service);
+                    if is_root && self.system_function(&service).is_none() {
+                        let (pos, _) = self
+                            .uses
+                            .get(&(id.clone(), service.clone()))
+                            .cloned()
+                            .unwrap_or_else(|| (decl.name_pos.clone(), None));
+                        self.diag.add(
+                            pos,
+                            format!(
+                                "service {service:?} has no provider here: {}; bind it with provide",
+                                self.use_path(&id, &service)
+                            ),
+                        );
+                    } else if !(is_declared || is_root && service == PRINT_SERVICE) {
+                        hidden.push(service);
+                    }
+                }
+                if hidden.is_empty() {
+                    continue;
+                }
+                let clause = declared
+                    .iter()
+                    .chain(&hidden)
+                    .map(|service| self.service_in(package, service))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let paths = hidden
+                    .iter()
+                    .map(|service| self.use_path(&id, service))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let subject = if is_root && decl.name != "main" {
+                    "this test".to_owned()
+                } else {
+                    format!("function {:?}", decl.name)
+                };
+                self.diag.add(
+                    decl.name_pos.clone(),
+                    format!("{subject} must declare needs {{ {clause} }}: {paths}"),
+                );
+            }
+        }
+    }
+
+    /// The service as code in `package` spells it.
+    fn service_in(&self, package: &Package, service: &str) -> String {
+        let own = canonical_decl_name(&self.graph.entry, package, "");
+        service.strip_prefix(&own).unwrap_or(service).to_owned()
+    }
+
+    /// How a function comes to use a service: `total -> load -> fs.Read`.
+    fn use_path(&self, id: &FunctionId, service: &str) -> String {
+        let mut path = vec![source_function_name(&id.1).to_owned()];
+        let mut seen = BTreeSet::from([id.clone()]);
+        let mut next = id.clone();
+        while let Some((_, Some(callee))) = self.uses.get(&(next, service.to_owned())) {
+            if !seen.insert(callee.clone()) {
+                break;
+            }
+            path.push(callee.1.clone());
+            next = callee.clone();
+        }
+        path.push(service.to_owned());
+        path.join(" -> ")
+    }
+
+    /// The function that makes the real form of a library service, such as
+    /// `time.system_clock` for `time.Clock`.
+    fn system_function(&self, service: &str) -> Option<String> {
+        let (import_path, name) = service.rsplit_once('.')?;
+        let package = self.graph.packages.values().find(|package| {
+            package.stdlib && package.id.subpath.replace('/', ".") == import_path
+        })?;
+        let function = format!("{SYSTEM_PREFIX}{}", snake_case(name));
+        package
+            .functions
+            .iter()
+            .any(|decl| decl.receiver.is_none() && decl.name == function)
+            .then(|| canonical_decl_name(&self.graph.entry, package, &function))
+    }
+
+    fn system_binding(&self, service: &str, pos: &Position) -> Option<Statement> {
+        let function = self.system_function(service)?;
+        Some(Statement::Var(Box::new(VarStmt {
+            var_pos: pos.clone(),
+            name: service_local(service),
+            name_pos: pos.clone(),
+            type_ref: TypeRef::named(service, pos.clone()),
+            value: Some(Expression::Call(Box::new(CallExpr {
+                callee: Expression::Ident(Box::new(IdentExpr {
+                    name: function,
+                    name_pos: pos.clone(),
+                })),
+                args: Vec::new(),
+            }))),
+            provides: true,
+        })))
+    }
+
+    /// Reports a call that would reach outside the program past a service.
+    /// Returns whether it did.
+    fn reject_direct_access(
+        &mut self,
+        package: &Package,
+        target: &Package,
+        name: &str,
+        pos: &Position,
+    ) -> bool {
+        if package.stdlib || !target.stdlib || pos.file == TEST_RUNNER_FILE {
+            return false;
+        }
+        let decl = target
+            .functions
+            .iter()
+            .find(|decl| decl.receiver.is_none() && decl.exported && decl.name == name);
+        if decl.is_some_and(|decl| !decl.host_intrinsic && !name.starts_with(SYSTEM_PREFIX)) {
+            return false;
+        }
+        let service = target.interfaces.iter().find(|service| {
+            self.system_function(&canonical_decl_name(
+                &self.graph.entry,
+                target,
+                &service.name,
+            ))
+            .is_some()
+                && (service.methods.iter().any(|method| method.name == name)
+                    || format!("{SYSTEM_PREFIX}{}", snake_case(&service.name)) == name)
+        });
+        let Some(service) = service else {
+            if decl.is_some() {
+                let advice = match name {
+                    "args" | "is_terminal" => format!("; call env.Read.{name}"),
+                    _ => String::new(),
+                };
+                self.diag.add(
+                    pos.clone(),
+                    format!("{}.{name} is only for the library{advice}", target.name),
+                );
+            }
+            return decl.is_some();
+        };
+        let service_name = format!("{}.{}", target.name, service.name);
+        let advice = if service.methods.iter().any(|method| method.name == name) {
+            format!("call {service_name}.{name}")
+        } else {
+            format!("use {service_name}")
+        };
+        self.diag.add(
+            pos.clone(),
+            format!(
+                "{}.{name} is not available, because it reaches outside the program without a service; {advice}",
+                target.name
+            ),
+        );
+        true
+    }
+
+    fn service_name(&self, package: &Package, ref_: &TypeRef) -> Option<String> {
+        let (owner, name) = match ref_.name.split_once('.') {
+            Some((import, member)) => (self.import_target(package, import)?, member),
+            None => (package, ref_.name.as_str()),
+        };
+        (self.type_kind(&owner.id, name) == Some("interface"))
+            .then(|| canonical_decl_name(&self.graph.entry, owner, name))
     }
 
     fn service_type(&mut self, package: &Package, ref_: &TypeRef) -> Option<TypeRef> {
@@ -741,32 +1004,63 @@ impl<'a> PackageLowerer<'a> {
             return None;
         }
         let service = canonical_decl_name(&self.graph.entry, owner, name);
-        Some(
-            self.service_value(&service, pos, None)
-                .unwrap_or_else(|| expression.clone()),
-        )
+        Some(self.service_value(&service, pos, None))
     }
 
+    /// The value of a service. A use that nothing here binds becomes a need of
+    /// the function.
     fn service_value(
         &mut self,
         service: &str,
         pos: &Position,
-        caller_of: Option<&str>,
-    ) -> Option<Expression> {
+        callee: Option<FunctionId>,
+    ) -> Expression {
         if !self.services.iter().any(|bound| bound == service) {
-            let reason = match caller_of {
-                Some(function) => format!("function {function:?} needs service {service:?}"),
-                None => format!("service {service:?} is not available here"),
-            };
-            self.diag.add(
-                pos.clone(),
-                format!("{reason}; add it to needs or bind it with provide"),
-            );
-            return None;
+            if self.current.is_method {
+                let through = callee.map_or(String::new(), |callee| {
+                    format!(", which {} needs", callee.1)
+                });
+                self.diag.add(
+                    pos.clone(),
+                    format!(
+                        "a method cannot use service {service:?}{through}; keep the service in a struct field or take it as a parameter, and bind it with provide"
+                    ),
+                );
+            } else {
+                let id = self.current.id.clone();
+                let needs = self.needs.entry(id.clone()).or_default();
+                if !needs.iter().any(|need| need == service) {
+                    needs.push(service.to_owned());
+                    self.needs_changed = true;
+                    self.uses
+                        .insert((id, service.to_owned()), (pos.clone(), callee));
+                }
+            }
         }
-        Some(Expression::Ident(Box::new(IdentExpr {
+        Expression::Ident(Box::new(IdentExpr {
             name: service_local(service),
             name_pos: pos.clone(),
+        }))
+    }
+
+    /// `print` writes to `stdio.Out`, which `main` and tests always have.
+    fn print_service(&mut self, package: &Package, callee: &Expression) -> Option<Expression> {
+        let Expression::Ident(ident) = callee else {
+            return None;
+        };
+        let is_bound = self.services.iter().any(|bound| bound == PRINT_SERVICE);
+        if ident.name != "print"
+            || self.local_is_visible("print")
+            || (self.current.is_root && !is_bound)
+            || (package.stdlib && package.id.subpath == "stdio")
+        {
+            return None;
+        }
+        Some(Expression::Selector(Box::new(SelectorExpr {
+            inner: self.service_value(PRINT_SERVICE, &ident.name_pos, None),
+            dot_pos: ident.name_pos.clone(),
+            name: ident.name.clone(),
+            name_pos: ident.name_pos.clone(),
         })))
     }
 
@@ -811,19 +1105,14 @@ impl<'a> PackageLowerer<'a> {
         decl: &FunctionDecl,
         pos: &Position,
     ) -> Vec<Expression> {
-        decl.needs
+        if self.is_root(owner, decl) {
+            return Vec::new();
+        }
+        let id = function_id(owner, decl);
+        let needs = self.needs.get(&id).cloned().unwrap_or_default();
+        needs
             .iter()
-            .filter_map(|need| {
-                let (package, name) = match need.name.split_once('.') {
-                    Some((import, member)) => (self.import_target(owner, import)?, member),
-                    None => (owner, need.name.as_str()),
-                };
-                if self.type_kind(&package.id, name) != Some("interface") {
-                    return None;
-                }
-                let service = canonical_decl_name(&self.graph.entry, package, name);
-                self.service_value(&service, pos, Some(&decl.name))
-            })
+            .map(|service| self.service_value(service, pos, Some(id.clone())))
             .collect()
     }
 
@@ -1177,7 +1466,8 @@ impl<'a> PackageLowerer<'a> {
             }
             Expression::Call(expr) => {
                 let callee = self
-                    .rewrite_service_method(package, &expr.callee)
+                    .print_service(package, &expr.callee)
+                    .or_else(|| self.rewrite_service_method(package, &expr.callee))
                     .unwrap_or_else(|| self.rewrite_callee(package, &expr.callee, type_params));
                 let mut args = expr
                     .args
@@ -1324,6 +1614,9 @@ impl<'a> PackageLowerer<'a> {
             return None;
         }
         let target = self.import_target(package, &qualifier.name)?;
+        if self.reject_direct_access(package, target, &expr.name, &expr.name_pos) {
+            return Some(Expression::Missing(expr.name_pos.clone()));
+        }
         let visibility = *self.functions.get(&target.id)?.get(&expr.name)?;
         if !visibility.exported {
             self.diag.add(
@@ -1529,6 +1822,15 @@ impl<'a> PackageLowerer<'a> {
             && let Expression::Ident(inner) = &selector.inner
             && !self.local_is_visible(&inner.name)
             && let Some(target) = self.import_target(package, &inner.name)
+            && self.reject_direct_access(package, target, &selector.name, &selector.name_pos)
+        {
+            return callee.clone();
+        }
+
+        if let Expression::Selector(selector) = callee
+            && let Expression::Ident(inner) = &selector.inner
+            && !self.local_is_visible(&inner.name)
+            && let Some(target) = self.import_target(package, &inner.name)
             && let Some(function) = self
                 .functions
                 .get(&target.id)
@@ -1719,6 +2021,19 @@ impl<'a> PackageLowerer<'a> {
             .iter()
             .rev()
             .any(|scope| scope.contains(name))
+    }
+}
+
+fn function_id(package: &Package, decl: &FunctionDecl) -> FunctionId {
+    (package.id.clone(), decl.name.clone())
+}
+
+/// The name for a message: a test block has only a generated one.
+fn source_function_name(name: &str) -> &str {
+    if name.starts_with("yar_test_block_") {
+        "test"
+    } else {
+        name
     }
 }
 
@@ -2070,6 +2385,102 @@ fn hidden() i32 { return 1 }
         );
     }
 
+    /// Every library function that reaches the outside must say so, because the
+    /// compiler trusts the signatures of the library.
+    #[test]
+    fn library_functions_declare_what_they_reach() {
+        let imports = std::fs::read_dir(repo_root().join("stdlib/packages"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .map(|name| format!("import \"std/{name}\"\n"))
+            .collect::<String>();
+        let dir = std::env::temp_dir().join(format!("yar-library-reach-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.yar"),
+            format!("package main\n\n{imports}\nfn main() i32 {{ return 0 }}\n"),
+        )
+        .unwrap();
+        let (graph, diagnostics) = load_package_graph(&dir, false).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(diagnostics, Vec::new());
+        let (program, diagnostics) = lower_package_graph(&graph);
+        assert_eq!(diagnostics, Vec::new());
+
+        let last = |name: &str| name.rsplit('.').next().unwrap().to_owned();
+        let mut reaching = program
+            .functions
+            .iter()
+            .filter(|function| {
+                function.host_intrinsic || last(&function.name).starts_with(SYSTEM_PREFIX)
+            })
+            .map(|function| function.name.clone())
+            .collect::<BTreeSet<_>>();
+        let names = program
+            .functions
+            .iter()
+            .map(|function| {
+                let body = format!("{:?}", function.body);
+                let used = body.split("name: \"").skip(1);
+                used.map(|rest| rest.split('"').next().unwrap().to_owned())
+                    .collect::<BTreeSet<_>>()
+            })
+            .collect::<Vec<_>>();
+        loop {
+            let before = reaching.len();
+            for (function, names) in program.functions.iter().zip(&names) {
+                if function.receiver.is_none() && !names.is_disjoint(&reaching) {
+                    reaching.insert(function.name.clone());
+                }
+            }
+            if reaching.len() == before {
+                break;
+            }
+        }
+
+        let undeclared = program
+            .functions
+            .iter()
+            .filter(|function| {
+                function.exported
+                    && function.receiver.is_none()
+                    && !function.host_intrinsic
+                    && !last(&function.name).starts_with(SYSTEM_PREFIX)
+                    && reaching.contains(&function.name)
+                    && !function
+                        .params
+                        .iter()
+                        .any(|param| param.name.starts_with(SERVICE_LOCAL_PREFIX))
+            })
+            .map(|function| function.name.as_str())
+            .collect::<Vec<_>>();
+        // It reads the simulated time, which is inside the program.
+        assert_eq!(undeclared, ["time.simulated_clock"]);
+
+        let receivers = program
+            .functions
+            .iter()
+            .zip(&names)
+            .filter(|(_, names)| !names.is_disjoint(&reaching))
+            .filter_map(|(function, _)| function.receiver.as_ref())
+            .map(|receiver| receiver.type_ref.to_string())
+            .filter(|name| !last(name).starts_with("System") && !name.starts_with("fs.Disk"))
+            .collect::<BTreeSet<_>>();
+        // Programs get these values only from a service, or from a function that
+        // declares one.
+        assert_eq!(
+            receivers.iter().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "fs.File",
+                "fs.SharedFile",
+                "net.Conn",
+                "net.Listener",
+                "sql.Database",
+                "time.SimulatedClock",
+            ]
+        );
+    }
+
     #[test]
     fn lowers_stdlib_import_graph_to_one_program() {
         let root = repo_root();
@@ -2090,7 +2501,7 @@ fn hidden() i32 { return 1 }
             program
                 .functions
                 .iter()
-                .any(|function| function.name == "fs.open_read")
+                .any(|function| function.name == "fs.copy")
         );
         assert!(
             program

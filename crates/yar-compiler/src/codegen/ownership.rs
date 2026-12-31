@@ -214,7 +214,9 @@ impl FunctionEmitter<'_, '_> {
                 CodegenError::unsupported(format!("missing captured local {:?}", capture.name))
             })?;
             let mut value = self.load_local(&local)?;
-            if owned {
+            if owned && self.generator.info.copies_capture(capture) {
+                value.repr = self.duplicate(&value.type_, &value.repr)?;
+            } else if owned {
                 value = self.consume(value)?;
             }
             let llvm_type = self.llvm_type(&capture.type_)?;

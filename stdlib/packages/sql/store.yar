@@ -1,6 +1,7 @@
 package sql
 
 import "std/fs"
+import "std/time"
 
 struct Column {
     name str
@@ -85,6 +86,8 @@ struct Undo {
 
 // State is a whole database. It moves through the channel of its Database.
 struct State {
+    files fs.Write
+    clock time.Clock
     tables []Table
     undo []Undo
     undo_count i32

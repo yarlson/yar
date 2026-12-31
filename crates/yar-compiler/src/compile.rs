@@ -405,7 +405,7 @@ fn is_testing_import(import: &PackageImport) -> bool {
         && import.target.subpath == "testing"
 }
 
-fn is_test_file(program: &Program) -> bool {
+pub(crate) fn is_test_file(program: &Program) -> bool {
     program.package_pos.file.ends_with("_test.yar")
 }
 
@@ -496,6 +496,8 @@ fn is_void_type(return_type: &crate::ast::TypeRef) -> bool {
         && return_type.name == "void"
         && return_type.type_args.is_empty()
 }
+
+pub(crate) const TEST_RUNNER_FILE: &str = "<generated test runner>";
 
 fn generate_test_main(
     package_name: &str,
@@ -607,7 +609,7 @@ fn {function}_run() str {{
         ));
     }
     src.push_str(&format!(
-        "\n    testing.save_results({}, results)",
+        "\n    testing.system_save_results({}, results)",
         yar_string(results)
     ));
     src.push_str(
@@ -634,7 +636,7 @@ fn inject_test_runner(
         )));
     };
     let runner_src = generate(&entry_package.name);
-    let (runner, diagnostics) = parse_file("<generated test runner>", &runner_src);
+    let (runner, diagnostics) = parse_file(TEST_RUNNER_FILE, &runner_src);
     if !diagnostics.is_empty() {
         return Err(CompileError::Internal(format!(
             "generated test runner failed to parse: {diagnostics:?}"
@@ -976,21 +978,20 @@ fn (s S) a() i32 { return 1 }
 fn use_a() i32 needs { A } { return A.a() }
 fn twice() i32 needs { A, A } { return A.a() }
 fn concrete() i32 needs { S } { return 1 }
-fn unbound_call() i32 { return use_a() }
-fn unbound_method() i32 { return A.a() }
 fn unbound_value() i32 { f := use_a return f() }
 fn ended() i32 { provide { A = S{} } { use_a() } return use_a() }
-fn main() i32 needs { A } { return 0 }
+pub fn unlisted() i32 { return unbound_value() }
+fn partly() i32 needs { B } { return A.a() + B.b() }
+interface B { b() i32 }
+fn main() i32 { provide { A = S{} } { ended() } return ended() }
 "#,
             ),
             [
                 "service \"A\" is already declared",
                 "service \"S\" must be an interface",
-                "function \"use_a\" needs service \"main.A\"; add it to needs or bind it with provide",
-                "service \"main.A\" is not available here; add it to needs or bind it with provide",
-                "function \"use_a\" needs service \"main.A\"; add it to needs or bind it with provide",
-                "function \"use_a\" needs service \"main.A\"; add it to needs or bind it with provide",
-                "main cannot need services; bind them with provide",
+                "function \"unlisted\" must declare needs { A }: unlisted -> unbound_value -> use_a -> main.A",
+                "function \"partly\" must declare needs { B, A }: partly -> main.A",
+                "service \"main.A\" has no provider here: main -> ended -> use_a -> main.A; bind it with provide",
             ]
         );
         assert_eq!(
@@ -1010,8 +1011,84 @@ fn main() i32 { provide { A = 3 } { return use_a() } }
                 "yar-rust-service-method-diagnostics",
                 "package main\n\ninterface A { a() i32 }\nstruct S {}\nfn (s S) b() i32 needs { A } { return 1 }\nfn main() i32 { return 0 }\n",
             ),
-            ["methods cannot declare needs; pass the service as a parameter"]
+            [
+                "methods cannot declare needs; keep the service in a struct field or take it as a parameter"
+            ]
         );
+    }
+
+    #[test]
+    fn the_outside_is_out_of_reach_without_a_service() {
+        assert_eq!(
+            check_messages(
+                "yar-rust-direct-access",
+                r#"package main
+
+import "std/crypto"
+import "std/fs"
+import "std/process"
+import "std/testing"
+import "std/time"
+
+struct Box {}
+fn (b Box) show() void { print("x") }
+fn (b Box) through() void { hello() }
+fn hello() void { print("hello") }
+fn round(n i32) i32 {
+    if n > 0 { return trip(n - 1) }
+    fs.Read.read_file("a") or |err| { return 1 }
+    return 0
+}
+fn trip(n i32) i32 { return round(n) }
+fn main() i32 {
+    fs.write_file("a", "b")
+    value := fs.remove_all
+    time.sleep(time.nanoseconds(1))
+    clock := time.system_clock()
+    process.args()
+    crypto.system_random()
+    testing.system_save_results("a", "b")
+    hello()
+    return round(1)
+}
+"#,
+            ),
+            [
+                "a method cannot use service \"stdio.Out\"; keep the service in a struct field or take it as a parameter, and bind it with provide",
+                "a method cannot use service \"stdio.Out\", which hello needs; keep the service in a struct field or take it as a parameter, and bind it with provide",
+                "fs.write_file is not available, because it reaches outside the program without a service; call fs.Write.write_file",
+                "fs.remove_all is not available, because it reaches outside the program without a service; call fs.Write.remove_all",
+                "time.sleep is not available, because it reaches outside the program without a service; call time.Clock.sleep",
+                "time.system_clock is not available, because it reaches outside the program without a service; use time.Clock",
+                "process.args is only for the library; call env.Read.args",
+                "crypto.system_random is not available, because it reaches outside the program without a service; use crypto.Random",
+                "testing.system_save_results is only for the library",
+                "function \"main\" must declare needs { fs.Read }: main -> round -> fs.Read",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_test_lists_the_real_services_that_it_uses() {
+        let root = temp_dir("yar-rust-test-needs");
+        let check = |clause: &str| {
+            write_source(
+                &root.join("main.yar"),
+                &format!(
+                    "package main\n\nimport \"std/fs\"\n\nfn main() i32 {{ return 0 }}\ntest \"a\" (n i32) {clause}{{ print(\"a\") assert len(fs.Read.read_file(\"a\")?) == n }}\n"
+                ),
+            );
+            let (_, found) = check_path_with_tests(&root, None).unwrap();
+            found
+                .into_iter()
+                .map(|diagnostic| diagnostic.message)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            check(""),
+            ["this test must declare needs { fs.Read }: test -> fs.Read"]
+        );
+        assert_eq!(check("needs { fs.Read } "), Vec::<String>::new());
     }
 
     #[test]
@@ -1305,8 +1382,8 @@ fn consume(file fs.File) void {
     return
 }
 
-fn main() i32 {
-    file := fs.open_read("missing") or |_| {
+fn main() i32 needs { fs.Read } {
+    file := fs.Read.open_read("missing") or |_| {
         return 0
     }
     taskgroup []void {
@@ -1375,9 +1452,9 @@ fn inspect_conn(conn net.Conn) i32 {
     return 0
 }
 
-fn main() !i32 {
-    listener := net.listen_stream("127.0.0.1", 0)?
-    conn := net.connect_stream("127.0.0.1", 1) or |_| {
+fn main() !i32 needs { net.Connect, net.Listen } {
+    listener := net.Listen.listen_stream("127.0.0.1", 0)?
+    conn := net.Connect.connect_stream("127.0.0.1", 1) or |_| {
         return 0
     }
     taskgroup []i32 {
@@ -1406,8 +1483,8 @@ fn main() !i32 {
 import "std/fs"
 import "std/net"
 
-fn main() i32 {
-    file := fs.open_read("missing") or |_| {
+fn main() i32 needs { fs.Read } {
+    file := fs.Read.open_read("missing") or |_| {
         return 0
     }
     raw := file.handle
@@ -1711,34 +1788,6 @@ pub fn read_file(value i32) i32 {
         assert!(unit.ir.contains(".fs.read_file(i32 %arg.0)"));
         assert!(!unit.ir.contains("call i32 @yar.fs.read_file(i32 %arg.0)"));
         assert!(!unit.ir.contains("call i32 @yar_fs_read_file"));
-    }
-
-    #[test]
-    fn compile_path_rejects_spawning_host_intrinsic_without_task_wrapper() {
-        let root = temp_dir("yar-rust-spawn-host-intrinsic");
-        write_source(
-            &root.join("main.yar"),
-            r#"package main
-
-import "std/fs"
-
-fn main() i32 {
-    taskgroup []!void {
-        spawn fs.write_file("output.txt", "data")
-    }
-    return 0
-}
-"#,
-        );
-
-        let (unit, diagnostics) =
-            compile_path(root.join("main.yar"), &CompileOptions::default()).unwrap();
-
-        assert!(unit.is_none());
-        assert_diag_contains(
-            &diagnostics,
-            "spawn does not currently support host intrinsic \"fs.write_file\" directly; wrap it in an inline function literal",
-        );
     }
 
     #[test]

@@ -67,12 +67,10 @@ fn tick(events chan[str]) void needs { time.Clock } {
 }
 
 fn start_tick(events chan[str]) task {
-    provide { time.Clock = time.system_clock() } {
-        return spawn tick(events)
-    }
+    return spawn tick(events)
 }
 
-fn main() !i32 {
+fn main() !i32 needs { time.Clock } {
     events := chan_new[str](16)
 
     print("-- scope\n")

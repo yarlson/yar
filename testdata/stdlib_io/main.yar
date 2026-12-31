@@ -6,15 +6,15 @@ import "std/path"
 
 error IO
 
-fn main() !i32 {
-    dir := fs.temp_dir("yar-io")?
+fn main() !i32 needs { fs.Read, fs.Write } {
+    dir := fs.Write.temp_dir("yar-io")?
     src_path := path.join([]str{dir, "src.txt"})
     dst_path := path.join([]str{dir, "dst.txt"})
 
-    fs.write_file(src_path, "hello streaming world")?
+    fs.Write.write_file(src_path, "hello streaming world")?
 
-    src := fs.open_read(src_path)?
-    dst := fs.open_write(dst_path)?
+    src := fs.Read.open_read(src_path)?
+    dst := fs.Write.open_write(dst_path)?
     copied := io.copy(dst, src, 5)?
     src.close()?
     dst.close()?
@@ -24,13 +24,13 @@ fn main() !i32 {
         return 1
     }
 
-    copied_data := fs.read_file(dst_path)?
+    copied_data := fs.Read.read_file(dst_path)?
     if copied_data != "hello streaming world" {
         print("copy data mismatch\n")
         return 1
     }
 
-    read_src := fs.open_read(dst_path)?
+    read_src := fs.Read.open_read(dst_path)?
     all := io.read_all(read_src, 4, 100)?
     read_src.close()?
 
@@ -42,11 +42,11 @@ fn main() !i32 {
     expect_closed_read(read_src)?
     expect_invalid_copy(dst, read_src)?
 
-    limited_src := fs.open_read(dst_path)?
+    limited_src := fs.Read.open_read(dst_path)?
     expect_limit_exceeded(limited_src)?
     limited_src.close()?
 
-    fs.remove_all(dir)?
+    fs.Write.remove_all(dir)?
     print("io ok\n")
     return 0
 }

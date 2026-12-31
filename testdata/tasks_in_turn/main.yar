@@ -26,7 +26,7 @@ fn consume(input chan[i32]) !i32 {
 }
 
 fn after(delay i64, name str) !str {
-    time.sleep(time.milliseconds(delay)?) or |err| {
+    time.Clock.sleep(time.milliseconds(delay)?) or |err| {
         print("${name} ${err}\n")
         return err
     }
@@ -34,7 +34,7 @@ fn after(delay i64, name str) !str {
 }
 
 fn limit(delay i64) !str {
-    time.sleep(time.milliseconds(delay)?)?
+    time.Clock.sleep(time.milliseconds(delay)?)?
     return error.Timeout
 }
 
@@ -58,7 +58,7 @@ fn total(results []!i32) !i32 {
     return sum
 }
 
-fn main() !i32 {
+fn main() !i32 needs { fs.Read, fs.Write, time.Clock } {
     // The consumer waits first, so the producer must start during the wait.
     numbers := chan_new[i32](8)
     results := taskgroup []!i32 {
@@ -86,11 +86,11 @@ fn main() !i32 {
 }
 
 fn finish() !i32 {
-    directory := fs.temp_dir("yar-tasks-")?
+    directory := fs.Write.temp_dir("yar-tasks-")?
     path := directory + "/note.txt"
-    fs.write_file(path, "kept")?
-    print("file ${fs.read_file(path)?}\n")
-    fs.remove_all(directory)?
+    fs.Write.write_file(path, "kept")?
+    print("file ${fs.Read.read_file(path)?}\n")
+    fs.Write.remove_all(directory)?
 
     db := sql.open(":memory:")?
     db.script("create table item (id integer primary key, name text)")?

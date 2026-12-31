@@ -463,7 +463,7 @@ fn call(db *State, ctx *Context, e *Expr) !Value {
         args = append(args, eval(db, ctx, e.args[i])?)
     }
     if name == "now" && count == 0 {
-        return Value.Text(time.format_rfc3339(time.now()?))
+        return Value.Text(time.format_rfc3339(db.clock.now()?))
     }
     if name == "typeof" && count == 1 {
         return Value.Text(type_name(args[0]))

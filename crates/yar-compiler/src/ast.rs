@@ -13,6 +13,8 @@ pub struct Program {
     pub errors: Vec<ErrorDecl>,
     pub functions: Vec<FunctionDecl>,
     pub tests: Vec<TestDecl>,
+    /// Whether a function other than `main` can call `print`.
+    pub prints: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -267,6 +269,8 @@ pub struct EnumCaseDecl {
 pub struct FunctionDecl {
     pub exported: bool,
     pub host_intrinsic: bool,
+    /// A test: it receives the real services that it lists.
+    pub root: bool,
     pub name: String,
     pub name_pos: Position,
     pub type_params: Vec<TypeParam>,

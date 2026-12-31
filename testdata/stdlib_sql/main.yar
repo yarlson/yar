@@ -35,7 +35,7 @@ fn all(db sql.Database) ![]Todo {
     return todos
 }
 
-fn main() !i32 {
+fn main() !i32 needs { fs.Write, time.Clock } {
     db := open_todos(":memory:")?
     add(db, "ship it")?
     todos := all(db)?
@@ -44,7 +44,7 @@ fn main() !i32 {
     return 0
 }
 
-test "rows become structs" {
+test "rows become structs" needs { fs.Write, time.Clock } {
     db := open_todos(":memory:")?
     assert add(db, "one")? == 1
     assert add(db, "it's; drop table todos --")? == 2
@@ -59,8 +59,8 @@ test "rows become structs" {
     db.close()?
 }
 
-test "values keep their bytes" (value str, number i64) {
-    directory := fs.temp_dir("yar-sql")?
+test "values keep their bytes" (value str, number i64) needs { fs.Write, time.Clock } {
+    directory := fs.Write.temp_dir("yar-sql")?
     path := directory + "/values.db"
     db := sql.open(path)?
     db.script("create table v (t text, n integer, b blob, z text)")?
@@ -80,7 +80,7 @@ test "values keep their bytes" (value str, number i64) {
     }
     }
     db.close()?
-    fs.remove_all(directory)?
+    fs.Write.remove_all(directory)?
 }
 
 // shown gives the first column of the first row, with its type.
@@ -100,7 +100,7 @@ fn shown(db sql.Database, text str) str {
     return kind + " " + number
 }
 
-test "numbers are exact" {
+test "numbers are exact" needs { fs.Write, time.Clock } {
     db := sql.open(":memory:")?
     assert shown(db, "select 0.1 + 0.2 as x") == "decimal 0.3"
     assert shown(db, "select 1.50 * 3 as x") == "decimal 4.50"
@@ -127,7 +127,7 @@ fn failure(db sql.Database, text str, params []sql.Value) str {
     return "ok"
 }
 
-test "errors explain themselves" {
+test "errors explain themselves" needs { fs.Write, time.Clock } {
     db := open_todos(":memory:")?
     add(db, "same")?
     none := []sql.Value{}
@@ -173,7 +173,7 @@ fn read_error(row sql.Row, name str) str {
     return "ok"
 }
 
-test "typed reads check the value" {
+test "typed reads check the value" needs { fs.Write, time.Clock } {
     db := sql.open(":memory:")?
     row := db.query_one("select 'x' as t, 3000000000 as big, 2 as two", []sql.Value{})?
     assert read_error(row, "t") == "error.TypeMismatch"
@@ -223,7 +223,7 @@ fn open_shop(path str) !sql.Database {
     return db
 }
 
-test "queries join, group, and sort" {
+test "queries join, group, and sort" needs { fs.Write, time.Clock } {
     db := open_shop(":memory:")?
     assert lines(db, "select c.name, count(o.id) as orders, sum(o.total) as total from customers c left join orders o on o.customer_id = c.id group by c.id order by total desc")? == "Ben 1 100,Ada 2 16.00,Cy 0 -"
     assert lines(db, "select name from customers c where not exists (select 1 from orders where customer_id = c.id)")? == "Cy"
@@ -236,7 +236,7 @@ test "queries join, group, and sort" {
     db.close()?
 }
 
-test "writes follow the rules of the tables" {
+test "writes follow the rules of the tables" needs { fs.Write, time.Clock } {
     db := open_shop(":memory:")?
     none := []sql.Value{}
     assert failure(db, "insert into orders (customer_id, total) values (9, 1)", none) == "error.Constraint: orders refers to a row that customers does not have"
@@ -254,7 +254,7 @@ test "writes follow the rules of the tables" {
     assert false
 }
 
-test "a transaction keeps all changes or none" {
+test "a transaction keeps all changes or none" needs { fs.Write, time.Clock } {
     db := open_todos(":memory:")?
     db.transaction(fn(tx sql.Database) !void {
         add(tx, "kept")?
@@ -310,8 +310,8 @@ fn insert_together(db sql.Database, name str) !i32 {
     return 50
 }
 
-test "tasks share a database, and connections share a file" {
-    directory := fs.temp_dir("yar-sql")?
+test "tasks share a database, and connections share a file" needs { fs.Write, time.Clock } {
+    directory := fs.Write.temp_dir("yar-sql")?
     path := directory + "/todos.db"
     db := open_todos(path)?
     results := taskgroup []!i32 {
@@ -325,7 +325,7 @@ test "tasks share a database, and connections share a file" {
     }
     assert len(all(db)?) == 200
     db.close()?
-    fs.remove_all(directory)?
+    fs.Write.remove_all(directory)?
 }
 
 fn count_for_ever(db sql.Database) !str {
@@ -334,7 +334,7 @@ fn count_for_ever(db sql.Database) !str {
 }
 
 fn give_up() !str {
-    time.sleep(time.milliseconds(50)?)?
+    time.Clock.sleep(time.milliseconds(50)?)?
     return "gave up"
 }
 
@@ -346,8 +346,8 @@ fn insert_for_ever(db sql.Database) !str {
     return "finished"
 }
 
-test "a race stops a long query and its transaction" {
-    directory := fs.temp_dir("yar-sql")?
+test "a race stops a long query and its transaction" needs { fs.Write, time.Clock } {
+    directory := fs.Write.temp_dir("yar-sql")?
     path := directory + "/todos.db"
     db := open_todos(path)?
     winner := race !str {
@@ -362,16 +362,16 @@ test "a race stops a long query and its transaction" {
     assert len(todos) == 1 && todos[0].title == "next"
     other.close()?
     db.close()?
-    fs.remove_all(directory)?
+    fs.Write.remove_all(directory)?
 }
 
-test "a crash loses only what was not complete" {
-    directory := fs.temp_dir("yar-sql")?
+test "a crash loses only what was not complete" needs { fs.Write, time.Clock } {
+    directory := fs.Write.temp_dir("yar-sql")?
     path := directory + "/shop.db"
     db := open_shop(path)?
     db.execute("delete from orders where id = 2", []sql.Value{})?
     db.close()?
-    file := fs.open_shared(path)?
+    file := fs.Write.open_shared(path)?
     whole := file.read_at(0, 1000000)?
     // The last record is 12 bytes and the change "D", "orders", and the id.
     file.truncate(i32_to_i64(len(whole) - 1))?
@@ -388,27 +388,27 @@ test "a crash loses only what was not complete" {
     file.append(whole[:200] + chr(whole[200] ^ 1) + whole[201:])?
     file.close()?
     assert open_error(path) == "error.Corrupt"
-    fs.remove_all(directory)?
+    fs.Write.remove_all(directory)?
 }
 
-test "the file does not keep old rows for ever" {
-    directory := fs.temp_dir("yar-sql")?
+test "the file does not keep old rows for ever" needs { fs.Read, fs.Write, time.Clock } {
+    directory := fs.Write.temp_dir("yar-sql")?
     path := directory + "/shop.db"
     db := open_shop(path)?
     other := sql.open(path)?
-    file := fs.open_shared(path)?
+    file := fs.Write.open_shared(path)?
     for i := 0; i < 30; i += 1 {
         db.execute("with recursive n(x) as (select 1 union all select x + 1 from n where x < 500) insert into orders (customer_id, total) select 2, x from n", []sql.Value{})?
         db.execute("delete from orders where customer_id = 2", []sql.Value{})?
     }
-    assert file.read_at(0, 1000000)? != fs.read_file(path)?
+    assert file.read_at(0, 1000000)? != fs.Read.read_file(path)?
     assert lines(other, "select id, total from orders")? == "1 10.25,2 5.75"
     other.execute("insert into orders (customer_id, total) values (3, 1)", []sql.Value{})?
     assert lines(db, "select id, total from orders where customer_id = 3")? == "15004 1"
     other.close()?
     db.close()?
     file.close()?
-    fs.remove_all(directory)?
+    fs.Write.remove_all(directory)?
 }
 
 fn open_error(path str) str {
@@ -418,12 +418,12 @@ fn open_error(path str) str {
     return "ok"
 }
 
-test "a path must name a database" {
+test "a path must name a database" needs { fs.Read, fs.Write, time.Clock } {
     assert open_error("") == "error.InvalidArgument"
     assert open_error("/no/such/directory/x.db") == "error.CannotOpen"
-    directory := fs.temp_dir("yar-sql")?
-    fs.write_file(directory + "/notes.txt", "yar-sql is a database")?
+    directory := fs.Write.temp_dir("yar-sql")?
+    fs.Write.write_file(directory + "/notes.txt", "yar-sql is a database")?
     assert open_error(directory + "/notes.txt") == "error.Corrupt"
-    assert fs.read_file(directory + "/notes.txt")? == "yar-sql is a database"
-    fs.remove_all(directory)?
+    assert fs.Read.read_file(directory + "/notes.txt")? == "yar-sql is a database"
+    fs.Write.remove_all(directory)?
 }

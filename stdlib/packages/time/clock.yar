@@ -1,9 +1,11 @@
 package time
 
-// Clock is time as a service. Functions that declare `needs { time.Clock }`
-// run on system_clock() in programs and on simulated_clock() in tests.
+// Clock is time as a service. `main` and tests that list it get the real one,
+// and simulated_clock() makes one for tests that do not wait.
 pub interface Clock {
     now() !Timestamp
+    // instant measures how long something takes: only its differences mean something.
+    instant() Instant
     sleep(duration Duration) !void
 }
 
@@ -14,11 +16,15 @@ pub fn system_clock() Clock {
 }
 
 fn (c SystemClock) now() !Timestamp {
-    return now()
+    return Timestamp{unix_nanoseconds: now_unix_nanoseconds()?}
+}
+
+fn (c SystemClock) instant() Instant {
+    return Instant{monotonic_nanoseconds: instant_nanoseconds()}
 }
 
 fn (c SystemClock) sleep(duration Duration) !void {
-    return sleep(duration)
+    sleep_nanoseconds(duration.nanoseconds)?
 }
 
 struct SimulatedClock {
@@ -36,7 +42,10 @@ fn (c SimulatedClock) now() !Timestamp {
     return timestamp_add(c.start, Duration{nanoseconds: simulated_nanoseconds() - c.origin})
 }
 
+fn (c SimulatedClock) instant() Instant {
+    return Instant{monotonic_nanoseconds: simulated_nanoseconds() - c.origin}
+}
+
 fn (c SimulatedClock) sleep(duration Duration) !void {
     simulated_sleep(duration.nanoseconds)?
-    return
 }

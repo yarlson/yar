@@ -9,10 +9,12 @@ includes HTTP, TLS, JSON, and an SQL database.
 ```
 package main
 
+import "std/fs"
 import "std/http"
 import "std/json"
 import "std/net"
 import "std/sql"
+import "std/time"
 
 error NotFound
 
@@ -59,7 +61,7 @@ fn open_store(path str) !*Store {
     return &Store{db: db}
 }
 
-fn main() !i32 {
+fn main() !i32 needs { fs.Write, net.Listen, time.Clock } {
     var todos Todos = open_store("todos.db")?
     server := http.listen(net.Addr{host: "127.0.0.1", port: 8080}, http.default_limits())?
     for {
@@ -73,7 +75,7 @@ fn main() !i32 {
     return 0
 }
 
-test "a created todo can be found" {
+test "a created todo can be found" needs { fs.Write, time.Clock } {
     store := open_store(":memory:")?
     todo := store.create("ship it")?
     assert store.find(todo.id)?.title == "ship it"
@@ -126,11 +128,11 @@ with `or`, and ignoring it is a compile error.
 import "std/fs"
 
 fn size_of(path str) !i32 {
-    text := fs.read_file(path)?
+    text := fs.Read.read_file(path)?
     return len(text)
 }
 
-fn main() i32 {
+fn main() i32 needs { fs.Read } {
     size := size_of("notes.txt") or |err| {
         print("cannot read: ${err}\n")
         return 1
@@ -194,30 +196,39 @@ FAIL: every row has a page
 
 ### Services
 
-Functions declare dependencies such as the file system or the clock with `needs`, and
-callers bind an implementation with `provide`. Tests can bind an in-memory file system or
-a simulated clock without a mocking library.
+Code reaches files, the network, the clock, other programs, and the environment only
+through services, and a public function lists the ones it uses in `needs`. The signature is
+therefore a contract that the compiler checks: `greeting` below can read files, but it
+cannot change them or open a connection, and neither can anything that it calls. Private
+functions don't need the list, because the compiler works it out.
+
+`main` receives the real services that it lists, so its signature shows everything the
+program can reach, including through its dependencies. Tests replace a service with
+`provide`, for example with an in-memory file system or a simulated clock.
 
 ```
 import "std/fs"
 
-fn greeting() str needs { fs.Files } {
-    name := fs.Files.read_file("name.txt") or |err| {
-        return "hello, stranger"
+fn load(path str) str {                    // the compiler works out fs.Read
+    text := fs.Read.read_file(path) or |err| {
+        return "stranger"
     }
-    return "hello, ${name}"
+    return text
 }
 
-fn main() i32 {
-    provide { fs.Files = fs.disk() } {
-        print("${greeting()}\n")
-    }
+pub fn greeting() str needs { fs.Read } {
+    return "hello, ${load("name.txt")}"
+}
+
+fn main() i32 needs { fs.Read } {          // main gets the real files
+    print("${greeting()}\n")
     return 0
 }
 
 test "greets by name" {
-    provide { fs.Files = fs.memory() } {
-        fs.Files.write_file("name.txt", "Ada")?
+    files := fs.memory()
+    provide { fs.Read = files, fs.Write = files } {
+        fs.Write.write_file("name.txt", "Ada")?
         assert greeting() == "hello, Ada"
     }
 }
@@ -235,16 +246,16 @@ import "std/time"
 error Timeout
 
 fn fetch(name str, delay i64) !str {
-    time.sleep(time.milliseconds(delay)?)?
+    time.Clock.sleep(time.milliseconds(delay)?)?
     return name
 }
 
 fn limit(delay i64) !str {
-    time.sleep(time.milliseconds(delay)?)?
+    time.Clock.sleep(time.milliseconds(delay)?)?
     return error.Timeout
 }
 
-fn main() !i32 {
+fn main() !i32 needs { time.Clock } {
     winner := race !str {
         spawn fetch("primary", 5000)
         spawn fetch("replica", 10)

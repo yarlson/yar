@@ -21,14 +21,12 @@
 - A spawn target must be a named function or an immediately called inline
   function literal. Arbitrary function values, builtins, and methods are not
   valid spawn targets.
-- A direct host-intrinsic spawn also needs a task wrapper. Only `fs.read_file`
-  currently has one; other host calls can be made from an inline literal.
 - Spawn arguments and captures are owned by the task. The ownership check rejects
   a view or a borrowed value, so tasks never share a slice, map, or pointer.
 - Function values and file resource structs, and values that contain them, cannot
   cross a spawn boundary. An interface crosses when every type that the program
-  uses as it has only plain values and channels. The checker decides this after
-  all bodies.
+  uses as it has only plain values, channels, and other such interfaces. The checker
+  decides this after all bodies.
 - Spawn result types are unrestricted by share-safety because results become
   visible to the parent only after the taskgroup joins.
 - A `spawn` statement is rejected outside a taskgroup body.

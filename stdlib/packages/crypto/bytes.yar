@@ -6,10 +6,20 @@ pub error InvalidKey
 pub error InvalidSignature
 pub error RandomUnavailable
 
-// random returns bytes from the operating system. Windows has no such file, and
-// the result there is RandomUnavailable.
-pub fn random(count i32) !str {
-    file := fs.open_read("/dev/urandom") or |err| {
+// Random returns bytes that nobody can guess. `main` and tests that list it get the
+// real one. Windows has none, and the result there is RandomUnavailable.
+pub interface Random {
+    bytes(count i32) !str
+}
+
+struct SystemRandom {}
+
+pub fn system_random() Random {
+    return SystemRandom{}
+}
+
+fn (r SystemRandom) bytes(count i32) !str {
+    file := fs.system_read().open_read("/dev/urandom") or |err| {
         return error.RandomUnavailable
     }
     out := ""

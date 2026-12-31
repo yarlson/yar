@@ -130,9 +130,7 @@
   taskgroup bodies so every accepted path reaches the join.
 - Spawn targets are named functions or immediately called inline literals.
   Their arguments and captures move into the task; task results
-  are observed only after the group joins and have no such restriction. Direct
-  host intrinsics additionally need task-wrapper support; currently only
-  `fs.read_file` has it.
+  are observed only after the group joins and have no such restriction.
 - `chan[T]` is a builtin type. Channel element types cannot be `void`,
   `noreturn`, or another channel type.
 - Methods are allowed only on named local struct types, with either value

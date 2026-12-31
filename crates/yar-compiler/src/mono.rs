@@ -149,6 +149,7 @@ impl Monomorphizer {
         let rewritten = FunctionDecl {
             exported: decl.exported,
             host_intrinsic: decl.host_intrinsic,
+            root: decl.root,
             name: decl.name.clone(),
             name_pos: decl.name_pos.clone(),
             type_params: Vec::new(),

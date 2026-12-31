@@ -35,6 +35,35 @@ pub struct Cancellation {
     signal chan[bool]
 }
 
+// Run starts other programs. `main` and tests that list it get the real one.
+pub interface Run {
+    // run waits for the command and returns what it wrote.
+    run(command Command, limits Limits, cancellation Cancellation) !Result
+    // run_inherit gives the command the terminal of this program and returns its
+    // exit code.
+    run_inherit(command Command, timeout_milliseconds i64, cancellation Cancellation) !i32
+    // exec replaces this program with the command, so it returns only an error.
+    exec(command Command) !void
+}
+
+struct SystemRun {}
+
+pub fn system_run() Run {
+    return SystemRun{}
+}
+
+fn (r SystemRun) run(command Command, limits Limits, cancellation Cancellation) !Result {
+    return run(command, limits, cancellation)
+}
+
+fn (r SystemRun) run_inherit(command Command, timeout_milliseconds i64, cancellation Cancellation) !i32 {
+    return run_inherit(command, timeout_milliseconds, cancellation)
+}
+
+fn (r SystemRun) exec(command Command) !void {
+    return exec(command)
+}
+
 pub fn args() []str {
     panic("process.args intrinsic")
 }
@@ -60,15 +89,14 @@ pub fn cancel(value Cancellation) void {
     chan_close(value.signal)
 }
 
-pub fn run(command Command, limits Limits, cancellation Cancellation) !Result {
+fn run(command Command, limits Limits, cancellation Cancellation) !Result {
     panic("process.run intrinsic")
 }
 
-// exec replaces this program with the command, so it returns only an error.
-pub fn exec(command Command) !void {
+fn exec(command Command) !void {
     panic("process.exec intrinsic")
 }
 
-pub fn run_inherit(command Command, timeout_milliseconds i64, cancellation Cancellation) !i32 {
+fn run_inherit(command Command, timeout_milliseconds i64, cancellation Cancellation) !i32 {
     panic("process.run_inherit intrinsic")
 }

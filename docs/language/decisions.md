@@ -70,14 +70,12 @@ that task. The ownership check therefore prevents two tasks from sharing a slice
 map, or pointer. Strings and channels are shared by atomic count. Function
 values and file resources stay out, because they can hide a handle that two tasks
 would use. An interface value crosses only when each type behind it has plain
-values and channels, so that the copy for the task acts like the original. Results are exempt because the parent observes them
+values, channels, and other such interfaces, so that the copy for the task acts like the original. Results are exempt because the parent observes them
 only after the join.
 
 Spawn targets are limited to named functions and immediately called inline
 function literals so the checker can validate the complete boundary. Bare
-`i64` handles remain indistinguishable from ordinary integer values. Direct
-host-intrinsic spawns additionally require a task wrapper; currently only
-`fs.read_file` provides one.
+`i64` handles remain indistinguishable from ordinary integer values.
 
 ### Every task has an owner
 
@@ -602,6 +600,30 @@ compiler. User-defined macros stay out.
 
 Cancellation is cooperative. The runtime wakes blocking operations with an
 error and never stops a thread. Race losers are always joined.
+
+---
+
+### The outside world is reached only through services
+
+Status: accepted
+
+Files, the clock, the network, processes, the environment, output, and random bytes are
+interfaces, and the free functions that reached them are gone. While both ways existed,
+a signature without `needs` said nothing, so a reader had to check the whole call tree.
+
+Public functions, `main`, and tests write their services, and the compiler infers them for
+private functions. A written list on every function would copy the same names through each
+helper, and an inferred list on public functions would let a change deep in a package
+change its contract without a diff in the signature.
+
+Only `main` and tests receive the real services. A library therefore cannot reach more
+than its caller has, and the list of `main` covers its dependencies too. `print` counts as
+a service, except in `main` and tests, where a declaration would be noise in each program.
+
+Methods cannot have `needs`: a method satisfies an interface by its signature, and an
+interface value would hide the list. A struct holds its services in fields instead.
+Function types do not show services either. A value carries what its creator had, so the
+guarantee is about what a function can obtain, and not about what it is handed.
 
 ---
 

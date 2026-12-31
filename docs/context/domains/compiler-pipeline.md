@@ -59,7 +59,11 @@
   private fields to use private local types, and validates hidden-type exposure
   only through public fields and other exported signatures. It resolves
   `needs` and `provide` against lexical scope and lowers services to trailing
-  interface parameters and arguments, so later stages see ordinary functions.
+  interface parameters and arguments, so later stages see ordinary functions. It
+  lowers all functions again until no function gains an inferred service, and only
+  then reports missing `needs`. The roots (`main`, test blocks, and `test_*`
+  functions) bind the real services in their body by calling `system_<service>` of
+  the package. Host functions and `system_*` cannot be called outside the library.
 - `crates/yar-compiler/src/symbol.rs` owns those internal names and removes
   their reserved origin prefix from diagnostics before they leave the compiler.
 - `crates/yar-compiler/src/mono.rs` monomorphizes explicit generic struct and

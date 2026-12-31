@@ -1,6 +1,7 @@
 package main
 
 import "std/cli"
+import "std/env"
 import "std/strings"
 
 // Prints a "greeting" for ${USER} \o/
@@ -34,19 +35,19 @@ fn failure(move words []str) str {
         if err == cli.Help {
             return "help"
         }
-        code := input.report()
+        code := cli.report(input)
         return "${code}"
     }
     return "ok"
 }
 
-fn main() i32 {
+fn main() i32 needs { env.Read } {
     if !strings.has_prefix(cli.args().usage(), "usage: ") {
         return 1
     }
     args := cli.from([]str{"greet", "Ada", "Bob", "--count=2"})
     options := greet_from_args(args) or |err| {
-        return args.report()
+        return cli.report(args)
     }
     times := 1
     if options.count != nil {

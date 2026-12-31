@@ -1,6 +1,6 @@
 package cli
 
-import "std/process"
+import "std/env"
 import "std/stdio"
 import "std/strings"
 
@@ -32,8 +32,9 @@ pub struct Args {
     message str
 }
 
-pub fn args() *Args {
-    return from(process.args())
+// args reads the arguments of this program.
+pub fn args() *Args needs { env.Read } {
+    return from(env.Read.args())
 }
 
 // from takes the program name and then its arguments.
@@ -284,11 +285,11 @@ pub fn (args *Args) help() str {
 
 // report prints the help, or what is wrong with the arguments. The result is
 // the exit code for the program: 0 after a request for help, and otherwise 2.
-pub fn (args *Args) report() i32 {
+pub fn report(args *Args) i32 needs { stdio.Out } {
     if args.message == "" {
         print(args.help())
         return 0
     }
-    stdio.eprint("${args.program}: ${args.message}\n${args.usage()}")
+    stdio.Out.eprint("${args.program}: ${args.message}\n${args.usage()}")
     return 2
 }

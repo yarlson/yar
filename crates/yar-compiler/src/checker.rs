@@ -148,6 +148,16 @@ pub struct Info {
     pub error_codes: BTreeMap<String, i32>,
     pub error_display_names: BTreeMap<String, String>,
     pub ordered_errors: Vec<String>,
+    /// Interfaces whose every value acts the same as a copy of it.
+    pub(crate) plain_interfaces: BTreeSet<Type>,
+}
+
+impl Info {
+    /// A function value that keeps a service gets a copy of it when it can.
+    pub(crate) fn copies_capture(&self, capture: &CaptureInfo) -> bool {
+        capture.name.starts_with(SERVICE_LOCAL_PREFIX)
+            && self.plain_interfaces.contains(&capture.type_)
+    }
 }
 
 pub fn check_program(program: &Program) -> (Info, Vec<Diagnostic>) {
@@ -328,6 +338,8 @@ impl Checker {
         if check_bodies {
             self.check_function_bodies(program);
         }
+        self.info.plain_interfaces = self.info.interfaces.keys().cloned().collect();
+        while self.remove_shared_interface() {}
         self.check_spawn_boundaries();
         self.assign_error_codes();
     }
@@ -2192,7 +2204,7 @@ impl Checker {
                         ),
                     );
                     CallUse::Ordinary
-                } else if sig.host_intrinsic && sig.full_name != "fs.read_file" {
+                } else if sig.host_intrinsic {
                     self.diag.add(
                         name_pos.clone(),
                         format!(
@@ -2480,6 +2492,26 @@ impl Checker {
         }
     }
 
+    /// A type can hold its own interface, so each one counts as plain until a type
+    /// behind it proves otherwise.
+    fn remove_shared_interface(&mut self) -> bool {
+        let shared = self
+            .info
+            .plain_interfaces
+            .iter()
+            .find(|name| self.shared_implementer(name).is_some())
+            .cloned();
+        shared.is_some_and(|name| self.info.plain_interfaces.remove(&name))
+    }
+
+    fn shared_implementer(&self, interface: &str) -> Option<&Type> {
+        self.interface_uses
+            .get(interface)
+            .into_iter()
+            .flatten()
+            .find(|implementer| !self.is_plain_value(implementer, &mut BTreeSet::new()))
+    }
+
     /// Tells whether a copy of a value acts exactly like the value.
     fn is_plain_value(&self, type_: &str, visiting: &mut BTreeSet<Type>) -> bool {
         if matches!(
@@ -2495,6 +2527,9 @@ impl Checker {
         }
         if let Some((_, element)) = parse_array_type(type_) {
             return self.is_plain_value(&element, visiting);
+        }
+        if self.info.interfaces.contains_key(type_) {
+            return self.info.plain_interfaces.contains(type_);
         }
         if !visiting.insert(type_.to_string()) {
             return true;
@@ -2542,12 +2577,10 @@ impl Checker {
             return Some(TaskShareSafetyViolation::disallowed(type_));
         }
         if self.info.interfaces.contains_key(type_) {
-            let implementer = self
-                .interface_uses
-                .get(type_)
-                .into_iter()
-                .flatten()
-                .find(|implementer| !self.is_plain_value(implementer, &mut BTreeSet::new()))?;
+            if self.info.plain_interfaces.contains(type_) {
+                return None;
+            }
+            let implementer = self.shared_implementer(type_)?;
             return Some(TaskShareSafetyViolation {
                 implementer: Some(implementer.clone()),
                 ..TaskShareSafetyViolation::disallowed(type_)
@@ -5722,6 +5755,64 @@ fn main() i32 {
                 "a task outside a taskgroup must return void, got i32; send a result through a channel",
                 "spawned closure capture \"f\" cannot cross a task boundary: type \"fn() void\" is not share-safe",
             ]
+        );
+    }
+
+    #[test]
+    fn a_task_takes_a_type_that_holds_a_service() {
+        let check = |field: &str| {
+            let program = parse_ok(&format!(
+                r#"
+package main
+
+interface Clock {{
+    now() i64
+}}
+
+struct Fixed {{
+    clocks chan[Clock]
+    {field}
+}}
+
+fn (c Fixed) now() i64 {{
+    return 1
+}}
+
+interface Log {{
+    write(text str) void
+}}
+
+struct Stamped {{
+    clock Clock
+}}
+
+fn (l Stamped) write(text str) void {{
+    return
+}}
+
+fn use(log Log) void {{ return }}
+
+fn run(move log Log) void {{
+    taskgroup []void {{
+        spawn use(log)
+    }}
+}}
+
+fn start(move clock Fixed) void {{
+    run(Stamped{{clock: clock}})
+}}
+
+fn main() i32 {{
+    return 0
+}}
+"#
+            ));
+            check_program(&program).1
+        };
+        assert_eq!(check("time i64"), Vec::new());
+        assert_has(
+            &check("times []i64"),
+            "spawn argument 1 cannot cross a task boundary: type \"Log\" is not share-safe, because \"Stamped\" can have state that a copy does not share",
         );
     }
 

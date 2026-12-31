@@ -7,7 +7,7 @@ use std::{
 
 use crate::{
     ast::{ImportDecl, Package, PackageGraph, PackageId, PackageImport, Program, SourceId},
-    compile::TESTING_IMPORT_PATH,
+    compile::{TESTING_IMPORT_PATH, is_test_file},
     diag::{Diagnostic, List},
     lock_graph::{reconcile_lock_entries, requires_lock, verify_locked_dependency_manifest},
     manifest::{
@@ -324,6 +324,7 @@ impl PackageLoader<'_> {
             self.diag.append(&diagnostics);
             if self.test_package.as_ref() == Some(id) {
                 import_testing_for_tests(&mut program);
+                mark_test_functions(&mut program);
             }
             if package_name.is_empty() {
                 package_name = program.package_name.clone();
@@ -452,6 +453,9 @@ impl PackageLoader<'_> {
             }
         }
 
+        if package.files.iter().any(|file| file.prints) {
+            self.load_package(stdlib_location("stdio"))?;
+        }
         if let Some(package) = self.packages.get_mut(package_id) {
             package.imports = imports;
         }
@@ -891,6 +895,15 @@ fn path_source_identity(dependency: &Dependency) -> String {
         .into_owned()
 }
 
+fn mark_test_functions(program: &mut Program) {
+    if !is_test_file(program) {
+        return;
+    }
+    for function in &mut program.functions {
+        function.root = function.receiver.is_none() && function.name.starts_with("test_");
+    }
+}
+
 fn import_testing_for_tests(program: &mut Program) {
     let Some(test) = program.tests.first() else {
         return;
@@ -1073,6 +1086,10 @@ fn stdlib_entries(import_path: &str) -> Option<&'static [(&'static str, &'static
         )]),
         "fs" => Some(&[
             ("fs.yar", include_str!("../../../stdlib/packages/fs/fs.yar")),
+            (
+                "memory.yar",
+                include_str!("../../../stdlib/packages/fs/memory.yar"),
+            ),
             (
                 "files.yar",
                 include_str!("../../../stdlib/packages/fs/files.yar"),
@@ -1627,17 +1644,18 @@ dep = { path = "dep" }
             "set_write_deadline",
             "set_read_deadline_after",
             "set_write_deadline_after",
+            "resolve",
         ] {
             assert!(
                 net_package
                     .functions
                     .iter()
-                    .find(|decl| decl.name == name)
+                    .find(|decl| decl.receiver.is_none() && decl.name == name)
                     .is_some_and(|decl| decl.host_intrinsic && !decl.exported),
                 "raw network intrinsic {name:?} must remain package-private",
             );
         }
-        for name in ["listen_stream", "connect_stream", "resolve"] {
+        for name in ["system_listen", "system_connect"] {
             assert!(
                 net_package
                     .functions

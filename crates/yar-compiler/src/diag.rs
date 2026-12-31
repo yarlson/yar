@@ -12,6 +12,14 @@ pub struct List {
 }
 
 impl List {
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.items.truncate(len);
+    }
+
     pub fn add(&mut self, pos: Position, message: impl Into<String>) {
         self.items.push(Diagnostic {
             pos,

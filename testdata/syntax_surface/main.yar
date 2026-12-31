@@ -1,6 +1,7 @@
 package main
 
 import "std/json"
+import "std/stdio"
 import "support"
 
 error Negative
@@ -219,6 +220,15 @@ fn interpolation_surface() str {
 
 test "plain" {
     assert interpolation_surface() == "2 nested true \${escaped}"
+}
+
+test "with a service" needs { stdio.Out } {
+    stdio.Out.write("")?
+}
+
+test "generated with a service" (value i32) needs { stdio.Out } {
+    stdio.Out.write("")?
+    assert value == value
 }
 
 test "generated" (value i32, text str) {

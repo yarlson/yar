@@ -1,6 +1,7 @@
 package http
 
 import "std/json"
+import "std/net"
 import "std/strings"
 import "std/url"
 
@@ -16,13 +17,14 @@ pub struct Call {
     response Response
 }
 
-// Client sends requests to one server. It has only plain values, so that a service
-// that uses it can cross into a task.
+// Client sends requests to one server. It has only plain values and a channel, so
+// that a service that uses it can cross into a task.
 pub struct Client {
     base str
     // One "name: value\n" for each header.
     headers str
     limits Limits
+    network chan[net.Connect]
 }
 
 fn unrouted(req Request) !Response {
@@ -149,12 +151,15 @@ fn failure_message(body str) !str {
 }
 
 // client checks the base URL, such as "https://example.com/api".
-pub fn client(base str) !Client {
+// The client keeps the network that it was made with.
+pub fn client(base str) !Client needs { net.Connect } {
     if strings.index(base, "?") >= 0 || strings.index(base, "#") >= 0 {
         return error.InvalidArgument
     }
     client_request("GET", base, "")?
-    return Client{base: strings.trim_right(base, "/"), headers: "", limits: default_limits()}
+    network := chan_new[net.Connect](1)
+    chan_send(network, clone(net.Connect))?
+    return Client{base: strings.trim_right(base, "/"), headers: "", limits: default_limits(), network: network}
 }
 
 // with_header adds a header to every request.
@@ -181,7 +186,12 @@ pub fn (c Client) call(method str, target str, body str) !Response {
         colon := strings.index(lines[i], ": ")
         request = request.with_header(lines[i][:colon], lines[i][colon + 2:])?
     }
-    return request.send(c.limits)
+    network := chan_recv(c.network)?
+    mine := clone(network)
+    chan_send(c.network, network)?
+    provide { net.Connect = mine } {
+        return send(request, c.limits)
+    }
 }
 
 // path_segment encodes one value of a path. An empty value or a dot segment would

@@ -4,20 +4,20 @@ import "std/env"
 import "std/process"
 import "std/stdio"
 
-fn main() !i32 {
-    args := process.args()
+fn main() !i32 needs { env.Read, process.Run } {
+    args := env.Read.args()
     if len(args) != 6 {
         return 1
     }
 
-    value := env.lookup("YAR_PROCESS_ENV_TEST")?
+    value := env.Read.lookup("YAR_PROCESS_ENV_TEST")?
     if value != "env ok" {
         return 1
     }
 
     limits := process.limits(5000, 1024, 1024)?
     cancellation := process.cancellation()
-    capture := process.run(process.Command{argv: []str{args[1]}}, limits, cancellation)?
+    capture := process.Run.run(process.Command{argv: []str{args[1]}}, limits, cancellation)?
     if capture.exit_code != 7 {
         return 1
     }
@@ -28,9 +28,9 @@ fn main() !i32 {
         return 1
     }
 
-    stdio.eprint("stdio stderr\n")
+    stdio.Out.eprint("stdio stderr\n")
 
-    inherit_code := process.run_inherit(process.Command{argv: []str{args[2]}}, 5000, cancellation)?
+    inherit_code := process.Run.run_inherit(process.Command{argv: []str{args[2]}}, 5000, cancellation)?
     if inherit_code != 3 {
         return 1
     }
@@ -58,7 +58,7 @@ fn main() !i32 {
 
 fn expect_timeout(path str) !i32 {
     limits := process.limits(10, 1024, 1024)?
-    process.run(process.Command{argv: []str{path}}, limits, process.cancellation()) or |err| {
+    process.Run.run(process.Command{argv: []str{path}}, limits, process.cancellation()) or |err| {
         if err == process.Timeout {
             return 0
         }
@@ -69,7 +69,7 @@ fn expect_timeout(path str) !i32 {
 
 fn expect_limit(path str) !i32 {
     limits := process.limits(5000, 3, 1024)?
-    process.run(process.Command{argv: []str{path}}, limits, process.cancellation()) or |err| {
+    process.Run.run(process.Command{argv: []str{path}}, limits, process.cancellation()) or |err| {
         if err == process.LimitExceeded {
             return 0
         }
@@ -80,7 +80,7 @@ fn expect_limit(path str) !i32 {
 
 fn wait_for_cancel(path str, cancellation process.Cancellation) !i32 {
     limits := process.limits(5000, 1024, 1024)?
-    process.run(process.Command{argv: []str{path}}, limits, cancellation) or |err| {
+    process.Run.run(process.Command{argv: []str{path}}, limits, cancellation) or |err| {
         if err == process.Cancelled {
             return 0
         }

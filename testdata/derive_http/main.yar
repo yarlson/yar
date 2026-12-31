@@ -252,11 +252,11 @@ fn run() !str {
     return results[1]?
 }
 
-test "the client calls the server" {
+test "the client calls the server" needs { net.Connect, net.Listen } {
     assert run()? == "used"
 }
 
-test "a client refuses input that names another path" {
+test "a client refuses input that names another path" needs { net.Connect } {
     api := todos_client(http.client("http://127.0.0.1:1")?)
     api.tagged("..") or |err| {
         assert err == http.InvalidArgument
@@ -265,7 +265,7 @@ test "a client refuses input that names another path" {
     assert false
 }
 
-fn main() !i32 {
+fn main() !i32 needs { net.Connect, net.Listen } {
     print(run()? + "\n")
     return 0
 }

@@ -30,18 +30,6 @@ pub struct Date {
     pub weekday i32
 }
 
-pub fn now() !Timestamp {
-    return Timestamp{unix_nanoseconds: now_unix_nanoseconds()?}
-}
-
-pub fn instant() Instant {
-    return Instant{monotonic_nanoseconds: instant_nanoseconds()}
-}
-
-pub fn sleep(duration Duration) !void {
-    sleep_nanoseconds(duration.nanoseconds)?
-}
-
 pub fn nanoseconds(value i64) Duration {
     return Duration{nanoseconds: value}
 }

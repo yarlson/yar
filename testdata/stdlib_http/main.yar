@@ -7,7 +7,7 @@ import "std/strings"
 error IO
 error HandlerFailed
 
-fn main() !i32 {
+fn main() !i32 needs { net.Connect, net.Listen } {
     expect_invalid_configuration()?
     expect_invalid_response_header()?
     expect_invalid_request_header_name()?
@@ -111,7 +111,7 @@ fn expect_bad_request(conn http.Connection) !void {
 }
 
 fn run_clients(port i32) !i32 {
-    first := net.connect_stream("127.0.0.1", port)?
+    first := net.Connect.connect_stream("127.0.0.1", port)?
     write_all(first, "POST /length HTTP/1.1\r\nHost: local")?
     write_all(first, "host\r\nContent-Length: 5\r\n\r\nhe")?
     write_all(first, "llo")?
@@ -123,7 +123,7 @@ fn run_clients(port i32) !i32 {
         return 1
     }
 
-    second := net.connect_stream("127.0.0.1", port)?
+    second := net.Connect.connect_stream("127.0.0.1", port)?
     write_all(second, "POST /chunked HTTP/1.1\r\nHost: localhost\r\n")?
     write_all(second, "X-Part: one\r\nX-Part: two\r\nTransfer-Encoding: chunked\r\n\r\n")?
     write_all(second, "4\r\nWiki\r\n5\r\npedia\r\n0\r\nX-Trailer: done\r\n\r\n")?
@@ -134,7 +134,7 @@ fn run_clients(port i32) !i32 {
         return 1
     }
 
-    invalid := net.connect_stream("127.0.0.1", port)?
+    invalid := net.Connect.connect_stream("127.0.0.1", port)?
     write_all(
         invalid,
         "POST /bad HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
@@ -145,7 +145,7 @@ fn run_clients(port i32) !i32 {
         return 1
     }
 
-    failed := net.connect_stream("127.0.0.1", port)?
+    failed := net.Connect.connect_stream("127.0.0.1", port)?
     write_all(failed, "GET /failure HTTP/1.1\r\nHost: localhost\r\n\r\n")?
     failed_response := read_all(failed)?
     failed.close()?
@@ -155,7 +155,7 @@ fn run_clients(port i32) !i32 {
         return 1
     }
 
-    head := net.connect_stream("127.0.0.1", port)?
+    head := net.Connect.connect_stream("127.0.0.1", port)?
     write_all(head, "HEAD /head HTTP/1.1\r\nHost: localhost\r\n\r\n")?
     head_response := read_all(head)?
     head.close()?

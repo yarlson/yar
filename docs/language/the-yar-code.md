@@ -15,11 +15,11 @@ it with `or` when you already know a good answer here.
 import "std/fs"
 
 fn load(path str) !str {
-    return fs.read_file(path)
+    return fs.Read.read_file(path)
 }
 
 fn load_or_empty(path str) str {
-    return fs.read_file(path) or |err| {
+    return fs.Read.read_file(path) or |err| {
         return ""
     }
 }
@@ -48,25 +48,26 @@ fn new_team(move members []str) Team {
 }
 ```
 
-## III. Say what a function needs
+## III. Keep the outside world near `main`
 
-A function that uses files or the clock should list them with `needs`. That way the
-program can hand it the real ones while a test hands it a stand-in.
+The compiler makes every public function list the services that it uses. A long list is a
+hint that a function does too much. Read and write in a few functions, and pass text and
+values to the ones that compute, because those need no list and no stand-in in a test.
 
 ```
 import "std/fs"
+import "std/strings"
 
-fn has_config() bool needs { fs.Files } {
-    fs.Files.read_file("config.json") or |err| {
-        return false
-    }
-    return true
+fn is_enabled(config str) bool {
+    return strings.contains(config, "enabled")
 }
 
-test "no config in an empty directory" {
-    provide { fs.Files = fs.memory() } {
-        assert !has_config()
-    }
+pub fn load_enabled() !bool needs { fs.Read } {
+    return is_enabled(fs.Read.read_file("config.txt")?)
+}
+
+test "an empty config is not enabled" {
+    assert !is_enabled("")
 }
 ```
 

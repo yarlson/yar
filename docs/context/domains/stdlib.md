@@ -33,6 +33,28 @@
 - Stdlib packages may use the internal builtins `chr`, `i32_to_i64`, and
   `i64_to_i32`. User code cannot call these names directly.
 
+## Services
+
+Host functions stay private to the library or unusable outside it. Each package with
+host access has a `pub` interface per kind of access, a private type that calls the host
+functions, and `system_<interface in snake case>()`, which the compiler calls to bind the
+real service in `main` and tests:
+
+| Interface | Factory | For tests |
+| --- | --- | --- |
+| `fs.Read`, `fs.Write` | `system_read`, `system_write` | `fs.memory()` |
+| `time.Clock` | `system_clock` | `time.simulated_clock(start)` |
+| `net.Connect`, `net.Listen` | `system_connect`, `system_listen` | |
+| `process.Run` | `system_run` | |
+| `env.Read` | `system_read` | |
+| `stdio.Out` | `system_out` | `stdio.capture()` |
+| `crypto.Random` | `system_random` | |
+
+The implementing types hold only plain values and channels, so that tasks and closures
+can copy a service. The host functions that the sections below list are methods of these
+interfaces for a program. The compiler test `library_functions_declare_what_they_reach`
+fails when a `pub` function reaches the host without `needs`.
+
 ## Packages
 
 ### `strings`
@@ -141,8 +163,8 @@ Functions:
 - `mkdir_all(path str) !void`
 - `remove_all(path str) !void`
 - `remove_dir(path str) !void` — remove an empty directory
-- `copy(from str, to str) !void` — written in Yar in `copy.yar` over the
-  private `copy_file`, `mode`, `set_mode`, and the link functions
+- `copy(from str, to str) !void` — written in Yar in `copy.yar` over `fs.Read` and
+  `fs.Write`
 - `mode(path str) !i32` and `set_mode(path str, mode i32) !void`
 - `temp_dir(prefix str) !str`
 - `open_read(path str) !File`
@@ -219,7 +241,7 @@ Types:
 
 Functions:
 
-- `args() []str` — return the host-provided argument vector, including `argv[0]`
+- `args() []str` — a method of `env.Read`; return the host-provided argument vector, including `argv[0]`
 - `limits(timeout_milliseconds i64, max_stdout_bytes i64, max_stderr_bytes i64) !Limits`
 - `cancellation() Cancellation` and `cancel(Cancellation) void`
 - `run(command Command, limits Limits, cancellation Cancellation) !Result` — run
@@ -273,7 +295,7 @@ Functions:
 - `eprint(msg str) void` — write one string to stderr
 - `write(msg str) !void` — write to stdout and flush; a closed pipe is
   `stdio.IO` and does not end the program with `SIGPIPE`
-- `is_terminal(stream i32) bool`
+- `is_terminal(stream i32) bool` — a method of `env.Read`
 
 ### `net`
 
@@ -477,7 +499,7 @@ Functions:
 
 - `new(name str) *T` — construct the private test state used by the generated
   runner
-- `save_results(path str, results str) void` — used by the generated runner to
+- `system_save_results(path str, results str) void` — used by the generated runner to
   tell `yar test` which tests passed
 - `equal[V](t *T, got V, want V) void` — equality assertion with "got X, want Y" message via `to_str`
 - `not_equal[V](t *T, got V, want V) void` — inequality assertion
@@ -487,13 +509,14 @@ Functions:
 
 ### `cli`
 
-Command-line parsing, written in Yar over `process.args` and `stdio.eprint`.
+Command-line parsing, written in Yar over `env.Read` and `stdio.Out`.
 
 - `derive.rs` generates source that describes the fields, calls `parse`, and
   reads the values. The parser takes help text from the source file, because
   tokens carry no comments.
 - `parse` checks numbers, so the readers do not fail after it.
 - `Args` keeps the message for `report`, because an error value has no payload.
+- `report` is a function, because a method cannot use `stdio.Out`.
 
 ### `crypto`
 
@@ -503,7 +526,8 @@ chains, names, name constraints, dates, key usage, and path lengths.
 
 ### `sql`
 
-Pure Yar over `fs.SharedFile`.
+Pure Yar over `fs.SharedFile`. The database keeps the `fs.Write` and `time.Clock` that it
+was opened with.
 
 - `token.yar` and `parser.yar` make a `Statement`. `select.yar` resolves names and
   runs queries, `eval.yar` runs expressions, and `write.yar` runs the statements

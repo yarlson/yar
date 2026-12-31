@@ -2,6 +2,7 @@ package main
 
 import "settings"
 import "std/fs"
+import "std/stdio"
 import "std/time"
 
 interface Mailer {
@@ -27,35 +28,47 @@ fn call(action fn(str) !void) !void {
     return action("bob")
 }
 
-fn describe[T](value T) i64 needs { fs.Files } {
+fn describe[T](value T) i64 {
     return settings.page_size()
 }
 
-fn removed(path str) bool needs { fs.Files } {
-    fs.Files.read_file(path) or |err| {
+fn removed(path str) bool {
+    fs.Read.read_file(path) or |err| {
         return err == fs.NotFound
     }
     return false
 }
 
-fn length_of(files fs.Files, path str) !i32 {
+fn length_of(files fs.Read, path str) !i32 {
     return len(files.read_file(path)?)
 }
 
-fn page_size_length() !i32 needs { fs.Files } {
-    return length_of(fs.Files, "page_size.txt")
+fn page_size_length() !i32 {
+    return length_of(fs.Read, "page_size.txt")
 }
 
-fn main() !i32 {
-    provide { fs.Files = fs.memory() } {
+fn greet(name str) void {
+    print("hello ${name}\n")
+}
+
+// The function value keeps the services after greeter returns.
+fn greeter(name str) fn() void {
+    return fn() void {
+        greet(name)
+    }
+}
+
+fn main() !i32 needs { fs.Read, time.Clock } {
+    files := fs.memory()
+    provide { fs.Read = files, fs.Write = files } {
         if settings.page_size() != 25 {
             return 1
         }
-        fs.Files.write_file("page_size.txt", "50\n")?
+        fs.Write.write_file("page_size.txt", "50\n")?
         if settings.page_size() != 50 || describe[str]("generic") != 50 {
             return 2
         }
-        provide { fs.Files = fs.memory() } {
+        provide { fs.Read = fs.memory() } {
             if settings.page_size() != 25 {
                 return 3
             }
@@ -66,21 +79,33 @@ fn main() !i32 {
         if page_size_length()? != 3 {
             return 9
         }
-        fs.Files.write_file("dir/a", "x")?
-        fs.Files.write_file("directory", "y")?
-        fs.Files.remove_all("dir")?
-        if fs.Files.read_file("directory")? != "y" {
+        fs.Write.write_file("dir/a", "x")?
+        fs.Write.write_file("directory", "y")?
+        fs.Write.remove_all("dir")?
+        if fs.Read.read_file("directory")? != "y" {
             return 5
         }
         if !removed("dir/a") {
             return 6
         }
     }
-    provide { fs.Files = fs.disk(), time.Clock = time.system_clock() } {
-        time.Clock.sleep(time.nanoseconds(1))?
-        time.Clock.now()?
-        settings.page_size()
+    // The real services that main lists.
+    time.Clock.sleep(time.nanoseconds(1))?
+    time.Clock.now()?
+    settings.page_size()
+
+    out := stdio.capture()
+    provide { stdio.Out = out } {
+        greeter("Ada")()
+        taskgroup []void {
+            spawn greet("Bob")
+        }
+        print("main\n")
     }
+    if out.out()? != "hello Ada\nhello Bob\nmain\n" {
+        return 10
+    }
+    greet("you")
 
     outbox := &Outbox{sent: []str{}}
     provide {

@@ -6,7 +6,7 @@ import "std/time"
 error Timeout
 
 fn replica(name str, delay i64) !str {
-    time.sleep(time.milliseconds(delay)?) or |err| {
+    time.Clock.sleep(time.milliseconds(delay)?) or |err| {
         print("${name} ${err}\n")
         return err
     }
@@ -14,7 +14,7 @@ fn replica(name str, delay i64) !str {
 }
 
 fn limit(delay i64) !str {
-    time.sleep(time.milliseconds(delay)?)?
+    time.Clock.sleep(time.milliseconds(delay)?)?
     return error.Timeout
 }
 
@@ -39,7 +39,7 @@ fn accept_one(listener net.Listener) !str {
 }
 
 fn limited_accept(listener net.Listener) !str {
-    time.sleep(time.milliseconds(50)?)?
+    time.Clock.sleep(time.milliseconds(50)?)?
     result := race !str {
         spawn accept_one(listener)
         spawn limit(50)
@@ -51,13 +51,13 @@ fn limited_accept(listener net.Listener) !str {
     return result
 }
 
-fn main() !i32 {
-    listener := net.listen_stream("127.0.0.1", 0)?
+fn main() !i32 needs { net.Listen, time.Clock } {
+    listener := net.Listen.listen_stream("127.0.0.1", 0)?
     taskgroup []!str {
         spawn accept_one(listener)
         spawn limited_accept(listener)
     }
-    start := time.instant()
+    start := time.Clock.instant()
     winner := race !str {
         spawn replica("primary", 5000)
         spawn replica("replica", 10)
@@ -70,7 +70,7 @@ fn main() !i32 {
         spawn nested(6000)
         spawn limit(20)
     } or |err| {
-        spent := time.duration_nanoseconds(time.instant_difference(time.instant(), start)?)
+        spent := time.duration_nanoseconds(time.instant_difference(time.Clock.instant(), start)?)
         print("late ${err} fast ${spent < 1000000000}\n")
         race := 3
         race = race * 2

@@ -42,7 +42,7 @@ enum Command {
     }
 }
 
-fn main() !i32 {
+fn main() !i32 needs { env.Read, net.Listen } {
     port := listen_port()?
     server := http.listen(net.Addr{host: "127.0.0.1", port: port}, http.default_limits())?
     print("listening on http://127.0.0.1:" + to_str(port) + "\n")
@@ -58,7 +58,7 @@ fn main() !i32 {
 }
 
 fn listen_port() !i32 {
-    value := env.lookup("PORT") or |err| {
+    value := env.Read.lookup("PORT") or |err| {
         return 8080
     }
     return conv.to_i32(strings.parse_i64(value)?)
@@ -66,18 +66,18 @@ fn listen_port() !i32 {
 
 fn serve_connections(server http.Server, commands chan[Command]) void {
     router := routes(commands) or |err| {
-        stdio.eprint("invalid routes: " + to_str(err) + "\n")
+        stdio.Out.eprint("invalid routes: " + to_str(err) + "\n")
         return
     }
     for true {
         connection := server.accept() or |err| {
-            stdio.eprint("accept failed: " + to_str(err) + "\n")
+            stdio.Out.eprint("accept failed: " + to_str(err) + "\n")
             return
         }
         connection.serve(fn(req http.Request) !http.Response {
             return router.serve(req)
         }) or |err| {
-            stdio.eprint("request failed: " + to_str(err) + "\n")
+            stdio.Out.eprint("request failed: " + to_str(err) + "\n")
         }
     }
 }

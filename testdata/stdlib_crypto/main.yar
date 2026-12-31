@@ -191,8 +191,8 @@ test "RSA signs and checks" {
     assert !crypto.fits(secret, certificates[1].key)?
 }
 
-test "random bytes differ" {
-    first := crypto.random(32)?
+test "random bytes differ" needs { crypto.Random } {
+    first := crypto.Random.bytes(32)?
     assert len(first) == 32
-    assert first != crypto.random(32)?
+    assert first != crypto.Random.bytes(32)?
 }

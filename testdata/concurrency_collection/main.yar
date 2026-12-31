@@ -1,6 +1,6 @@
 package main
 
-import "std/process"
+import "std/env"
 import "std/strings"
 
 fn churn(id i32) str {
@@ -47,12 +47,12 @@ fn share_builder(builder i64, rounds i32) i32 {
     for i := 0; i < rounds; i += 1 {
         sb_write(builder, "ab")
         total += len(sb_string(builder))
-        total += len(process.args())
+        total += len(env.Read.args())
     }
     return total
 }
 
-fn main() i32 {
+fn main() i32 needs { env.Read } {
     lists := taskgroup []str {
         spawn churn(0)
         spawn churn(1)

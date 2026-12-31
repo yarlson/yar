@@ -499,8 +499,8 @@ fn wait_for(done chan[bool]) void {
 
 fn write_text(done chan[bool]) i32 {
     code := 0
-    stdio.write("more text") or |err| {
-        stdio.eprint("write: ${err}\n")
+    stdio.Out.write("more text") or |err| {
+        stdio.Out.eprint("write: ${err}\n")
         code = 3
     }
     chan_close(done)
@@ -603,10 +603,10 @@ fn run_forwards_arguments_after_the_delimiter_verbatim() {
         &source,
         r#"package main
 
-import "std/process"
+import "std/env"
 
-fn main() i32 {
-    args := process.args()
+fn main() i32 needs { env.Read } {
+    args := env.Read.args()
     if len(args) != 5 {
         return 1
     }
@@ -1398,7 +1398,7 @@ fn http_server_enforces_framing_limits_and_fixed_deadlines() {
 import "std/conv"
 import "std/http"
 import "std/net"
-import "std/process"
+import "std/env"
 import "std/strings"
 
 fn handle(req http.Request) !http.Response {
@@ -1437,8 +1437,8 @@ fn handle(req http.Request) !http.Response {
     return response.add_header("set-cookie", "second=2")
 }
 
-fn main() !i32 {
-    args := process.args()
+fn main() !i32 needs { env.Read, net.Listen } {
+    args := env.Read.args()
     if len(args) != 3 {
         return 2
     }
@@ -1916,10 +1916,10 @@ fn time_domains_cannot_be_mixed_or_forged() {
 
 import "std/time"
 
-fn main() !i32 {
-    start := time.instant()
-    stamp := time.now()?
-    time.sleep(stamp)?
+fn main() !i32 needs { time.Clock } {
+    start := time.Clock.instant()
+    stamp := time.Clock.now()?
+    time.Clock.sleep(stamp)?
     span := time.instant_difference(start, stamp)?
     forged := time.Timestamp{}
     var zero time.Duration
@@ -1936,7 +1936,7 @@ fn main() !i32 {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     for message in [
-        "argument 1 to \"time.sleep\" must be time.Duration, got time.Timestamp",
+        "argument 1 to \"sleep\" must be time.Duration, got time.Timestamp",
         "argument 2 to \"time.instant_difference\" must be time.Instant, got time.Timestamp",
         "struct literal for \"time.Timestamp\" is not allowed outside package \"time\" because it has package-private fields",
         "local \"zero\" requires an initializer because type \"time.Duration\" has no accessible zero value",
@@ -1988,7 +1988,7 @@ fn main() i32 { return 0 }
 
 test "double" { assert double(2) == 4 }
 test "triple" (n i32) { assert triple(n) == n + n + n }
-test "disk" { assert len(fs.read_dir(".")?) >= 0 }
+test "disk" needs { fs.Read } { assert len(fs.Read.read_dir(".")?) >= 0 }
 test "both" { assert double(triple(1)) == 6 }
 "#;
     let test = |source: &str, args: &[&str], code: i32, summary: &str| {
@@ -2027,7 +2027,7 @@ test "both" { assert double(triple(1)) == 6 }
     assert_eq!(test(&broken, &["test"], 1, failed), ["triple"]);
 
     let no_disk = source.replace(
-        "test \"disk\" { assert len(fs.read_dir(\".\")?) >= 0 }\n",
+        "test \"disk\" needs { fs.Read } { assert len(fs.Read.read_dir(\".\")?) >= 0 }\n",
         "",
     );
     let no_disk = no_disk.replace("import \"std/fs\"\n", "");

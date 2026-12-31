@@ -875,14 +875,6 @@ main.err:
             }
         }
 
-        if signature.host_intrinsic && signature.full_name == "fs.read_file" {
-            self.emit_task_fs_read_file_wrapper_result(&mut out)?;
-            out.push_str(&drops);
-            out.push_str("  ret void\n");
-            out.push_str("}\n");
-            return Ok(out);
-        }
-
         if !signature.errorable && matches!(signature.return_type.as_str(), "void" | "noreturn") {
             writeln!(
                 &mut out,
@@ -918,84 +910,6 @@ main.err:
         out.push_str("  ret void\n");
         out.push_str("}\n");
         Ok(out)
-    }
-
-    fn emit_task_fs_read_file_wrapper_result(&self, out: &mut String) -> Result<(), CodegenError> {
-        out.push_str("  %fs.read_file.arg = alloca %yar.str\n");
-        out.push_str("  store %yar.str %arg.0, ptr %fs.read_file.arg\n");
-        out.push_str("  %fs.read_file.out = alloca %yar.str\n");
-        out.push_str("  store %yar.str zeroinitializer, ptr %fs.read_file.out\n");
-        out.push_str(
-            "  %fs.read_file.status = call i32 @yar_fs_read_file(ptr %fs.read_file.arg, ptr %fs.read_file.out)\n",
-        );
-        out.push_str("  %fs.read_file.value = load %yar.str, ptr %fs.read_file.out\n");
-        out.push_str("  %host.ok = icmp eq i32 %fs.read_file.status, 0\n");
-        out.push_str("  br i1 %host.ok, label %host.ok.block, label %host.err.block\n\n");
-        out.push_str("host.ok.block:\n");
-        out.push_str(
-            "  %host.ok.result.0 = insertvalue %yar.result.str zeroinitializer, i1 false, 0\n",
-        );
-        out.push_str(
-            "  %host.ok.result.1 = insertvalue %yar.result.str %host.ok.result.0, i32 0, 1\n",
-        );
-        out.push_str(
-            "  %host.ok.result.2 = insertvalue %yar.result.str %host.ok.result.1, %yar.str %fs.read_file.value, 2\n",
-        );
-        out.push_str("  br label %host.end\n\n");
-        out.push_str("host.err.block:\n");
-        let err_code = self.emit_task_fs_error_code(out, "%fs.read_file.status")?;
-        out.push_str(
-            "  %host.err.result.0 = insertvalue %yar.result.str zeroinitializer, i1 true, 0\n",
-        );
-        writeln!(
-            out,
-            "  %host.err.result.1 = insertvalue %yar.result.str %host.err.result.0, i32 {err_code}, 1"
-        )
-        .unwrap();
-        out.push_str(
-            "  %host.err.result.2 = insertvalue %yar.result.str %host.err.result.1, %yar.str zeroinitializer, 2\n",
-        );
-        out.push_str("  br label %host.end\n\n");
-        out.push_str("host.end:\n");
-        out.push_str(
-            "  %host.result = phi %yar.result.str [%host.ok.result.2, %host.ok.block], [%host.err.result.2, %host.err.block]\n",
-        );
-        out.push_str("  store %yar.result.str %host.result, ptr %result\n");
-        Ok(())
-    }
-
-    fn emit_task_fs_error_code(
-        &self,
-        out: &mut String,
-        status: &str,
-    ) -> Result<String, CodegenError> {
-        let mut code = self.error_code("fs.IO")?.to_string();
-        for (idx, (status_code, name)) in [
-            (7, "Closed"),
-            (6, "InvalidArgument"),
-            (4, "InvalidPath"),
-            (3, "AlreadyExists"),
-            (2, "PermissionDenied"),
-            (1, "NotFound"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let identity = host_error_identity("fs", name);
-            writeln!(
-                out,
-                "  %host.err.match.{idx} = icmp eq i32 {status}, {status_code}"
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "  %host.err.code.{idx} = select i1 %host.err.match.{idx}, i32 {}, i32 {code}",
-                self.error_code(&identity)?
-            )
-            .unwrap();
-            code = format!("%host.err.code.{idx}");
-        }
-        Ok(code)
     }
 
     fn emit_task_closure_wrapper(
@@ -7181,6 +7095,7 @@ mod tests {
         "testdata/stdlib_crypto/main.yar",
         "testdata/stdlib_fs_copy/main.yar",
         "testdata/stdlib_fs_links/main.yar",
+        "testdata/stdlib_fs_memory/main.yar",
         "testdata/stdlib_fs_path/main.yar",
         "testdata/stdlib_http/main.yar",
         "testdata/stdlib_http_client/main.yar",
@@ -7298,14 +7213,14 @@ import "std/env"
 import "std/process"
 import "std/stdio"
 
-fn main() !i32 {
-    host_args := process.args()
+fn main() !i32 needs { env.Read, process.Run } {
+    host_args := env.Read.args()
     limits := process.limits(1000, 64, 64)?
     cancellation := process.cancellation()
-    result := process.run(process.Command{argv: []str{"tool"}}, limits, cancellation)?
-    code := process.run_inherit(process.Command{argv: []str{"tool"}}, 1000, cancellation)?
-    value := env.lookup("HOME")?
-    stdio.eprint(value)
+    result := process.Run.run(process.Command{argv: []str{"tool"}}, limits, cancellation)?
+    code := process.Run.run_inherit(process.Command{argv: []str{"tool"}}, 1000, cancellation)?
+    value := env.Read.lookup("HOME")?
+    stdio.Out.eprint(value)
     return result.exit_code + code + len(host_args)
 }
 "#,

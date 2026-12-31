@@ -379,7 +379,7 @@ pub fn fits(secret PrivateKey, public PublicKey) !bool {
         match public {
         case PublicKey.RSA(other) {
             value := sha256("yar")
-            other.key.verify_pss(Hash.SHA256, value, own.key.sign_pss(value)?) or |err| {
+            other.key.verify_pss(Hash.SHA256, value, own.key.sign_pss(value, repeat_byte(0, 32))?) or |err| {
                 return false
             }
             return true

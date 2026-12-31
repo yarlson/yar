@@ -1270,7 +1270,10 @@ impl Checker<'_> {
         }
         for capture in &info.captures {
             self.use_local(&capture.name, &[], &literal.fn_pos);
-            if !owned || !self.info.is_move_only(&capture.type_) {
+            if !owned
+                || !self.info.is_move_only(&capture.type_)
+                || self.info.copies_capture(capture)
+            {
                 continue;
             }
             if self.is_owned(&capture.name) {

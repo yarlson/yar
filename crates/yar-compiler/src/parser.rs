@@ -117,7 +117,15 @@ impl Parser<'_> {
                 }
                 Kind::Enum => program.enums.push(self.parse_enum(exported)),
                 Kind::Error => program.errors.push(self.parse_error(exported)),
-                Kind::Fn => program.functions.push(self.parse_function(exported)),
+                Kind::Fn => {
+                    let start = self.index;
+                    let function = self.parse_function(exported);
+                    program.prints |= function.name != "main"
+                        && self.tokens[start..self.index]
+                            .iter()
+                            .any(|token| token.kind == Kind::Ident && token.text == "print");
+                    program.functions.push(function);
+                }
                 Kind::Ident
                     if !exported
                         && self.current().text == "test"
@@ -486,6 +494,7 @@ impl Parser<'_> {
         FunctionDecl {
             exported,
             host_intrinsic: false,
+            root: false,
             name: name_tok.text,
             name_pos: name_tok.pos,
             type_params,
@@ -504,7 +513,7 @@ impl Parser<'_> {
             return needs;
         }
         if method {
-            self.error_current("methods cannot declare needs; pass the service as a parameter");
+            self.error_current("methods cannot declare needs; keep the service in a struct field or take it as a parameter");
         }
         self.advance();
         self.expect(Kind::LBrace, "expected '{' after needs");
@@ -566,6 +575,7 @@ impl Parser<'_> {
         } else {
             Vec::new()
         };
+        let needs = self.parse_needs(false);
         self.in_test = true;
         let mut body = self.parse_block();
         self.in_test = false;
@@ -578,6 +588,7 @@ impl Parser<'_> {
             function: FunctionDecl {
                 exported: false,
                 host_intrinsic: false,
+                root: true,
                 name: String::new(),
                 name_pos: test_tok.pos.clone(),
                 type_params: Vec::new(),
@@ -585,7 +596,7 @@ impl Parser<'_> {
                 params,
                 return_type: TypeRef::named("str", test_tok.pos),
                 return_is_bang: true,
-                needs: Vec::new(),
+                needs,
                 body,
             },
         }

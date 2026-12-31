@@ -3,7 +3,7 @@ package main
 import "std/conv"
 import "std/time"
 
-fn main() !i32 {
+fn main() !i32 needs { time.Clock } {
     epoch := time.from_utc(1970, 1, 1, 0, 0, 0, 0)?
     if time.timestamp_unix_nanoseconds(epoch) != 0 || time.format_rfc3339(epoch) != "1970-01-01T00:00:00Z" {
         return 1
@@ -89,9 +89,9 @@ fn main() !i32 {
         return 16
     }
 
-    start := time.instant()
-    time.sleep(time.milliseconds(conv.to_i64(2))?)?
-    finish := time.instant()
+    start := time.Clock.instant()
+    time.Clock.sleep(time.milliseconds(conv.to_i64(2))?)?
+    finish := time.Clock.instant()
     if time.duration_nanoseconds(time.instant_difference(finish, start)?) < 2000000 {
         return 17
     }
@@ -99,14 +99,14 @@ fn main() !i32 {
         return 19
     }
     rejected := false
-    time.sleep(time.nanoseconds(conv.to_i64(-1))) or |err| {
+    time.Clock.sleep(time.nanoseconds(conv.to_i64(-1))) or |err| {
         rejected = err == time.InvalidArgument
     }
     if !rejected {
         return 20
     }
 
-    origin := time.instant()
+    origin := time.Clock.instant()
     elapsed := taskgroup []i64 {
         spawn sleep_briefly()
         spawn nanoseconds_since(origin)
@@ -115,7 +115,7 @@ fn main() !i32 {
         return 21
     }
 
-    if time.timestamp_before(time.now()?, time.from_utc(2020, 1, 1, 0, 0, 0, 0)?) {
+    if time.timestamp_before(time.Clock.now()?, time.from_utc(2020, 1, 1, 0, 0, 0, 0)?) {
         return 22
     }
 
@@ -176,14 +176,14 @@ fn sleep_briefly() i64 {
     duration := time.milliseconds(conv.to_i64(300)) or |err| {
         return -1
     }
-    time.sleep(duration) or |err| {
+    time.Clock.sleep(duration) or |err| {
         return -1
     }
     return 0
 }
 
 fn nanoseconds_since(origin time.Instant) i64 {
-    elapsed := time.instant_difference(time.instant(), origin) or |err| {
+    elapsed := time.instant_difference(time.Clock.instant(), origin) or |err| {
         return -1
     }
     return time.duration_nanoseconds(elapsed)

@@ -130,9 +130,12 @@ pub fn (key RSAKey) verify_pss(hash Hash, digest_value str, signature str) !void
     }
 }
 
-// sign_pss signs a SHA-256 digest. The key must have the private exponent.
-pub fn (key RSAKey) sign_pss(digest_value str) !str {
-    salt := random(32)?
+// sign_pss signs a SHA-256 digest. The key must have the private exponent, and the
+// salt is 32 bytes from Random.
+pub fn (key RSAKey) sign_pss(digest_value str, salt str) !str {
+    if len(salt) != 32 {
+        return error.InvalidKey
+    }
     unused := key.unused_bits()
     size := len(key.modulus)
     lead := ""

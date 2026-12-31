@@ -94,7 +94,7 @@ fn wrong(ctx *Context, message str) error {
 fn step(ctx *Context) !void {
     ctx.steps += 1
     if ctx.steps % 1024 == 0 {
-        time.sleep(time.nanoseconds(0))?
+        time.system_clock().sleep(time.nanoseconds(0))?
     }
 }
 

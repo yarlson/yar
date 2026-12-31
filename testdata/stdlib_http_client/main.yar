@@ -37,13 +37,13 @@ fn send(listener net.Listener, method str) !str {
 
 fn exchange(port i32, method str) !str {
     request := http.client_request(method, "http://127.0.0.1:${port}/a?b=c#d", "")?
-    response := request.send(http.limits(1024, 20, 2000, 2000)?)?
+    response := http.send(request, http.limits(1024, 20, 2000, 2000)?)?
     return "${response.status()} ${response.body()}"
 }
 
 // Returns the status and body, or the error, that the client reports.
 fn outcome(method str, reply str) !str {
-    listener := net.listen_stream("127.0.0.1", 0)?
+    listener := net.Listen.listen_stream("127.0.0.1", 0)?
     results := taskgroup []!str {
         spawn reply_once(listener, reply)
         spawn send(listener, method)
@@ -126,7 +126,7 @@ fn requests() !void {
     expect_invalid("http://a/b c", http.InvalidArgument)?
     expect_invalid("http://a/\r\nx: y", http.InvalidArgument)?
 
-    listener := net.listen_stream("127.0.0.1", 0)?
+    listener := net.Listen.listen_stream("127.0.0.1", 0)?
     port := listener.addr()?.port
     results := taskgroup []!str {
         spawn reply_once(listener, "HTTP/1.1 200 OK\r\n\r\n")
@@ -136,7 +136,7 @@ fn requests() !void {
     if results[0]? != "POST /a?b=c HTTP/1.1\r\nhost: 127.0.0.1:${port}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n" {
         return error.Unexpected
     }
-    plain := net.listen_stream("127.0.0.1", 0)?
+    plain := net.Listen.listen_stream("127.0.0.1", 0)?
     refused := taskgroup []!str {
         spawn refuse_tls(plain)
         spawn get_secure(plain)
@@ -174,7 +174,7 @@ fn post(server http.Server) !str {
     return "${response.status()} ${response.body()}"
 }
 
-fn main() !i32 {
+fn main() !i32 needs { net.Connect, net.Listen } {
     replies()?
     requests()?
 
