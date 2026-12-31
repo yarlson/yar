@@ -544,6 +544,36 @@ fn main() i32 {
     assert_eq!(output.status.code(), Some(3));
 }
 
+#[test]
+fn check_accepts_a_library_package_and_finds_its_errors() {
+    let dir = temp_dir("yar-cli-check-library");
+    fs::write(dir.join("yar.toml"), "[package]\nname = \"app\"\n").unwrap();
+    let library = dir.join("words");
+    fs::create_dir(&library).unwrap();
+    let source = "package words\n\npub fn one() i32 {\n    return 1\n}\n";
+    fs::write(library.join("a.yar"), source).unwrap();
+
+    let checked = yar_in(&dir, &["check", "words"]);
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+
+    let test = "package words\n\ntest \"one\" {\n    assert one() == \"1\"\n}\n";
+    fs::write(library.join("b.yar"), test).unwrap();
+    let checked = yar_in(&dir, &["check", "words"]);
+    assert_eq!(checked.status.code(), Some(1));
+    let errors = String::from_utf8_lossy(&checked.stderr);
+    assert!(errors.contains("b.yar:4:"), "{errors}");
+    assert!(!errors.contains("missing main"), "{errors}");
+
+    fs::write(dir.join("main.yar"), "package main\n").unwrap();
+    let checked = yar_in(&dir, &["check"]);
+    assert_eq!(checked.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&checked.stderr).contains("missing main function"));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_built_program_has_no_symbols() {

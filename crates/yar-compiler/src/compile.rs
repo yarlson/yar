@@ -106,7 +106,8 @@ pub fn check_path(
     Ok(check_graph(&graph))
 }
 
-/// Checks the entry package including its tests, which builds omit.
+/// Checks the entry package including its tests, which builds omit. A package
+/// other than `main` needs no `main`.
 pub fn check_path_with_tests(
     path: impl AsRef<Path>,
     project_root: Option<&Path>,
@@ -123,6 +124,7 @@ pub fn check_path_with_tests(
     if !diagnostics.is_empty() {
         return Ok((None, diagnostics));
     }
+    add_library_main(&mut graph);
 
     Ok(check_graph(&graph))
 }
@@ -231,6 +233,21 @@ fn compile_graph(
 
     let unit = checked.emit_llvm(target_triple)?;
     Ok((Some(unit), diagnostics))
+}
+
+/// Gives a package other than `main` the function that the checker expects.
+pub(crate) fn add_library_main(graph: &mut PackageGraph) {
+    let Some(entry) = graph.packages.get_mut(&graph.entry) else {
+        return;
+    };
+    if entry.name == "main" {
+        return;
+    }
+    let (program, _) = parse_file("", "package main\nfn main() i32 { return 0 }\n");
+    entry.functions.extend(program.functions.clone());
+    if let Some(file) = entry.files.first_mut() {
+        file.functions.extend(program.functions);
+    }
 }
 
 fn check_graph(graph: &PackageGraph) -> (Option<CheckedProgram>, Vec<Diagnostic>) {

@@ -100,7 +100,7 @@
 ## Stage Contracts
 
 - `check_path_with_tests` backs `yar check`: it checks the program together with
-  the entry package's test blocks. `load_tests` turns each test block
+  the entry package's test blocks, and a library package needs no `main`. `load_tests` turns each test block
   into a function that returns `!str`, where an empty string is a pass.
 - `TestProgram::compile` generates the runner and compiles it.
   `TestProgram::fingerprints` hashes the IR that each test reaches, without

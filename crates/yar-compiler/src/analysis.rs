@@ -9,7 +9,7 @@ use std::{
 use crate::{
     ast::*,
     checker::{NameTypes, builtin_functions, check_program_names},
-    compile::{discover_test_functions, take_test_blocks},
+    compile::{add_library_main, discover_test_functions, take_test_blocks},
     diag::Diagnostic,
     lower::lower_package_graph,
     mono::monomorphize_program,
@@ -192,20 +192,6 @@ pub fn outline(file: &str, src: &str) -> Vec<Definition> {
 fn keep_first(diagnostics: &mut Vec<Diagnostic>, found: Vec<Diagnostic>) {
     if diagnostics.is_empty() {
         *diagnostics = found;
-    }
-}
-
-fn add_library_main(graph: &mut PackageGraph) {
-    let Some(entry) = graph.packages.get_mut(&graph.entry) else {
-        return;
-    };
-    if entry.name == "main" {
-        return;
-    }
-    let (program, _) = parse_file("", "package main\nfn main() i32 { return 0 }\n");
-    entry.functions.extend(program.functions.clone());
-    if let Some(file) = entry.files.first_mut() {
-        file.functions.extend(program.functions);
     }
 }
 
