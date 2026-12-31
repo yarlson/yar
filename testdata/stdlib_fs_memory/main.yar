@@ -67,6 +67,8 @@ fn story() !void {
     print("${fs.Read.file_id(root + "/dir/link")? == fs.Read.file_id(root + "/a/b/two")?}\n")
 
     failures(root)
+    odd_paths(root)
+    overwrites(root)?
 
     file := fs.Write.open_write(root + "/open")?
     print("${file.write("hello ")?} ${file.write("file")?}\n")
@@ -117,6 +119,62 @@ fn read_entries(name str) !void {
 
 fn read_target(name str) !void {
     fs.Read.read_link(name)?
+}
+
+fn odd_paths(root str) void {
+    print("${kind(root + "/a/none/../one")} ${kind(root + "/a/one/../one")} ${kind(root + "/a/one/")}\n")
+    print("${kind(root + "/a//./b/../one")} ${kind(root + "/a/one/x")} ${kind("")} ${kind(root + "/a" + "\0")}\n")
+    fs.Write.mkdir_all(root + "/broken") or |err| {
+        note("directory over broken link", err)
+    }
+    fs.Write.mkdir_all("") or |err| {
+        note("directory without a name", err)
+    }
+    fs.Write.write_file(root + "/a\0b", "x") or |err| {
+        note("write zero byte", err)
+    }
+    fs.Write.set_mode(root + "/a/one", 99999) or |err| {
+        note("mode too large", err)
+    }
+    fs.Write.remove_all(root + "/a/one/x") or |err| {
+        note("remove below file", err)
+    }
+    fs.Write.copy_file(root + "/a", root + "/x") or |err| {
+        note("copy directory as file", err)
+    }
+    fs.Write.rename(root + "/a/one", root + "/a/b") or |err| {
+        note("rename file over directory", err)
+    }
+    fs.Write.rename(root + "/a/b", root + "/a/one") or |err| {
+        note("rename directory over file", err)
+    }
+}
+
+fn read_nothing(file fs.File) !void {
+    file.read(0)?
+}
+
+fn overwrites(root str) !void {
+    fs.Write.write_file(root + "/o", "longer text")?
+    fs.Write.copy_file(root + "/a/one", root + "/o")?
+    print("${fs.Read.read_file(root + "/o")?}\n")
+    first := fs.Write.open_write(root + "/o")?
+    first.write("12345")?
+    second := fs.Write.open_write(root + "/o")?
+    second.write("ab")?
+    first.write("67")?
+    text := fs.Read.read_file(root + "/o")?
+    print("${len(text)} ${text[:2]} ${text[5:]}\n")
+    second.write("CDEFGH")?
+    print("${fs.Read.read_file(root + "/o")?}\n")
+    first.close()?
+    second.close()?
+    empty := fs.Read.open_read(root + "/o")?
+    read_nothing(empty) or |err| {
+        note("read nothing", err)
+    }
+    empty.close()?
+    fs.Write.remove_all(root + "/o")?
 }
 
 fn failures(root str) void {

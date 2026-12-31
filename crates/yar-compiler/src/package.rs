@@ -93,6 +93,7 @@ pub(crate) fn load_package_graph_with_sources(
     let mut loader = PackageLoader {
         packages: BTreeMap::new(),
         diag: List::default(),
+        entry: entry_location.id.clone(),
         test_package: include_entry_tests.then(|| entry_location.id.clone()),
         dependency_index,
         sources,
@@ -223,6 +224,7 @@ fn invalid_project_root(message: String) -> LoadError {
 struct PackageLoader<'a> {
     packages: BTreeMap<PackageId, Package>,
     diag: List,
+    entry: PackageId,
     test_package: Option<PackageId>,
     dependency_index: DependencyIndex,
     sources: &'a Sources,
@@ -453,7 +455,12 @@ impl PackageLoader<'_> {
             }
         }
 
-        if package.files.iter().any(|file| file.prints) {
+        let is_entry = *package_id == self.entry;
+        if package
+            .files
+            .iter()
+            .any(|file| file.prints || (file.main_prints && !is_entry))
+        {
             self.load_package(stdlib_location("stdio"))?;
         }
         if let Some(package) = self.packages.get_mut(package_id) {

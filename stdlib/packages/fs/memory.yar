@@ -47,10 +47,6 @@ pub fn memory() Memory {
     return out
 }
 
-fn absolute(name str) str {
-    return path.clean("/" + name)
-}
-
 fn place(tree *Tree, name str) i32 {
     return tree.names[name] or |err| {
         return -1
@@ -59,22 +55,44 @@ fn place(tree *Tree, name str) i32 {
 
 // resolve follows the links of a path. The result can name nothing.
 fn resolve(tree *Tree, name str, follow_last bool) !str {
-    follow_last = follow_last || strings.has_suffix(name, "/")
-    rest := absolute(name)[1:]
+    if strings.contains(name, chr(0)) {
+        return error.InvalidPath
+    }
+    if name == "" {
+        return error.NotFound
+    }
+    rest := name
     done := "/"
     links := 0
-    for len(rest) > 0 {
+    for rest != "" {
         part := rest
         slash := strings.index(rest, "/")
+        rest = ""
         if slash >= 0 {
-            part = rest[:slash]
-            rest = rest[slash + 1:]
-        } else {
-            rest = ""
+            rest = part[slash + 1:]
+            part = part[:slash]
+        }
+        if part == "" || part == "." {
+            continue
+        }
+        if part == ".." {
+            if place(tree, done) < 0 {
+                return error.NotFound
+            }
+            done = path.dir(done)
+            continue
         }
         next := path.join([]str{done, part})
         at := place(tree, next)
-        if at < 0 || tree.nodes[at].kind != EntryKind.Symlink || (rest == "" && !follow_last) {
+        if at < 0 {
+            done = next
+            continue
+        }
+        kind := tree.nodes[at].kind
+        if kind == EntryKind.File && slash >= 0 {
+            return error.IO
+        }
+        if kind != EntryKind.Symlink || (slash < 0 && !follow_last) {
             done = next
             continue
         }
@@ -83,11 +101,13 @@ fn resolve(tree *Tree, name str, follow_last bool) !str {
             return error.IO
         }
         target := tree.nodes[at].data
-        if !strings.has_prefix(target, "/") {
-            target = done + "/" + target
+        if strings.has_prefix(target, "/") {
+            done = "/"
         }
-        rest = path.clean(target + "/" + rest)[1:]
-        done = "/"
+        if slash >= 0 {
+            target += "/" + rest
+        }
+        rest = target
     }
     return done
 }
@@ -181,7 +201,7 @@ fn move_names(tree *Tree, from str, to str) !void {
     old := place(tree, to)
     if old >= 0 {
         if (tree.nodes[old].kind == EntryKind.Directory) != is_dir || (is_dir && len(children(tree, to)) > 0) {
-            return error.AlreadyExists
+            return error.IO
         }
     }
     add_dirs(tree, path.dir(to))?
@@ -205,16 +225,16 @@ fn add_link(tree *Tree, target str, name str) !void {
 }
 
 fn copy_node(tree *Tree, from str, to str) !void {
-    source := find(tree, from, false)?
-    if tree.nodes[source].kind == EntryKind.Directory {
-        return error.InvalidArgument
+    source := clone(tree.nodes[find(tree, from, false)?])
+    if source.kind == EntryKind.Directory {
+        return error.InvalidPath
     }
-    full := resolve(tree, to, false)?
-    if place(tree, full) >= 0 {
-        return error.AlreadyExists
+    if source.kind == EntryKind.Symlink {
+        return add_link(tree, source.data, to)
     }
-    add_dirs(tree, path.dir(full))?
-    add_node(tree, full, tree.nodes[source].kind, tree.nodes[source].data, tree.nodes[source].mode)
+    at := file_to_write(tree, to)?
+    tree.nodes[at].data = source.data
+    tree.nodes[at].mode = source.mode
 }
 
 fn remove_empty(tree *Tree, name str) !void {
@@ -327,13 +347,20 @@ pub fn (m Memory) write_file(path str, data str) !void {
     chan_send(m.tree, tree)?
 }
 
+fn make_dirs(tree *Tree, name str) !void {
+    if name == "" {
+        return error.InvalidPath
+    }
+    full := resolve(tree, name, true)?
+    if full != resolve(tree, name, false)? && place(tree, full) < 0 {
+        return error.AlreadyExists
+    }
+    return add_dirs(tree, full)
+}
+
 pub fn (m Memory) mkdir_all(path str) !void {
     tree := chan_recv(m.tree)?
-    full := resolve(&tree, path, true) or |err| {
-        chan_send(m.tree, tree)?
-        return err
-    }
-    add_dirs(&tree, full) or |err| {
+    make_dirs(&tree, path) or |err| {
         chan_send(m.tree, tree)?
         return err
     }
@@ -392,6 +419,9 @@ pub fn (m Memory) symlink(target str, path str) !void {
 }
 
 pub fn (m Memory) set_mode(path str, mode i32) !void {
+    if mode < 0 || mode > 4095 {
+        return error.InvalidArgument
+    }
     tree := chan_recv(m.tree)?
     at := find(&tree, path, true) or |err| {
         chan_send(m.tree, tree)?
@@ -403,8 +433,11 @@ pub fn (m Memory) set_mode(path str, mode i32) !void {
 
 pub fn (m Memory) temp_dir(prefix str) !str {
     tree := chan_recv(m.tree)?
-    tree.opened += 1
-    name := "/tmp/${prefix}${tree.opened}"
+    name := ""
+    for name == "" || place(&tree, name) >= 0 {
+        tree.opened += 1
+        name = "/tmp/${prefix}${tree.opened}"
+    }
     add_dirs(&tree, name) or |err| {
         chan_send(m.tree, tree)?
         return err
@@ -438,7 +471,7 @@ pub fn (m Memory) open_shared(path str) !SharedFile {
 
 fn read_open(f File, max_bytes i32) !str {
     open := chan_recv(f.open)?
-    if open.closed || open.writes || max_bytes < 0 {
+    if open.closed || open.writes || max_bytes <= 0 {
         failure := error.InvalidArgument
         if open.closed {
             failure = error.Closed
@@ -467,7 +500,13 @@ fn write_open(f File, data str) !i32 {
         return failure
     }
     tree := chan_recv(open.tree)?
-    tree.nodes[open.file].data += data
+    old := tree.nodes[open.file].data
+    if open.at > len(old) {
+        old += strings.repeat(chr(0), open.at - len(old))
+    }
+    end := open.at + len(data)
+    tree.nodes[open.file].data = old[:open.at] + data + old[smaller(end, len(old)):]
+    open.at = end
     chan_send(open.tree, tree)?
     chan_send(f.open, open)?
     return len(data)

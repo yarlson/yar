@@ -120,10 +120,14 @@ impl Parser<'_> {
                 Kind::Fn => {
                     let start = self.index;
                     let function = self.parse_function(exported);
-                    program.prints |= function.name != "main"
-                        && self.tokens[start..self.index]
-                            .iter()
-                            .any(|token| token.kind == Kind::Ident && token.text == "print");
+                    let prints = self.tokens[start..self.index]
+                        .iter()
+                        .any(|token| token.kind == Kind::Ident && token.text == "print");
+                    if function.name == "main" {
+                        program.main_prints |= prints;
+                    } else {
+                        program.prints |= prints;
+                    }
                     program.functions.push(function);
                 }
                 Kind::Ident

@@ -9,7 +9,8 @@ const SHA256_HEX_LEN: usize = 64;
 
 pub(crate) fn canonical_decl_name(entry: &PackageId, package: &Package, name: &str) -> String {
     let prefix = match &package.id.source {
-        SourceId::Entry if &package.id == entry => package.name.clone(),
+        // Another name could be the name of a library package.
+        SourceId::Entry if &package.id == entry && package.name == "main" => package.name.clone(),
         SourceId::Stdlib => package.id.subpath.replace('/', "."),
         _ => format!(
             "{INTERNAL_PACKAGE_PREFIX}{}.{}",

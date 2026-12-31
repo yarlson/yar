@@ -696,6 +696,7 @@ test "greets by name" {
 - `main` and tests receive the real library services that they list. Nothing else can
   make one, so the list of `main` is the limit for the whole program. A test takes the
   list after its name and inputs: `test "reads" needs { fs.Read } { ... }`.
+- Because they receive the real services, `main` and tests cannot be called.
 - `print(x)` uses `stdio.Out`, so a `pub` function that prints lists it. `main` and tests
   always have it and don't list it.
 

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     ast::*,
-    checker::{SERVICE_LOCAL_PREFIX, is_builtin_function},
+    checker::{SERVICE_LOCAL_PREFIX, TYPE_INVALID, is_builtin_function},
     compile::TEST_RUNNER_FILE,
     derive::{from_json_name, snake_case},
     diag::{Diagnostic, List},
@@ -55,13 +55,14 @@ pub fn lower_package_graph(graph: &PackageGraph) -> (Program, Vec<Diagnostic>) {
         program.errors.extend(lowerer.lower_errors(package));
     }
 
-    // Each round adds the services that callees turned out to need, so the
-    // last round has them all, also through recursion.
+    // The first round finds the services and the calls, and the next one passes
+    // the services along.
     lowerer.index_needs(&packages);
     let reported = lowerer.diag.len();
     loop {
         lowerer.diag.truncate(reported);
         lowerer.needs_changed = false;
+        lowerer.references.clear();
         program.functions = packages
             .iter()
             .flat_map(|package| lowerer.lower_functions(package))
@@ -69,6 +70,7 @@ pub fn lower_package_graph(graph: &PackageGraph) -> (Program, Vec<Diagnostic>) {
         if !lowerer.needs_changed {
             break;
         }
+        lowerer.spread_needs();
     }
     lowerer.check_needs(&packages);
 
@@ -92,8 +94,18 @@ struct PackageLowerer<'a> {
     needs_changed: bool,
     /// Where a function first uses a service, and the callee that needs it.
     uses: BTreeMap<(FunctionId, String), (Position, Option<FunctionId>)>,
+    references: Vec<Reference>,
     current: Current,
     diag: List,
+}
+
+/// A call of a function, or a use of it as a value.
+struct Reference {
+    from: FunctionId,
+    to: FunctionId,
+    /// The services that are bound at this place.
+    bound: Vec<String>,
+    pos: Position,
 }
 
 type FunctionId = (PackageId, String);
@@ -126,6 +138,7 @@ impl<'a> PackageLowerer<'a> {
             needs: BTreeMap::new(),
             needs_changed: false,
             uses: BTreeMap::new(),
+            references: Vec::new(),
             current: Current::default(),
             diag: List::default(),
         }
@@ -754,6 +767,34 @@ impl<'a> PackageLowerer<'a> {
         }
     }
 
+    /// Gives each function the services that its callees need, also through
+    /// recursion.
+    fn spread_needs(&mut self) {
+        let references = std::mem::take(&mut self.references);
+        let mut callers = BTreeMap::<&FunctionId, Vec<&Reference>>::new();
+        for reference in &references {
+            callers.entry(&reference.to).or_default().push(reference);
+        }
+        let mut changed = self.needs.keys().cloned().collect::<Vec<_>>();
+        while let Some(callee) = changed.pop() {
+            let services = self.needs[&callee].clone();
+            for reference in callers.get(&callee).into_iter().flatten() {
+                for service in &services {
+                    let needs = self.needs.entry(reference.from.clone()).or_default();
+                    if reference.bound.contains(service) || needs.contains(service) {
+                        continue;
+                    }
+                    needs.push(service.clone());
+                    self.uses.insert(
+                        (reference.from.clone(), service.clone()),
+                        (reference.pos.clone(), Some(callee.clone())),
+                    );
+                    changed.push(reference.from.clone());
+                }
+            }
+        }
+    }
+
     /// Reports the signatures that hide a service. The compiler works out the
     /// services of a private function that lists none.
     fn check_needs(&mut self, packages: &[&Package]) {
@@ -1106,9 +1147,26 @@ impl<'a> PackageLowerer<'a> {
         pos: &Position,
     ) -> Vec<Expression> {
         if self.is_root(owner, decl) {
+            if pos.file != TEST_RUNNER_FILE {
+                self.diag.add(
+                    pos.clone(),
+                    format!(
+                        "function {:?} cannot be called, because it receives the real services; move its code to another function",
+                        decl.name
+                    ),
+                );
+            }
             return Vec::new();
         }
         let id = function_id(owner, decl);
+        if !self.current.is_method {
+            self.references.push(Reference {
+                from: self.current.id.clone(),
+                to: id.clone(),
+                bound: self.services.clone(),
+                pos: pos.clone(),
+            });
+        }
         let needs = self.needs.get(&id).cloned().unwrap_or_default();
         needs
             .iter()
@@ -1205,6 +1263,11 @@ impl<'a> PackageLowerer<'a> {
                     return out;
                 }
                 out.name = canonical_decl_name(&self.graph.entry, target, member);
+            } else {
+                // The name can match a library type that this file does not import.
+                self.diag
+                    .add(ref_.pos.clone(), format!("unknown type {:?}", ref_.name));
+                out.name = TYPE_INVALID.to_owned();
             }
             return out;
         }

@@ -1018,6 +1018,117 @@ fn main() i32 { provide { A = 3 } { return use_a() } }
     }
 
     #[test]
+    fn services_have_no_back_door() {
+        let root = temp_dir("yar-service-back-doors");
+        write_source(
+            &root.join("lib/lib.yar"),
+            r#"package lib
+
+import "std/sql"
+
+pub fn write() void {
+    var files fs.Write = fs.DiskWrite{}
+    var out stdio.Out = stdio.SystemOut{}
+}
+
+fn show() void { print("x") }
+"#,
+        );
+        write_source(
+            &root.join("main.yar"),
+            r#"package main
+
+import "lib"
+import "std/testing"
+
+pub fn again() i32 { return main() }
+fn main() i32 { lib.write() return 0 }
+"#,
+        );
+        write_source(
+            &root.join("a_test.yar"),
+            r#"package main
+
+import "std/testing"
+
+fn test_real(t *testing.T) void { return }
+pub fn borrowed(t *testing.T) void { test_real(t) }
+"#,
+        );
+        let (_, found) = check_path_with_tests(&root, None).unwrap();
+        let found = found
+            .into_iter()
+            .map(|diagnostic| diagnostic.message)
+            .collect::<Vec<_>>();
+        for expected in [
+            "unknown type \"fs.Write\"",
+            "unknown type \"fs.DiskWrite\"",
+            "unknown type \"stdio.Out\"",
+            "unknown type \"stdio.SystemOut\"",
+            "function \"main\" cannot be called, because it receives the real services; move its code to another function",
+            "function \"test_real\" cannot be called, because it receives the real services; move its code to another function",
+        ] {
+            assert!(
+                found.iter().any(|message| message == expected),
+                "{expected}\n{found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_library_can_have_a_main_that_prints() {
+        let root = temp_dir("yar-library-main");
+        write_source(
+            &root.join("lib/lib.yar"),
+            "package lib\n\nfn main() i32 { print(\"x\") return 0 }\npub fn one() i32 { return 1 }\n",
+        );
+        write_source(
+            &root.join("main.yar"),
+            "package main\n\nimport \"lib\"\n\nfn main() i32 { return lib.one() }\n",
+        );
+        assert_eq!(check_path_with_tests(&root, None).unwrap().1, Vec::new());
+    }
+
+    #[test]
+    fn a_package_can_have_the_name_of_a_library_package() {
+        let root = temp_dir("yar-package-stdio");
+        write_source(
+            &root.join("stdio.yar"),
+            "package stdio\n\npub interface Out { other() void }\nfn show() void { print(\"x\") }\n",
+        );
+        assert_eq!(check_path_with_tests(&root, None).unwrap().1, Vec::new());
+    }
+
+    #[test]
+    fn messages_hide_the_service_arguments() {
+        assert_eq!(
+            check_messages(
+                "yar-service-arguments",
+                r#"package main
+
+interface Store { put(s str) void }
+struct Mem { items []str }
+fn (m Mem) put(s str) void { return }
+fn add(s str) void { Store.put(s) }
+fn show(n i32) void { print("${n}") }
+fn background() void { t := spawn fn() void { add("x") }() }
+fn main() i32 {
+    show()
+    show("a")
+    provide { Store = Mem{items: []str{}} } { background() }
+    return 0
+}
+"#,
+            ),
+            [
+                "function \"show\" expects 1 arguments, got 0",
+                "argument 1 to \"show\" must be i32, got str",
+                "spawned closure capture \"main.Store\" cannot cross a task boundary: type \"Store\" is not share-safe, because \"Mem\" can have state that a copy does not share",
+            ]
+        );
+    }
+
+    #[test]
     fn the_outside_is_out_of_reach_without_a_service() {
         assert_eq!(
             check_messages(

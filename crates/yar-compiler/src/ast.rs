@@ -15,6 +15,7 @@ pub struct Program {
     pub tests: Vec<TestDecl>,
     /// Whether a function other than `main` can call `print`.
     pub prints: bool,
+    pub main_prints: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

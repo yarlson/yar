@@ -51,6 +51,8 @@ test "reads the title" {
   service that the function does not use.
 - `main` and tests get the real library services that they list. Other interfaces need
   `provide`.
+- `main` and tests cannot be called, because a caller would reach the real services
+  without a sign in its own signature.
 - `print` uses `stdio.Out`. `main` and tests can always use it.
 - Methods cannot use a service by name, call a function that needs one, or print.
 - The functions that make the real services are only for the compiler and the library.
@@ -58,8 +60,9 @@ test "reads the title" {
 
 ## 5. Implementation
 
-Lowering repeats until no private function gains a service, so recursion and generic
-functions need no special case. Each service becomes a trailing interface parameter.
+Lowering collects the services and the calls of each function, passes the services from
+callees to callers until nothing changes, and then lowers the functions once more. So
+recursion and generic functions need no special case. Each service becomes a trailing interface parameter.
 `main` and tests bind the real services at the start of their body, so their callers pass
 nothing. A test of the library checks that no `pub` function there uses a host function
 without a service.

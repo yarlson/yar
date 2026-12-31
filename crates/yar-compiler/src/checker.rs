@@ -18,7 +18,7 @@ pub(crate) const INTERPOLATE_BUILTIN: &str = "$to_str";
 /// Prefix of the locals and parameters that hold bound services.
 pub(crate) const SERVICE_LOCAL_PREFIX: &str = "$service.";
 
-const TYPE_INVALID: &str = "";
+pub(crate) const TYPE_INVALID: &str = "";
 const TYPE_VOID: &str = "void";
 const TYPE_NORETURN: &str = "noreturn";
 const TYPE_BOOL: &str = "bool";
@@ -2459,7 +2459,13 @@ impl Checker {
         for capture in captures {
             self.check_spawn_boundary_type(
                 position.clone(),
-                format!("spawned closure capture {:?}", capture.name),
+                format!(
+                    "spawned closure capture {:?}",
+                    capture
+                        .name
+                        .strip_prefix(SERVICE_LOCAL_PREFIX)
+                        .unwrap_or(&capture.name)
+                ),
                 &capture.type_,
             );
         }
@@ -3195,18 +3201,28 @@ impl Checker {
         arg_offset: usize,
         call_use: CallUse,
     ) {
-        let want = sig.params.len().saturating_sub(arg_offset);
-        if call.args.len() != want {
+        // The compiler adds the services after the arguments that the program has.
+        let services = call
+            .args
+            .iter()
+            .filter(|arg| {
+                matches!(arg, Expression::Ident(ident) if ident.name.starts_with(SERVICE_LOCAL_PREFIX))
+            })
+            .count();
+        let want = sig.params.len().saturating_sub(arg_offset + services);
+        let got = call.args.len() - services;
+        let mut checked = call.args.len();
+        if got != want {
+            checked = got.min(want);
             self.diag.add(
                 name_pos.clone(),
                 format!(
-                    "function {:?} expects {want} arguments, got {}",
+                    "function {:?} expects {want} arguments, got {got}",
                     diagnostic_type_name(name),
-                    call.args.len()
                 ),
             );
         }
-        for (idx, arg) in call.args.iter().enumerate() {
+        for (idx, arg) in call.args.iter().take(checked).enumerate() {
             let mut arg_type = self.check_expression(arg);
             if arg_type.errorable {
                 self.diag
